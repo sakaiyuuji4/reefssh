@@ -486,6 +486,21 @@ async function testTransfers() {
   // Stop before any download if this build did not load our disposable directory.
   const target = await page.evaluate(() => downloadPath);
   assert.equal(toNamespacedPath(target).toLowerCase(), toNamespacedPath(downloads).toLowerCase());
+  const panel = page.locator('#transferPanel');
+  const collapsed = () => panel.waitFor({ state: 'hidden' });
+  async function expand(trigger) {
+    await collapsed();
+    await click(trigger);
+    await panel.locator('#closeTransfers').waitFor();
+    assert.equal(await page.locator('#dialog[open], dialog:modal').count(), 0);
+    // Allow a small margin for the status bar, borders and different DPI.
+    await page.waitForFunction(() => {
+      const r = document.querySelector('#transferPanel').getBoundingClientRect();
+      return r.left > 0 && r.top > 0 &&
+        r.right >= innerWidth * 0.9 && r.right <= innerWidth + 1 &&
+        r.bottom >= innerHeight * 0.85 && r.bottom <= innerHeight + 1;
+    });
+  }
   const entry = (name) => page.locator('#listing [data-index]').filter({ hasText: name }).first();
   await click('#uploadMore');
   assert.match(await text('#popover'), /上传文件夹/);
@@ -503,7 +518,7 @@ async function testTransfers() {
   assert.equal(await page.locator('#listing .chosen').count(), 2);
   await entry('Projects').click({ button: 'right' });
   await page.locator('#popover button').filter({ hasText: '下载 2 项' }).click();
-  await click('#transfers');
+  await expand('#transfers');
   await wait(() => {
     const tasks = [...active.transferTasks.values()];
     return !active.progress && tasks.length && tasks.every((t) => t.state === 'complete');
@@ -515,10 +530,14 @@ async function testTransfers() {
   assert.match(fs.readFileSync(join(downloads, 'Projects', 'README.md'), 'utf8'), /Linux SSH/);
   assert.match(fs.readFileSync(join(downloads, 'note.txt'), 'utf8'), /Hello SSH!/);
   await click('#clearTransfers');
-  await page.locator('#transferEmpty').waitFor();
-  await click('#cancel');
-
+  await panel.locator('#transferEmpty').waitFor();
+  await click('#closeTransfers');
+  await expand('#transfers');
+  await page.keyboard.press('Escape');
+  await expand('#transfers');
+  // An outside click must reach its target, not just dismiss an overlay.
   await click('#prefs');
+  await collapsed();
   assert.equal(await page.inputValue('#downloadLimit'), '0');
   assert.equal(await page.inputValue('#retries'), '3');
   await fill('#downloadLimit', '64');
@@ -528,6 +547,7 @@ async function testTransfers() {
   await fill('#path', '/tmp');
   await page.press('#path', 'Enter');
   await wait(() => active.path === '/tmp');
+  await testFilePreview();
   await entry('paced.bin').click();
   await click('#download');
   await wait(() =>
@@ -535,8 +555,21 @@ async function testTransfers() {
       (t) => t.name === 'paced.bin' && t.state === 'working' && t.done > 0 && t.done < t.total && t.limit === 64,
     ),
   );
+  await expand('#progress');
+  await panel.locator('#transferList [data-state="working"]').waitFor();
+  const running = await page.evaluate(() => {
+    const task = [...active.transferTasks.values()].find((t) => t.name === 'paced.bin');
+    return { key: task.key, done: task.done };
+  });
+  await click('#closeTransfers');
+  await collapsed();
+  await page.waitForFunction(({ key, done }) => {
+    const task = active.transferTasks.get(key);
+    return task?.state === 'working' && task.done > done && task.limit === 64;
+  }, running);
+  assert(await panel.isHidden(), 'Progress updates reopened the collapsed transfer panel');
   await testBusyTerminal();
-  await click('#transfers');
+  await expand('#transfers');
   const speed = '#transferList .transferLimit input';
   const control = (action) => click('#transferList [data-action="' + action + '"]');
   assert.equal(await page.inputValue(speed), '64');
@@ -547,14 +580,14 @@ async function testTransfers() {
   assert.equal(await page.inputValue(speed), '0.125');
   assert(
     await page.evaluate(() => document.activeElement === document.querySelector('.transferLimit input')),
-  await testFilePreview();
   );
   await control('limit');
   await wait(() => [...active.transferTasks.values()].some((t) => t.limit === 128));
   await control('pause');
   await page.locator('#transferList [data-state="paused"]').waitFor();
   await shot('transfers');
-  await click('#cancel');
+  await click('#closeTransfers');
+  await collapsed();
   await click('#showMonitor');
   await click('#full');
   await click('#lowLoad');
@@ -572,8 +605,11 @@ async function testTransfers() {
   assert.match(await text('#recentItems'), /pwd/);
   await page.keyboard.press('Escape');
   await shot('low-load');
+  await expand('#lowTransfers');
+  await panel.locator('#transferList [data-state="paused"]').waitFor();
   await click('#lowTransfers');
-  await page.locator('#transferList [data-state="paused"]').waitFor();
+  await expand('#lowTransfers');
+  await panel.locator('#transferList [data-state="paused"]').waitFor();
   await control('resume');
   await wait(
     () => active.progress && [...active.transferTasks.values()].some((t) => t.state === 'working'),
@@ -588,7 +624,8 @@ async function testTransfers() {
   const binary = fs.readFileSync(join(downloads, 'paced.bin'));
   assert.equal(binary.length, 512 * 1024);
   assert(binary.every((byte, i) => byte === i % 251));
-  await click('#cancel');
+  await click('#closeTransfers');
+  await collapsed();
   await click('#lowLoad');
   assert(await page.locator('#monitor').isHidden());
   assert(await page.locator('#bottom').isVisible());
@@ -601,6 +638,7 @@ async function testTransfers() {
   await click('#confirm');
   await click('#home');
   await wait(() => active.path === '/home/dev' && options.downloadLimit === 0);
+  console.log('OK non-modal bottom-right transfer panel, toggle, Escape, outside click and background progress');
   console.log('OK isolated file + directory downloads, pause/resume, default and per-task rate limits');
 }
 async function main() {

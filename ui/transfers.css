@@ -20,14 +20,41 @@
 #progress:not(:empty) {
   cursor: pointer;
 }
-dialog.transferManager {
-  width: min(748px, 94vw);
+#transfers[aria-expanded='true'],
+#lowTransfers[aria-expanded='true'] {
+  color: var(--blue);
+  background: #dfedff;
 }
-.transferManager .content {
-  display: block;
-  padding: 0;
+#transferPanel {
+  position: fixed;
+  right: 12px;
+  bottom: 32px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  width: min(408px, calc(100vw - 24px));
+  max-height: min(440px, 55vh);
+  border-radius: 9px;
+  border: 1px solid #c3cfdd;
+  box-shadow: 0 5px 24px #10223826, 0 1px 3px #10223813;
+  background: #fff;
+  overflow: hidden;
+  color: var(--ink);
+}
+#transferPanel button {
+  font-size: 12px;
+  gap: 4px;
+  padding-inline: 6px;
+}
+#transferPanel button svg {
+  width: 14px;
+}
+#transferPanel #transferDownloads svg,
+#transferPanel #closeTransfers svg {
+  width: 16px;
 }
 .transferSummary,
+.transferFooter,
 .transferHeading,
 .transferKind,
 .transferStats > div,
@@ -36,13 +63,28 @@ dialog.transferManager {
 .transferLimit {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 7px;
 }
 .transferSummary {
-  padding: 9px 18px;
+  flex: none;
+  background: #f6f9fd;
+  padding: 5px 8px 5px 13px;
   border-bottom: 1px solid var(--line);
-  color: #49627e;
   white-space: nowrap;
+}
+.transferSummary b {
+  font-size: 14px;
+}
+.transferFooter {
+  flex: none;
+  height: 34px;
+  padding: 0 9px 0 13px;
+  border-top: 1px solid var(--faint);
+  font-size: 12px;
+  color: var(--blue);
+}
+#transferEmpty:not([hidden]) + .transferFooter {
+  display: none;
 }
 .transferSummary > svg,
 #transferDownloads svg {
@@ -58,52 +100,37 @@ dialog.transferManager {
   unicode-bidi: isolate;
 }
 #transferHost {
-  max-width: 36%;
-}
-#transferCount {
-  padding-left: 8px;
-}
-.transferSummary button,
-.transferHeading button,
-.transferConfirm button {
-  font-size: 12.5px;
-  gap: 4px;
-  padding-inline: 6px;
-}
-.transferManager .content button svg {
-  width: 14px;
-}
-#transferList,
-#transferEmpty {
-  height: min(452px, 55vh);
+  min-width: 0;
+  margin-left: 4px;
+  padding-left: 10px;
+  border-left: 1px solid var(--line);
+  font-size: 12px;
 }
 #transferList {
+  min-height: 0;
   overflow-y: auto;
-  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
 }
 #transferEmpty {
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: 9px;
+  min-height: 76px;
   color: var(--dim);
 }
 #transferEmpty > svg {
-  width: 34px;
-  height: 34px;
+  width: 21px;
+  height: 21px;
   stroke-width: 1.45;
-  margin-bottom: 5px;
   color: #90aac7;
-}
-#transferEmpty b {
-  color: var(--ink);
-  font-size: 14px;
 }
 .transferRow {
   --status: var(--blue);
-  padding: 11px 19px 13px;
-  border-bottom: 1px solid var(--faint);
+  padding: 7px 13px 10px;
+}
+.transferRow + .transferRow {
+  border-top: 1px solid var(--faint);
 }
 .transferRow[data-state='paused'],
 .transferRow[data-state='waiting'] {
@@ -120,7 +147,7 @@ dialog.transferManager {
 }
 .transferKind {
   gap: 5px;
-  padding: 3px 8px;
+  padding: 2px 6px;
   border-radius: 4px;
   font-weight: 500;
   font-size: 12px;
@@ -136,6 +163,8 @@ dialog.transferManager {
 }
 .transferTitle {
   flex: 1;
+  min-width: 0;
+  font-weight: 500;
 }
 .transferState,
 .transferSpeed {
@@ -156,14 +185,15 @@ dialog.transferManager {
   user-select: text;
 }
 .transferDestination {
-  margin: 3px 0 7px;
+  margin: 1px 0 5px;
+  font-size: 11.5px;
 }
 .transferTrack {
-  height: 5px;
+  height: 4px;
   background: #e9eff6;
   border-radius: 4px;
   overflow: hidden;
-  margin: 8px 0;
+  margin: 6px 0;
 }
 .transferTrack > span {
   display: block;
@@ -171,6 +201,11 @@ dialog.transferManager {
   border-radius: inherit;
   background: var(--status);
   transition: width 100ms linear;
+}
+.transferDetails {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
 }
 .transferStats {
   flex: 1;
@@ -180,14 +215,20 @@ dialog.transferManager {
 }
 .transferStats > div {
   white-space: nowrap;
+  flex-wrap: wrap;
+}
+.transferSpeed {
+  margin-left: auto;
 }
 .transferItems {
   display: block;
   margin-top: 2px;
+  color: var(--dim);
+  font-size: 11.5px;
 }
 .transferLimit {
   flex: none;
-  font-size: 12.5px;
+  font-size: 12px;
   gap: 0;
 }
 .transferLimit > span {
@@ -197,12 +238,12 @@ dialog.transferManager {
 .transferLimit input,
 .transferLimit select,
 .transferLimit button {
-  height: 28px;
+  height: 25px;
   border: 1px solid #cbd8e7;
   padding: 0 8px;
 }
 .transferLimit input {
-  width: 99px;
+  width: 89px;
   border-radius: 5px 0 0 5px;
 }
 .transferLimit select {
@@ -242,15 +283,12 @@ dialog.transferManager {
   background: white;
   border: 1px solid #efd0ca;
 }
-.transferManager #transferDownloads {
-  margin-right: auto;
-}
-@media (max-width: 675px) {
-  .transferDetails {
-    flex-direction: column;
-    align-items: stretch;
+@media (max-width: 390px) {
+  .transferHeading,
+  .transferFooter {
+    gap: 3px;
   }
-  #transferCount {
-    display: none;
-  }
+  .transferState { margin-right: 0; }
+  #transferPanel button { padding-inline: 3px; }
+  #transferCount { font-size: 11px; }
 }

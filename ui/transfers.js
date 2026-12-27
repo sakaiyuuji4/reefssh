@@ -12,8 +12,44 @@ const transferBusy = (t) => t.state === 'working' || t.state === 'retrying';
 const transferPercent = (t) =>
   t.state === 'complete' ? 100 : t.total ? Math.min(100, Math.floor((100 * t.done) / t.total)) : 0;
 
+const transferTriggers = ['transfers', 'lowTransfers', 'progress'];
 function initTransfers() {
-  $('transfers').onclick = $('lowTransfers').onclick = $('progress').onclick = showTransfers;
+  const status = $('progress');
+  status.setAttribute('role', 'button');
+  status.setAttribute('aria-label', '传输管理器');
+  status.onkeydown = (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      if (!e.repeat && status.textContent) status.click();
+    }
+  };
+  for (const id of transferTriggers) {
+    const btn = $(id);
+    btn.setAttribute('aria-expanded', 'false');
+    btn.onclick = () => showTransfers(btn);
+  }
+  document.addEventListener('pointerdown', (e) => {
+    if ($('transferPanel') && !e.target.closest('#transferPanel, #transfers, #lowTransfers, #progress'))
+      closeTransfers();
+  }, true);
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || e.isComposing || !$('transferPanel')) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    closeTransfers(true);
+  }, true);
+}
+
+function closeTransfers(restoreFocus = false) {
+  const panel = $('transferPanel');
+  if (!panel) return;
+  panel.remove();
+  for (const id of transferTriggers) $(id).setAttribute('aria-expanded', 'false');
+  if (restoreFocus) {
+    const trigger = panel.trigger === $('progress') && !$('progress').textContent
+      ? $('transfers') : panel.trigger;
+    trigger.focus({ preventScroll: true });
+  }
 }
 
 function receiveTransfer(s, m) {
@@ -66,7 +102,10 @@ function syncTransfers(s, changedKey) {
   if (s !== active) return;
 
   const label = s.progress || (pending ? `${pending} 项待处理` : '');
-  if ($('progress').textContent !== label) $('progress').textContent = label;
+  if ($('progress').textContent !== label) {
+    $('progress').textContent = label;
+    $('progress').tabIndex = label ? 0 : -1;
+  }
   for (const button of [$('transfers'), $('lowTransfers')]) {
     button.classList.toggle('running', busy > 0);
     button.classList.toggle('attention', pending > 0);
@@ -81,9 +120,10 @@ function syncTransfers(s, changedKey) {
     $('transferHost').textContent = $('transferHost').title = s.profile.name || s.profile.host;
     changedKey = undefined;
   }
-  const summary = `传输中 ${busy}　待处理 ${pending}　已完成 ${completed}`;
+  const summary = [busy && `传输中 ${busy}`, pending && `待处理 ${pending}`,
+    completed && `已完成 ${completed}`].filter(Boolean).join(' · ');
   if ($('transferCount').textContent !== summary) $('transferCount').textContent = summary;
-  $('clearTransfers').disabled = !completed;
+  $('clearTransfers').hidden = !completed;
   $('transferEmpty').hidden = !!tasks.size;
   list.hidden = !tasks.size;
   const update = (key) => {
@@ -106,28 +146,29 @@ function syncTransfers(s, changedKey) {
   for (const key of tasks.keys()) update(key);
 }
 
-function showTransfers() {
+function showTransfers(trigger = $('transfers')) {
+  if ($('transferPanel')) return closeTransfers();
   if (!active || modal.open) return;
-  dialog(
-    '传输管理器',
-    'ArrowUpDown',
-    `<div class="transferSummary">${icon('Server')}<b id="transferHost"></b>
-       <span id="transferCount" class="dim"></span>
-       <button type="button" class="push" id="clearTransfers">${icon('Eraser')}清除已完成</button>
-     </div>
-     <div id="transferList" role="list" aria-label="本次连接的传输任务"></div>
-     <div id="transferEmpty">${icon('Files')}<b>暂无传输任务</b>
-     </div>`,
-    null,
-    null,
-    null,
-    'transferManager',
-  );
-  $('cancel').textContent = '关闭';
-  modal.querySelector('.actions').insertAdjacentHTML(
-    'afterbegin',
-    `<button type="button" id="transferDownloads">${icon('FolderOpen')}打开下载目录</button>`,
-  );
+  closeQuickPicker();
+  $('popover').hidden = $('recent').hidden = true;
+  const panel = document.createElement('section');
+  panel.id = 'transferPanel';
+  panel.trigger = trigger;
+  panel.setAttribute('aria-label', '传输管理器');
+  panel.innerHTML = `<div class="transferSummary">
+      ${icon('ArrowRightLeft')}<b>传输</b><span id="transferHost" class="dim"></span>
+      <button type="button" class="push" id="transferDownloads" title="打开下载目录" aria-label="打开下载目录">${icon('FolderOpen')}</button>
+      <button type="button" id="closeTransfers" title="收起" aria-label="收起传输管理器">${icon('ChevronDown')}</button>
+    </div>
+    <div id="transferList" role="list" aria-label="本次连接的传输任务"></div>
+    <div id="transferEmpty">${icon('Files')}暂无传输任务</div>
+    <div class="transferFooter">
+      <span id="transferCount" class="dim"></span>
+      <button type="button" class="push" id="clearTransfers">清除已完成</button>
+    </div>`;
+  document.body.append(panel);
+  for (const id of transferTriggers) $(id).setAttribute('aria-expanded', 'true');
+  $('closeTransfers').onclick = () => closeTransfers(true);
   $('transferDownloads').onclick = () => openDownloads();
   $('clearTransfers').onclick = () => {
     const s = $('transferList').session;
@@ -136,6 +177,7 @@ function showTransfers() {
     syncTransfers(s);
   };
   syncTransfers(active);
+  $('closeTransfers').focus({ preventScroll: true });
 }
 
 function createTransferRow(s, key) {
@@ -167,7 +209,7 @@ function createTransferRow(s, key) {
     </div>
     <div class="transferMessage"></div>
     <div class="transferConfirm" hidden>
-      <span>移除本地续传记录？已传输的文件和未完成的部分都会保留。</span>
+      <span>仅移除续传记录，保留文件？</span>
       <button type="button" data-action="cancel">取消</button>
       <button type="button" data-action="confirmForget">确认移除</button>
     </div>`;
@@ -238,6 +280,9 @@ function updateTransferRow(row, t, connected) {
   const title = t.label || t.name || '文件传输';
   set('.transferTitle', title).title = title;
   set('.transferState', transferStates[t.state]);
+  const resume = get('[data-action="resume"]');
+  const label = t.state === 'failed' ? '重试' : '继续';
+  if (resume.lastChild.textContent !== label) resume.lastChild.textContent = label;
   const destination = t.destination ? (download ? '本地目录　' : '远程目录　') + t.destination : '';
   set('.transferDestination', destination).title = destination;
   const percent = transferPercent(t);
@@ -250,7 +295,7 @@ function updateTransferRow(row, t, connected) {
   const items = `已完成 ${t.finished} 项${complete ? '' : `，剩余 ${t.remaining} 项`}`;
   const detail = t.name && t.name !== title ? items + '　' + t.name : items;
   set('.transferItems', detail).title = detail;
-  set('.transferMessage', t.text || '');
+  set('.transferMessage', ['failed', 'retrying', 'waiting'].includes(t.state) ? t.text || '' : '');
 
   if (row.dataset.state !== t.state || row.connected !== connected) {
     row.dataset.state = t.state;

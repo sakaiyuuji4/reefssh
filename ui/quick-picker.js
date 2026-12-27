@@ -46,6 +46,7 @@ function showHosts() {
 }
 
 function manager() {
+  closeTransfers();
   if ($('quickPicker')) return closeQuickPicker();
   const picker = document.createElement('section');
   picker.id = 'quickPicker';

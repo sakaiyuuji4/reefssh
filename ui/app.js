@@ -103,6 +103,7 @@ modal.oncancel = (e) => {
   cancelDialog();
 };
 function dialog(title, glyph, html, action, submit, cancel, size = '') {
+  closeTransfers();
   closeQuickPicker();
   $('popover').hidden = true;
   if (modal.open) closeDialog();
@@ -311,6 +312,7 @@ function nextPending() {
   }
 }
 function openEditor(s, m) {
+  closeTransfers();
   modal.className = 'edit';
   modal.innerHTML = `<div class="dialogTitle">${icon('FileText')}<span id="editorTitle"></span><button id="close" class="push">${icon('X')}</button></div>
     <div class="codeBox"><div id="lineNumbers" aria-hidden="true"></div><textarea id="editText" spellcheck="false" wrap="off" autocomplete="off"></textarea></div>
@@ -458,6 +460,7 @@ function displayLowLoad() {
   setLanding(!active);
 }
 function toggleLowLoad() {
+  closeTransfers();
   options.lowLoad = !options.lowLoad;
   bridge('options', { options });
   displayLowLoad();
@@ -487,6 +490,7 @@ function toggleLowLoad() {
   active.term.focus();
 }
 function showStart(page = addPage()) {
+  closeTransfers();
   currentPage = page;
   const last = active;
   if (last) last.draft = $('cmd').value;
@@ -695,6 +699,7 @@ function renderTabs() {
 }
 function activate(s) {
   if (!s) return;
+  if (active !== s) closeTransfers();
   currentPage = s.page;
   setLanding(false);
   const last = active;
@@ -758,6 +763,7 @@ function updateStatus(s) {
 function removeSession(id, fallback = true, restoreStart = false) {
   const s = sessions.get(id);
   if (!s) return;
+  if (active === s) closeTransfers();
   send(s, { op: 'close' });
   s.term.dispose();
   s.root.remove();
