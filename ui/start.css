@@ -1,0 +1,187 @@
+#desktop.landing #terminal,
+#desktop.landing #split,
+#desktop.landing #bottom,
+#desktop.landing #showBottom,
+#desktop.landing article > footer,
+#desktop:not(.landing) #welcome {
+  display: none;
+}
+#startTab {
+  cursor: default;
+  padding-right: 17px;
+}
+#startTab svg {
+  color: var(--blue);
+}
+#welcome {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 15% minmax(0, 1fr) 7%;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  background: white;
+}
+#quickConnect {
+  grid-row: 2;
+  width: min(80%, 960px);
+  margin: 0 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.quickHeading,
+#quickTitle {
+  display: flex;
+  align-items: center;
+}
+.quickHeading {
+  margin-bottom: 15px;
+}
+#quickTitle {
+  gap: 8px;
+  margin: 0;
+  font-weight: 600;
+  font-size: 19px;
+}
+#quickTitle svg {
+  height: 22px;
+  width: 22px;
+  color: var(--blue);
+}
+.quickList {
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.quickList table {
+  width: 100%;
+  table-layout: fixed;
+  border-spacing: 0;
+  text-align: left;
+}
+.quickList th,
+.quickList td {
+  padding: 0 18px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.quickList th {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  height: 37px;
+  background: #f3f7fb;
+  font-weight: 500;
+  color: #536981;
+  border-bottom: 1px solid var(--line);
+}
+.quickList th:first-child {
+  width: 38%;
+}
+.quickList th:last-child {
+  width: 26%;
+}
+.quickList th + th {
+  border-left: 1px solid #e3eaf1;
+}
+#quickRows tr {
+  cursor: pointer;
+  outline-offset: -2px;
+}
+#quickRows tr + tr td {
+  border-top: 1px solid var(--faint);
+}
+#quickRows tr:hover,
+#quickRows tr:focus-visible {
+  background: var(--pale);
+  color: #095cbd;
+}
+#quickRows tr:focus-visible {
+  outline: 2px solid #68a8ef;
+}
+#quickRows td {
+  height: 45px;
+  font-size: 14px;
+}
+#quickRows td:first-child {
+  font-weight: 500;
+}
+#quickRows td:first-child svg {
+  margin: 0 11px 2px 0;
+  width: 17px;
+  height: 17px;
+  color: #397acc;
+}
+#quickRows td:nth-child(2) {
+  font: 13px var(--mono);
+}
+#quickRows td:last-child svg {
+  float: right;
+  margin: 2px 0 0 6px;
+  color: #91a6bd;
+}
+#quickRows tr:hover td:last-child svg {
+  color: var(--blue);
+}
+#quickEmpty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  min-height: 167px;
+  color: var(--dim);
+}
+#quickNew {
+  height: 32px;
+}
+.landing .address strong {
+  color: var(--dim);
+  font-size: 13px;
+  font-weight: 400;
+}
+.landing .meter strong,
+.landing .facts span:last-child,
+.landing #ms,
+.landing #nproc,
+.landing #iface {
+  color: #8292a6;
+  font-weight: 400;
+}
+.landing #iface {
+  cursor: default;
+  width: 64px;
+}
+.landing .miniHead span {
+  color: #536b85;
+}
+.landing .miniHead {
+  background: #edf3fa;
+}
+.landing .startBlank {
+  display: grid;
+  place-items: center;
+  height: clamp(60px, 11vh, 124px);
+  color: #93a4b7;
+}
+.landing .plot {
+  background: repeating-linear-gradient(to bottom, #e8eef5 0 1px, transparent 1px 25%);
+  border-bottom: 1px solid #dce6ef;
+}
+@media (max-width: 1150px) {
+  #quickConnect {
+    width: 90%;
+  }
+  .quickList th,
+  .quickList td {
+    padding: 0 12px;
+  }
+}
+@media (max-height: 690px) {
+  #welcome {
+    grid-template-rows: 10% minmax(0, 1fr) 6%;
+  }
+}

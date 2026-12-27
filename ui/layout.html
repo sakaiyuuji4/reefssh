@@ -1,0 +1,191 @@
+<main id="desktop" class="landing">
+  <aside id="monitor">
+    <header class="bar">
+      <b><i data-i="Activity"></i>系统监控</b><span class="push state" id="state"></span>
+    </header>
+    <div class="measurements">
+      <section class="summary">
+        <div class="address">
+          <i data-i="Server"></i><strong id="address"></strong
+          ><button id="ipCopy" title="复制主机地址" data-i="Copy" disabled></button>
+        </div>
+        <div class="facts"><span>运行时长</span><span id="uptime"></span></div>
+        <div class="facts" title="最近 1、5、15 分钟的平均负载">
+          <span>系统负载</span><span id="load"></span>
+        </div>
+        <div id="meters"></div>
+        <div id="metricError" hidden></div>
+      </section>
+      <section class="mini">
+        <h3>
+          <i data-i="Cpu"></i>进程 <small id="nproc"></small
+          ><button class="push textlink" id="allProcs" title="打开进程管理器" disabled>
+            更多<i data-i="ChevronRight"></i>
+          </button>
+        </h3>
+        <div id="miniTable"></div>
+      </section>
+      <section class="net">
+        <h3>
+          <i data-i="Network"></i>网络速率<select
+            id="iface"
+            class="push"
+            title="选择网卡"
+            disabled
+          ></select>
+        </h3>
+        <div id="rates"></div>
+        <div class="plot" id="networkChart"></div>
+        <div class="latency">
+          <span>SSH 延迟</span><b id="ms"></b><span class="push" id="duration"></span>
+        </div>
+        <div class="plot" id="pingChart"></div>
+      </section>
+      <section class="storage">
+        <h3><i data-i="HardDrive"></i>磁盘占用<span class="push dim">已用 / 总量</span></h3>
+        <div id="volumes"></div>
+      </section>
+    </div>
+  </aside>
+  <div id="sidebarSizer" class="sizer"></div>
+  <article>
+    <header class="bar top">
+      <button id="manage" title="连接管理器  Ctrl+Shift+O" data-i="FolderOpen"></button>
+      <div id="tabs"></div>
+      <button id="plus" title="新建会话" data-i="Plus"></button>
+      <div class="push"></div>
+      <button id="new" class="primary"><i data-i="Plus"></i>新建连接</button>
+      <em></em>
+      <button id="showMonitor" title="显示或隐藏系统监控" data-i="PanelLeft"></button>
+      <button id="showBottom" title="显示或隐藏下方面板" data-i="PanelBottom" disabled></button>
+      <button id="prefs" title="设置" data-i="Settings"></button>
+    </header>
+    <section id="welcome" aria-labelledby="quickTitle">
+      <div id="quickConnect">
+        <div class="quickHeading">
+          <h2 id="quickTitle"><i data-i="PlugZap"></i>快速连接</h2>
+          <span id="quickCount" class="push dim"></span>
+        </div>
+        <div class="quickList">
+          <table aria-labelledby="quickTitle">
+            <thead>
+              <tr>
+                <th scope="col">服务器名称</th>
+                <th scope="col">IP 地址</th>
+                <th scope="col">使用账号</th>
+              </tr>
+            </thead>
+            <tbody id="quickRows"></tbody>
+          </table>
+          <div id="quickEmpty" hidden>
+            <p>还没有保存的连接</p>
+            <button id="quickNew" class="primary"><i data-i="Plus"></i>新建 SSH 连接</button>
+          </div>
+        </div>
+      </div>
+    </section>
+    <div id="terminal">
+      <div id="terms"></div>
+      <div id="searchBar" hidden>
+        <i data-i="Search"></i><input id="find" placeholder="搜索终端" autocomplete="off" />
+        <button id="prevHit" data-i="ChevronUp" title="上一处"></button
+        ><button id="nextHit" data-i="ChevronDown" title="下一处"></button>
+        <button id="endFind" data-i="X" title="关闭查找"></button>
+      </div>
+      <div id="cmdBar">
+        <i data-i="Terminal"></i>
+        <input
+          id="cmd"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="输入命令，回车执行"
+          maxlength="4096"
+        />
+        <button id="execute" data-i="CornerDownLeft" title="执行命令"></button>
+        <em></em>
+        <button id="history"><i data-i="History"></i>历史</button>
+        <button id="copy" title="复制选中内容  Ctrl+Shift+C" data-i="Copy"></button>
+        <button id="paste" title="粘贴  Ctrl+Shift+V" data-i="ClipboardPaste"></button>
+        <button id="search" title="查找  Ctrl+Shift+F" data-i="Search"></button>
+        <button id="scrollEnd" title="滚动到底部" data-i="ArrowDownToLine"></button>
+        <button id="full" title="专注模式  F11" data-i="Maximize"></button>
+        <section id="recent" hidden>
+          <h3>
+            <i data-i="History"></i>历史命令<button class="push textlink" id="clearRecent">
+              清空列表</button
+            ><button id="hideRecent" data-i="X" title="关闭"></button>
+          </h3>
+          <input
+            type="search"
+            id="recentFilter"
+            placeholder="搜索命令，选择后填入输入框"
+            autocomplete="off"
+          />
+          <div id="recentItems"></div>
+        </section>
+      </div>
+    </div>
+    <div id="split" class="sizer"><span></span></div>
+    <div id="bottom">
+      <nav>
+        <button data-pane="files"><i data-i="Folder"></i>文件</button>
+        <button data-pane="commands"><i data-i="SquareTerminal"></i>命令</button>
+        <button data-pane="processes"><i data-i="Activity"></i>进程</button>
+        <button data-pane="interfaces"><i data-i="Network"></i>网络</button>
+        <span class="push" id="progress"></span>
+        <button id="addComponent" data-i="Plus" title="添加组件" aria-label="添加组件"></button>
+        <button id="grow" data-i="ChevronsUpDown" title="展开或还原面板"></button
+        ><button id="hideBottom" data-i="ChevronDown" title="收起面板"></button>
+      </nav>
+      <div id="files" class="pane">
+        <div id="toolbar">
+          <button id="back" title="后退" data-i="ArrowLeft"></button>
+          <button id="forward" title="前进" data-i="ArrowRight"></button>
+          <button id="up" title="上级文件夹" data-i="ArrowUp"></button>
+          <button id="home" title="主目录" data-i="House"></button>
+          <div id="pathBox">
+            <div id="crumbs"></div>
+            <input id="path" hidden spellcheck="false" autocomplete="off" />
+            <button id="pathHistory" title="最近访问" data-i="ChevronDown"></button>
+            <button id="refresh" title="刷新" data-i="RefreshCw"></button>
+          </div>
+          <button id="mkdir" title="新建文件夹" data-i="FolderPlus"></button>
+          <em></em>
+          <button id="upload"><i data-i="Upload"></i>上传</button>
+          <button id="download"><i data-i="Download"></i>下载</button>
+          <label class="filter"
+            ><i data-i="Search"></i><input id="fileQuery" placeholder="筛选文件" type="search"
+          /></label>
+        </div>
+        <div class="explorer">
+          <div id="tree"></div>
+          <div class="sizer" id="treeSizer"></div>
+          <div id="listing" tabindex="0"></div>
+        </div>
+      </div>
+      <div id="secondary" class="pane" hidden>
+        <div class="tools">
+          <b id="panelLabel"></b
+          ><label class="filter"
+            ><i data-i="Search"></i><input id="query" type="search" placeholder="筛选"
+          /></label>
+          <span class="push dim" id="panelInfo"></span
+          ><button id="chooseColumns" hidden title="也可右键单击表头">
+            <i data-i="SlidersHorizontal"></i>列</button
+          ><button id="openProcesses" hidden><i data-i="Maximize2"></i>进程管理器</button
+          ><button id="panelAction"></button>
+        </div>
+        <div id="results"></div>
+      </div>
+      <section id="commandDesk" class="pane" hidden></section>
+      <section id="componentDesk" class="pane" hidden></section>
+    </div>
+    <footer>
+      <span id="session"></span><em></em><span id="status"></span
+      ><span class="push" id="cursorSize"></span><em></em>UTF-8<em></em><span id="transport"></span>
+    </footer>
+  </article>
+</main>
+<div id="popover" hidden></div>
+<dialog id="dialog"></dialog>
+<div id="toast" role="status" hidden></div>

@@ -1,0 +1,202 @@
+#componentTabs {
+  display: flex;
+  min-width: 0;
+  height: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+#componentTabs button {
+  flex: none;
+}
+#addComponent {
+  color: var(--blue);
+}
+#bottom nav {
+  container-type: inline-size;
+}
+@container (max-width: 880px) {
+  #componentTabs:has(.componentTab) button {
+    padding: 0 10px;
+    gap: 4px;
+  }
+}
+@container (max-width: 745px) {
+  #componentTabs:has(.componentTab) button {
+    padding: 0 8px;
+  }
+  #componentTabs:has(.componentTab) svg {
+    display: none;
+  }
+}
+.componentPicker .content {
+  gap: 0;
+  padding: 7px 14px;
+}
+.componentChoice,
+.componentChoice > button:first-child {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.componentChoice {
+  padding: 5px 4px;
+}
+.componentChoice + .componentChoice {
+  border-top: 1px solid var(--faint);
+}
+.componentChoice > button:first-child {
+  justify-content: flex-start;
+  flex: 1;
+  height: 60px;
+  padding: 0 10px;
+  text-align: left;
+}
+.componentChoice > button:first-child svg {
+  width: 22px;
+  height: 22px;
+  color: var(--blue);
+}
+.componentChoice small {
+  display: block;
+  margin-top: 3px;
+}
+.componentChoice > button:last-child {
+  padding: 0 10px;
+  color: var(--blue);
+  border: 1px solid #cbd9eb;
+}
+.componentChoice > button[data-remove] {
+  color: var(--dim);
+}
+.componentPicker .content p {
+  padding: 7px 12px;
+}
+#componentDesk {
+  container-type: inline-size;
+}
+#componentDesk .tools {
+  padding: 0 12px;
+  gap: 8px;
+}
+#componentDesk .tools > b {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+#componentDesk .tools > b svg,
+#componentRefresh svg {
+  color: var(--blue);
+}
+#componentDesk .tools .filter {
+  flex: 1;
+  max-width: 236px;
+  min-width: 95px;
+}
+#componentFilter {
+  height: 28px;
+  border: 1px solid #cfd9e4;
+  border-radius: 4px;
+  padding: 0 7px;
+  font-size: 12.5px;
+}
+#componentInfo,
+#componentDesk .toolName > * {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#componentRefresh {
+  flex: none;
+}
+#componentRefresh:disabled svg {
+  color: currentColor;
+}
+#componentAlert {
+  color: #86510f;
+  background: #fffaed;
+  padding: 7px 14px;
+  border-bottom: 1px solid #efe2ca;
+  line-height: 1.6;
+  font-size: 12px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  user-select: text;
+  max-height: 45%;
+}
+#componentContent {
+  flex: 1;
+  overflow: auto;
+  min-height: 0;
+  --row: 47px;
+}
+#componentDesk[data-tool='pm2'] #componentContent {
+  --min: 842px;
+  --cols: 54px minmax(134px, 2fr) minmax(98px, 1fr) 78px 78px 89px 68px 98px 145px;
+}
+#componentDesk[data-tool='docker'] #componentContent {
+  --min: 697px;
+  --cols: minmax(150px, 1.2fr) minmax(125px, 1fr) minmax(148px, 1.3fr) minmax(129px, 1fr) 145px;
+}
+#componentDesk .toolName {
+  flex-direction: column;
+  justify-content: center;
+  align-items: stretch;
+  gap: 0;
+}
+#componentDesk .toolName > * {
+  display: block;
+}
+#componentDesk .toolName .dot {
+  margin-right: 6px;
+}
+#componentContent .toolActions {
+  position: sticky;
+  right: 0;
+  gap: 4px;
+  padding: 0 8px;
+  background: inherit;
+  border-left: 1px solid var(--faint);
+}
+#componentContent .head .toolActions {
+  color: #50657d;
+  justify-content: center;
+  font-size: 12.5px;
+}
+#componentContent .toolRow:nth-child(even):not(:hover) {
+  background: #fff;
+}
+.toolRow > span:not(.toolActions) {
+  user-select: text;
+}
+.toolActions button {
+  color: var(--blue);
+  font-size: 12px;
+  gap: 4px;
+  padding: 0 7px;
+}
+.toolActions button svg {
+  width: 14px;
+}
+.toolActions [data-action='start'] {
+  color: #07845f;
+  background: #e4f7ed;
+}
+.toolActions [data-action='stop'] {
+  color: #b64b41;
+}
+.toolActions [data-action='stop']:hover {
+  background: #ffedec;
+}
+@container (max-width: 708px) {
+  #componentDesk .tools {
+    gap: 4px;
+    padding: 0 7px;
+  }
+  #componentDesk .tools button {
+    padding: 0 7px;
+  }
+  #componentDesk .tools > b svg {
+    display: none;
+  }
+}

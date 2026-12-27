@@ -1,0 +1,33 @@
+[package]
+name = "reefssh"
+version = "0.2.0"
+description = "Windows SSH and SFTP client with Linux process and network monitoring"
+license = "MIT"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ReefSSH"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+russh = { version = "0.67.1", default-features = false, features = ["ring", "key-rsa", "key-ecdsa", "key-encryption", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem"] }
+russh-sftp = "2.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tao = "0.38"
+wry = "0.58.2"
+rfd = "0.15"
+arboard = { version = "3", default-features = false }
+zeroize = "1"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+opt-level = 2

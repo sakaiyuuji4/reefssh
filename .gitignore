@@ -1,0 +1,17 @@
+/.build/
+/target/
+/HarborData/
+/dist/
+/界面预览.png
+/WebView2Loader.dll
+**/HarborData/
+*.exe
+*.zip
+*.key
+*.pem
+*.ppk
+.env
+connections.json
+node_modules/
+/.idea/
+/.vscode/
