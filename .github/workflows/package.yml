@@ -1,9 +1,6 @@
 name: Package ReefSSH
 
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       publish:
