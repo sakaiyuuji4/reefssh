@@ -209,7 +209,11 @@ impl Harness {
         let mut output = Vec::new();
         loop {
             let chunk = self.event("output").await;
-            output.extend(STANDARD.decode(chunk["base64"].as_str().unwrap()).unwrap());
+            if let Some(text) = chunk["text"].as_str() {
+                output.extend_from_slice(text.as_bytes());
+            } else {
+                output.extend(STANDARD.decode(chunk["base64"].as_str().unwrap()).unwrap());
+            }
             if String::from_utf8_lossy(&output).contains(&expected) {
                 break;
             }
@@ -1755,19 +1759,14 @@ async fn monitor_visibility_and_frame_backpressure_are_independent_of_terminal_a
         "a second full frame was delivered without a matching acknowledgement"
     );
     h.send(json!({"op":"ack","frame":1}));
-    let light = h.event("lightMetrics").await;
-    assert_eq!(light["monitor"], "background");
-    assert_eq!(light["frame"], 2);
-    h.send(json!({"op":"ack","frame":2}));
-    assert!(
-        timeout(Duration::from_millis(1200), h.event("lightMetrics"))
-            .await
-            .is_err(),
-        "hidden sessions should not keep polling at the foreground rate"
-    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let requests = h.requests().await;
+    assert_eq!(requests["light"], 0, "hidden sessions should not poll load");
+    assert_eq!(requests["full"], 1, "only the initial summary should run");
     h.send(json!({"op":"processView","monitor":"network","enabled":true}));
     let network = h.event("metrics").await;
     assert_eq!(network["monitor"], "network");
+    assert_eq!(network["frame"], 2);
     assert_eq!(network["data"]["processCount"], 0);
     assert_eq!(network["data"]["detailed"], false);
     assert!(!network["data"]["nets"].as_array().unwrap().is_empty());

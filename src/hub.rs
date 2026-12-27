@@ -615,12 +615,14 @@ impl Hub {
                 self.sessions.remove(&id);
             }
             "component" => {
-                self.plugins.authorize(cmd)?;
+                // Keep routing fields for dispatch errors without cloning the script.
+                let mut request = cmd.clone();
+                self.plugins.authorize(&mut request)?;
                 self.sessions
                     .get_mut(&id)
                     .context(tr("会话未连接", "Not connected"))?
                     .link
-                    .dispatch(cmd.clone())?;
+                    .dispatch(request)?;
             }
             _ => match self.sessions.get_mut(&id) {
                 Some(s) => s.link.dispatch(cmd.take())?,

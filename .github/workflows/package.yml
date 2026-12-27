@@ -67,7 +67,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ vars.REEFSSH_PLUGIN_REPOSITORY }}
-          ref: 0c462e01b2c207ea4d609541d8775e62b2c18790
+          ref: ce2a3d1a120ecf3b431e1e5800907717f91a162c
           path: .build/portable/plugins
           persist-credentials: false
       - name: Build and check the installer, then run the GNU test suite
@@ -123,7 +123,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ vars.REEFSSH_PLUGIN_REPOSITORY }}
-          ref: 0c462e01b2c207ea4d609541d8775e62b2c18790
+          ref: ce2a3d1a120ecf3b431e1e5800907717f91a162c
           path: .build/portable/plugins
           persist-credentials: false
       - name: Test on the native Mac architecture

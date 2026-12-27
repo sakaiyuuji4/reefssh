@@ -24,6 +24,8 @@ pub struct Source {
 #[serde(deny_unknown_fields)]
 struct Manifest {
     api: u8,
+    #[serde(default)]
+    runtime: Runtime,
     id: String,
     tab: String,
     name: String,
@@ -31,6 +33,25 @@ struct Manifest {
     title: String,
     description: String,
     actions: Vec<String>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Runtime {
+    #[default]
+    Python3,
+    Node,
+    Sh,
+}
+
+impl Runtime {
+    fn entry(self) -> &'static str {
+        match self {
+            Self::Python3 => "remote.py",
+            Self::Node => "remote.js",
+            Self::Sh => "remote.sh",
+        }
+    }
 }
 struct Plugin {
     meta: Manifest,
@@ -115,7 +136,13 @@ fn argument(key: &str) -> bool {
     property(key)
         && !matches!(
             key,
-            "op" | "tool" | "action" | "id" | "token" | "remoteSource" | "sshPort"
+            "op" | "tool"
+                | "action"
+                | "id"
+                | "token"
+                | "remoteSource"
+                | "remoteRuntime"
+                | "sshPort"
         )
 }
 
@@ -205,9 +232,9 @@ struct Catalog {
 #[derive(Clone, Default)]
 pub struct Registry(Arc<Mutex<Catalog>>);
 
-// Digest of the external API 2 collection at 0c462e0. No plugin code is
+// Digest of the external API 2 collection at ce2a3d1. No plugin code is
 // embedded. Unknown or edited collections still need explicit approval.
-const COMPANION_SHA256: &str = "f537942d36dea0be76f517b80e6ff4bdc3693e58f145fe35993f66e9c0a33261";
+const COMPANION_SHA256: &str = "9713a63c58e3a29b2183e0281ab7037ea3c897945f89b6c11f2ce7b2a6798958";
 
 fn companion_directory(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
@@ -342,7 +369,7 @@ fn scan(path: &Path) -> Result<Catalog> {
         validate_view(&view, &meta).with_context(|| {
             crate::trf!("插件 {} 视图无效", "Invalid view for plugin {}", meta.name)
         })?;
-        let remote = read(&dir, "remote.py", &mut hash)?;
+        let remote = read(&dir, meta.runtime.entry(), &mut hash)?;
         bytes += definition.len() + remote.len();
         ensure!(
             bytes <= 8 * 1024 * 1024,
@@ -449,8 +476,8 @@ impl Registry {
                 .collect::<Vec<_>>()
                 .join(tr("、", ", "));
             let message = crate::trf!(
-                "目录：{}\n插件：{}\nSHA-256：{}\n\n打开插件会以当前 SSH 账号在服务器上执行目录中的 Python 脚本。请先核对来源，内容改变后需要重新确认。",
-                "Folder: {}\nPlugins: {}\nSHA-256: {}\n\nOpening a plugin runs its Python script on the server using your SSH account. Verify the source before continuing. Changes require approval again.",
+                "目录：{}\n插件：{}\nSHA-256：{}\n\n插件将以当前 SSH 账号在服务器上执行命令。请核对来源。",
+                "Folder: {}\nPlugins: {}\nSHA-256: {}\n\nPlugins run commands on the server as your SSH user. Verify the source.",
                 path.display(),
                 names,
                 catalog.source.as_ref().unwrap().sha256
@@ -494,6 +521,7 @@ impl Registry {
             )
         );
         cmd["remoteSource"] = json!(plugin.remote);
+        cmd["remoteRuntime"] = json!(plugin.meta.runtime);
         Ok(())
     }
 }
@@ -512,20 +540,123 @@ pub fn command(cmd: &Value) -> Result<(String, &str)> {
     let code = cmd["remoteSource"]
         .as_str()
         .context(tr("插件未授权", "Plugin not authorized"))?;
-    let mut request = cmd.clone();
-    for key in ["id", "op", "remoteSource"] {
-        request.as_object_mut().unwrap().remove(key);
+    let mut prefix = format!("# REEF_COMPONENT {tool} {action}\n");
+    let runtime = cmd["remoteRuntime"].as_str().unwrap_or("python3");
+    let fields =
+        cmd.as_object().unwrap().iter().filter(|(key, _)| {
+            !matches!(key.as_str(), "id" | "op" | "remoteSource" | "remoteRuntime")
+        });
+    if runtime == "sh" {
+        // Short flags and identifiers only. Never substitute arguments in a script.
+        prefix.push_str(&format!("sh -s -- {action}"));
+        for (key, value) in fields {
+            if !argument(key) {
+                continue;
+            }
+            let value = match value {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => bail!(tr("无效的插件参数", "Invalid plugin parameter.")),
+            };
+            ensure!(
+                value.len() <= 1024
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)),
+                tr("无效的插件参数", "Invalid plugin parameter.")
+            );
+            prefix.push_str(&format!(" {key}={value}"));
+        }
+    } else {
+        let interpreter = match runtime {
+            "python3" => "python3 -I -B -",
+            "node" => "node -",
+            _ => bail!(tr("不支持的插件类型", "Unsupported plugin type.")),
+        };
+        let args: BTreeMap<_, _> = fields.collect();
+        let encoded = STANDARD.encode(serde_json::to_vec(&args)?);
+        prefix.push_str(&format!("{interpreter} '{encoded}'"));
     }
-    let encoded = STANDARD.encode(serde_json::to_vec(&request)?);
     ensure!(
-        encoded.len() <= 16384,
+        prefix.len() <= 16 * 1024,
         tr("插件参数过长", "Plugin arguments too long")
     );
-    Ok((
-        format!("# REEF_COMPONENT {tool} {action}\npython3 -I -B - '{encoded}'"),
-        code,
-    ))
+    Ok((prefix, code))
 }
+
+const LOG_LIMIT: usize = 256 * 1024;
+const TEXT_HEADER: &[u8] = b"REEF_TEXT\n";
+const ROWS_HEADER: &[u8] = b"REEF_ROWS\n";
+
+// Skip login banners, stopping at the first header so log text stays opaque.
+fn shell_payload(mut buf: &[u8]) -> &[u8] {
+    let banner = &buf[..buf.len().min(8192)];
+    for line in banner.split_inclusive(|b| *b == b'\n') {
+        if line == TEXT_HEADER || line == ROWS_HEADER {
+            break;
+        }
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        buf = &buf[line.len()..];
+    }
+    buf
+}
+
+pub fn log_overflow(buf: &[u8]) -> bool {
+    buf.len() > LOG_LIMIT
+        && shell_payload(buf)
+            .strip_prefix(TEXT_HEADER)
+            .is_some_and(|log| log.len() > LOG_LIMIT)
+}
+
+fn unsafe_char(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\t' | '\n'))
+        || matches!(c, '\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+}
+
+pub fn shell_response(buf: &[u8]) -> Result<Vec<Value>> {
+    let payload = shell_payload(buf);
+    if let Some(log) = payload.strip_prefix(TEXT_HEADER) {
+        let mut message = String::from_utf8_lossy(&log[..log.len().min(LOG_LIMIT)])
+            .replace("\r\n", "\n")
+            .replace(unsafe_char, " ");
+        if log.len() > LOG_LIMIT || message.len() > LOG_LIMIT {
+            message.truncate(message.floor_char_boundary(LOG_LIMIT - 64));
+            message.push_str(tr(
+                "\n… 日志已截断（256 KiB）",
+                "\n… Log truncated (256 KiB)",
+            ));
+        }
+        return Ok(vec![json!({"message":message})]);
+    }
+    let Some(data) = payload.strip_prefix(ROWS_HEADER) else {
+        return response(buf);
+    };
+    let invalid = tr(
+        "插件列表过大或格式异常",
+        "Invalid or oversized plugin list.",
+    );
+    let mut rows = Vec::new();
+    let mut ids = HashSet::new();
+    for line in data.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+        ensure!(rows.len() < 16384, invalid);
+        let mut row: Value = serde_json::from_slice(line).context(invalid)?;
+        if let Some(id) = row["id"].as_str() {
+            ensure!(!id.is_empty() && ids.insert(id.to_owned()), invalid);
+        }
+        for value in row.as_object_mut().context(invalid)?.values_mut() {
+            if let Value::String(s) = value
+                && s.contains(unsafe_char)
+            {
+                *s = s.replace(unsafe_char, "?");
+            }
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 pub fn response(buf: &[u8]) -> Result<Vec<Value>> {
     let line = buf
         .rsplit(|b| *b == b'\n')
@@ -634,10 +765,10 @@ mod tests {
         let loader = Registry::default();
         let emit: Emit = Arc::new(|_| {});
         loader.restore(&db, &emit)?;
-        let mut request =
-            json!({"tool":"unit","action":"list","remoteSource":"override","zone":"x'\n"});
+        let mut request = json!({"tool":"unit","action":"list","remoteSource":"override","remoteRuntime":"sh","zone":"x'\n"});
         loader.authorize(&mut request)?;
         let (shell, body) = command(&request)?;
+        assert!(shell.contains("\npython3 -I -B - "));
         assert_eq!(body, "print('original')");
         assert_eq!(shell.lines().count(), 2);
         assert!(!shell.contains("override"));
@@ -694,6 +825,55 @@ mod tests {
         }
         assert!(serde_json::from_value::<View>(json!({"reader":"x","script":"bad"})).is_err());
     }
+    #[test]
+    fn runtimes_pass_only_data_as_arguments() -> Result<()> {
+        let mut request = json!({"remoteRuntime":"sh","remoteSource":"script","tool":"engine","action":"logs","target":"abc","name":"api-1.test","lines":200,"id":"private","op":"component"});
+        let (script, source) = command(&request)?;
+        assert_eq!(source, "script");
+        assert_eq!(
+            script,
+            "# REEF_COMPONENT engine logs\nsh -s -- logs lines=200 name=api-1.test target=abc"
+        );
+        for value in ["a b", "a;true", "x\n", "$(true)", "'"] {
+            request["name"] = json!(value);
+            assert!(command(&request).is_err());
+        }
+        request["remoteRuntime"] = json!("node");
+        let (script, _) = command(&request)?;
+        let encoded = script
+            .split_once("\nnode - '")
+            .unwrap()
+            .1
+            .strip_suffix('\'')
+            .unwrap();
+        let args: Value = serde_json::from_slice(&STANDARD.decode(encoded)?)?;
+        assert_eq!(
+            args,
+            json!({"tool":"engine","action":"logs","target":"abc","name":"'","lines":200})
+        );
+        request["remoteRuntime"] = json!("unknown");
+        assert!(command(&request).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn command_output_is_bounded_and_sanitized() -> Result<()> {
+        let rows =
+            shell_response(b"Welcome!\r\nREEF_ROWS\n{\"id\":\"abc\",\"name\":\"app\\u001b\"}\n")?;
+        assert_eq!(rows, [json!({"id":"abc","name":"app?"})]);
+        assert!(shell_response(b"REEF_ROWS\n{\"id\":\"1\"}\n{\"id\":\"1\"}").is_err());
+        assert!(shell_response(b"{\"ok\":false,\"text\":\"failed\"}").is_err());
+        let mut log = b"Welcome!\nREEF_TEXT\none\r\ntwo\x1b\xff\nREEF_ROWS\n".to_vec();
+        assert!(!log_overflow(&log));
+        log.extend("日志".repeat(LOG_LIMIT / 3).as_bytes());
+        assert!(log_overflow(&log));
+        let data = shell_response(&log)?;
+        let text = data[0]["message"].as_str().unwrap();
+        assert!(text.starts_with("one\ntwo \u{fffd}\nREEF_ROWS\n"));
+        assert!(text.len() <= LOG_LIMIT && text.contains("256 KiB"));
+        Ok(())
+    }
+
     #[test]
     fn language_changes_local_diagnostics_only() {
         use crate::i18n::Language;

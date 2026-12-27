@@ -45,7 +45,7 @@ cargo test --release --locked integration_tests -- --ignored --nocapture
 
 ### 便携版独立插件
 
-将独立插件仓库 `0c462e01b2c207ea4d609541d8775e62b2c18790` 的五个目录放在 `dist/plugins` 下。测试从指定程序路径推导插件目录，只读清单、视图和脚本，检查整个集合的 SHA-256，不启动客户端或执行远端脚本。
+将独立插件仓库 `ce2a3d1a120ecf3b431e1e5800907717f91a162c` 的五个目录放在 `dist/plugins` 下。测试从指定程序路径推导插件目录，只读清单、视图和脚本，检查整个集合的 SHA-256，不启动客户端或执行远端脚本。
 
 ```powershell
 $env:REEFSSH_TEST_PORTABLE = Join-Path $PWD 'dist/ReefSSH.exe'
@@ -72,7 +72,7 @@ Windows 下，回环测试用 `CREATE_NO_WINDOW` 启动 Node。只编译全部�
 | 上传 | 文件夹中断和暂停后的续传、同名冲突保护、成功后才由临时文件改为目标文件名 |
 | 下载 | 多选文件与目录、同名保护、按批限速、暂停继续、断开后手动恢复、读失败后从断点重试 |
 
-回环环境不执行真实 Linux 采集脚本，不能代替发行版兼容性、真实网络延迟和服务器 CPU 测试。插件的 Python 和交互测试由独立插件仓库维护。
+回环环境不执行真实 Linux 采集脚本，不能代替发行版兼容性、真实网络延迟和服务器 CPU 测试。插件的 Shell、Node.js 和 Python 测试由独立插件仓库维护。
 
 ## 3. 原生桌面手动检查
 

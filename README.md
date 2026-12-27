@@ -71,7 +71,7 @@ Click **More** next to **Processes** to open **Process Manager**. Select a proce
 - Enter a local note of up to 50 characters and press Enter or click **Save**. To remove it, clear the field and save. Reconnecting keeps the note for the same process. A restarted process needs a new note.
 - Select an interface in the sidebar for a live graph. Compare rates and totals under **Network**. Click a disk mount to open it in **Files**.
 
-Regular monitoring requires SSH command execution, Linux `/proc`, `sh`, `awk`, and `df`. Foreground sampling defaults to two seconds and can be set to 1–30 seconds. Rates need two samples. A process using one logical core registers as 100% CPU. Background sessions and sessions with no visible monitor check the load average at most once every 15 seconds.
+Regular monitoring requires SSH command execution, Linux `/proc`, `sh`, `awk`, and `df`. Foreground sampling defaults to two seconds and can be set to 1–30 seconds. Rates need two samples. A process using one logical core registers as 100% CPU. In regular mode, monitoring pauses in background tabs or when all monitors are hidden. It resumes when a monitor is visible again.
 
 **Low load** keeps terminals and active transfers available across all sessions. It pauses process, disk, and network sampling and checks `/proc/loadavg` at most once every 30 seconds per connection. New sessions wait to load their file lists until you switch the mode off.
 
@@ -136,9 +136,9 @@ Choose **New group**, name it, and enter one or more commands. Use the folder op
 
 ReefSSH includes the terminal, monitoring, file browser, and commands. The five plugins below live in a separate repository. Obtain their folders separately and keep them on your computer. Plugin authors supply their own labels and messages, which may appear in another language.
 
-The native client uses **plugin API 2**. Each plugin folder contains a `plugin.json` manifest with `"api": 2`, a `view.json` interface definition, and a `remote.py` script. When upgrading from v0.3.0, replace plugins that use JavaScript views.
+The native client uses **plugin API 2**. Each plugin folder contains a `plugin.json` manifest with `"api": 2`, a `view.json` interface definition, and one remote script (`remote.sh`, `remote.js`, or `remote.py`). When upgrading from v0.3.0, replace plugins that use JavaScript views.
 
-**Portable setup.** Place the five folders from plugin revision `0c462e0` inside `plugins` next to `ReefSSH.exe` or alongside `ReefSSH.app` on macOS. On startup, ReefSSH checks the complete set against its expected SHA-256 digest. Connect to a server with **Low load** off, click **+** in the lower pane and select **Add** next to a plugin. Only opening its tab starts a server request.
+**Portable setup.** Place the five folders from plugin revision `ce2a3d1` inside `plugins` next to `ReefSSH.exe` or alongside `ReefSSH.app` on macOS. On startup, ReefSSH checks the complete set against its expected SHA-256 digest. Connect to a server with **Low load** off, click **+** in the lower pane and select **Add** next to a plugin. Only opening its tab starts a server request.
 
 **Custom setup.** A manually selected folder takes precedence. Use this option for other versions, edited files or a subset of plugins. **Disconnect** also disables automatic discovery on subsequent launches.
 
@@ -147,7 +147,7 @@ The native client uses **plugin API 2**. Each plugin folder contains a `plugin.j
 3. Check the source, path, plugin names, and SHA-256 digest. Confirm trust and click **Add** for each tab you want, up to 24. Removing a tab leaves the service running.
 4. After editing plugin files, select the directory again and confirm trust. Restart ReefSSH when replacing the active directory or using **Disconnect** to detach it.
 
-**Only use reviewed code in a directory writable by trusted users.** The SHA-256 digest detects changes but cannot authenticate the author. Opening a plugin runs Python 3 over SSH with your login account’s permissions. Required commands must be available to the non-interactive shell.
+**Only use reviewed code in a directory writable by trusted users.** The SHA-256 digest detects changes but cannot authenticate the author. Plugins run over SSH with your login account’s permissions. Docker uses `sh` and the Docker CLI. PM2 uses Node.js. Only Nginx, Caddy and firewalld require Python 3. The commands must be available in a non-interactive shell.
 
 | Plugin | Use |
 | --- | --- |

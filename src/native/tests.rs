@@ -407,7 +407,14 @@ fn portable_plugins_are_registered_before_init_and_run_only_on_demand() -> anyho
         assert_eq!(request["tool"], tool);
         assert_eq!(request["action"], "list");
         registry.authorize(&mut request)?;
-        assert!(!crate::components::command(&request)?.1.is_empty());
+        let (command, source) = crate::components::command(&request)?;
+        assert!(!source.is_empty());
+        let expected = match tool.as_str().unwrap() {
+            "docker" => "sh -s -- list",
+            "pm2" => "node - ",
+            _ => "python3 -I -B - ",
+        };
+        assert!(command.lines().nth(1).unwrap().starts_with(expected));
     }
     assert_eq!(app.plugins.tabs().len(), 5);
     Ok(())

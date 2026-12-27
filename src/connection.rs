@@ -35,7 +35,6 @@ type LoginSecret = (Zeroizing<String>, Option<PasswordGrant>);
 type SecretPrompt = Arc<Mutex<Option<oneshot::Sender<LoginSecret>>>>;
 const WAIT: Duration = Duration::from_secs(18);
 const LIGHT_INTERVAL: Duration = Duration::from_secs(30);
-const BACKGROUND_INTERVAL: Duration = Duration::from_secs(15);
 const STARTUP_BYTES: usize = 256 * 1024;
 const WINDOW: usize = 32;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,9 +64,6 @@ struct MonitorOptions {
     view: MonitorView,
 }
 impl MonitorOptions {
-    fn light(self) -> bool {
-        self.low_load || self.view == MonitorView::Background
-    }
     fn changed(self, other: &Self) -> bool {
         self.view != other.view
             || self.detailed != other.detailed
@@ -404,6 +400,33 @@ fn dimensions(cmd: &Value) -> (u32, u32) {
     )
 }
 
+fn terminal_output(data: impl AsRef<[u8]>) -> Value {
+    let data = data.as_ref();
+    // SSH can split a UTF-8 character across packets. Preserve those bytes
+    // for the terminal's streaming parser, just like other binary output.
+    match std::str::from_utf8(data) {
+        Ok(text) => json!({"type":"output","text":text,"ack":true}),
+        Err(_) => json!({"type":"output","base64":STANDARD.encode(data),"ack":true}),
+    }
+}
+
+#[test]
+fn terminal_output_preserves_split_utf8_and_binary_bytes() {
+    let text = "\x1b[32m已连接\r\n";
+    assert_eq!(
+        terminal_output(text),
+        json!({"type":"output","text":text,"ack":true})
+    );
+    for bytes in [b"\xe4\xb8", b"\xad!", b"\xff\0"] {
+        let event = terminal_output(bytes);
+        assert_eq!(event["ack"], true);
+        assert_eq!(
+            STANDARD.decode(event["base64"].as_str().unwrap()).unwrap(),
+            *bytes
+        );
+    }
+}
+
 // A reply is accepted once, only after host-key verification. Session close
 // aborts the worker and drops the receiver without queuing a PTY command.
 async fn ask_secret(prompt: &SecretPrompt, emit: &Emit, reason: &str) -> Result<LoginSecret> {
@@ -676,7 +699,7 @@ impl Worker {
         .context(tr("启动终端超时", "Timed out starting the terminal"))??;
         if !startup.is_empty() {
             credit.try_acquire()?.forget();
-            emit(json!({"type":"output","base64":STANDARD.encode(startup),"ack":true}));
+            emit(terminal_output(startup));
         }
         emit(json!({"type":"ready"}));
         let terminal = async {
@@ -696,7 +719,7 @@ impl Worker {
                     permit=credit.acquire(), if pending.is_some()=>{
                         permit?.forget();
                         let data = pending.take().unwrap();
-                        emit(json!({"type":"output","base64":STANDARD.encode(data),"ack":true}));
+                        emit(terminal_output(data));
                     }
                     msg=shell.wait(), if pending.is_none()=>match msg {
                         Some(ChannelMsg::Data{data}) | Some(ChannelMsg::ExtendedData{data,..})=>pending=Some(data),
@@ -931,6 +954,7 @@ fn foreground_probe_distinguishes_jobs_from_background_and_stale_snapshots() {
 // inject a management action into the terminal's current foreground program.
 async fn run_component(session: &Session, cmd: &Value) -> Result<Vec<Value>> {
     let (script, source) = components::command(cmd)?;
+    let shell = cmd["remoteRuntime"] == "sh";
     let mut channel = session.channel_open_session().await?;
     channel.exec(true, script).await?;
     channel.data(source.as_bytes()).await?;
@@ -945,6 +969,10 @@ async fn run_component(session: &Session, cmd: &Value) -> Result<Vec<Value>> {
                     tr("组件数据超过 4 MiB", "Plugin data exceeds 4 MiB")
                 );
                 buf.extend_from_slice(&data);
+                if shell && components::log_overflow(&buf) {
+                    let _ = channel.close().await;
+                    return components::shell_response(&buf);
+                }
             }
             ChannelMsg::Failure => bail!(tr(
                 "服务器拒绝了组件命令",
@@ -956,14 +984,18 @@ async fn run_component(session: &Session, cmd: &Value) -> Result<Vec<Value>> {
         }
     }
     match status {
+        Some(0) if shell => components::shell_response(&buf),
         Some(0) => components::response(&buf),
-        Some(127) => bail!(tr(
-            "服务器需要安装 Python 3，且当前账号可执行 python3",
-            "Install Python 3 on the server and allow this account to run python3"
-        )),
+        Some(127) => {
+            let runtime = cmd["remoteRuntime"].as_str().unwrap_or("python3");
+            bail!(crate::trf!(
+                "当前账号无法运行 {runtime}",
+                "Cannot run {runtime} as the current user."
+            ))
+        }
         _ => bail!(tr(
-            "远程插件运行失败，请检查 Python 3 版本和当前账号的权限",
-            "Remote plugin failed. Check the Python 3 version and account permissions."
+            "插件执行失败，请检查服务状态和账号权限",
+            "Plugin failed. Check the service and account permissions."
         )),
     }
 }
@@ -992,7 +1024,7 @@ async fn snapshot(session: &Session, options: MonitorOptions) -> Result<(Vec<u8>
     let start = Instant::now();
     let mut channel = session.channel_open_session().await?;
     let latency = start.elapsed().as_millis();
-    let (script, max_bytes) = if options.light() {
+    let (script, max_bytes) = if options.low_load {
         (metrics::LIGHT.to_owned(), 1024)
     } else if matches!(options.view, MonitorView::Summary | MonitorView::Network) {
         (
@@ -1056,24 +1088,25 @@ async fn monitor(
     // A separate deadline survives repeated toggles, setting changes, timeouts
     // and failed light requests. None of them can start a second poll early.
     let mut next_light = time::Instant::now();
-    let mut next_background = next_light;
     loop {
         let options = *settings.borrow_and_update();
-        if options.light() {
+        if options.low_load || options.view == MonitorView::Background {
             sampler = metrics::Sampler::default();
-            let (next, period) = if options.low_load {
-                (&mut next_light, LIGHT_INTERVAL)
-            } else {
-                (&mut next_background, BACKGROUND_INTERVAL)
-            };
-            if time::Instant::now() < *next {
+            // Only low-load mode displays load without a visible monitor.
+            if !options.low_load {
+                if settings.changed().await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            if time::Instant::now() < next_light {
                 tokio::select! {
-                    _ = time::sleep_until(*next) => {},
+                    _ = time::sleep_until(next_light) => {},
                     changed = settings.changed() => if changed.is_err() {break},
                 }
                 continue;
             }
-            *next = time::Instant::now() + period;
+            next_light = time::Instant::now() + LIGHT_INTERVAL;
         }
         let started = Instant::now();
         let response = tokio::select! {
@@ -1102,7 +1135,7 @@ async fn monitor(
             }
             let summary = matches!(options.view, MonitorView::Summary | MonitorView::Network);
             let result = match response {
-                Ok(Ok((raw, ms))) if options.light() => metrics::light_load(&raw)
+                Ok(Ok((raw, ms))) if options.low_load => metrics::light_load(&raw)
                     .map(|load| json!({"type":"lightMetrics","load":load,"latency":ms}))
                     .ok_or_else(|| {
                         tr("无法获取系统负载", "Could not read the system load").to_string()
@@ -1137,7 +1170,6 @@ async fn monitor(
                     "low"
                 } else {
                     match options.view {
-                        MonitorView::Background => "background",
                         MonitorView::Summary => "summary",
                         MonitorView::Network => "network",
                         _ => "full",
@@ -1161,7 +1193,7 @@ async fn monitor(
         if managed && frame_ack.wait_for(|n| *n == frame).await.is_err() {
             break;
         }
-        if options.light() {
+        if options.low_load {
             continue;
         }
         tokio::select! {

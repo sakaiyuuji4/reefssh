@@ -43,8 +43,8 @@ printf '%s\n' '__RUST_SSH_METRICS_V1__'
 printf 'time %s %s %s %s %s %s\n' "$up" "$l1" "$l5" "$l15" "$hz" "$page"
 awk '$1=="cpu" || $1=="btime" {print}
      $1 ~ /^cpu[0-9]+$/ {cores++}
-     END {print "cores", cores+0}' /proc/stat
-cat /proc/meminfo
+     $1 ~ /^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SReclaimable|Shmem|SwapTotal|SwapFree):$/ {print}
+     END {print "cores", cores+0}' /proc/stat /proc/meminfo
 printf '%s\n' '[net]'
 cat /proc/net/dev
 printf '%s\n' '[df]'
