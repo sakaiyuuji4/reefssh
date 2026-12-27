@@ -1,6 +1,6 @@
 [package]
 name = "reefssh"
-version = "0.4.0"
+version = "0.5.0"
 description = "Windows and macOS SSH and SFTP client with Linux process and network monitoring"
 license = "MIT"
 edition = "2024"

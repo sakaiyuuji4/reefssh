@@ -15,7 +15,7 @@ The native Rust client uses [Iced](https://github.com/iced-rs/iced) for the inte
 
 ## Interface language
 
-The [current source build](#build-from-source) supports English and Simplified Chinese. The **v0.4.0 installers** predate the language selector and use Simplified Chinese only.
+ReefSSH **v0.5.0** adds English alongside Simplified Chinese. The v0.4.0 installers only support Simplified Chinese.
 
 The default is Simplified Chinese. Click the gear in the upper-right corner to open **Settings**. In the **Language** row at the top, choose **English**, then click the blue **Save** button at the bottom right. The interface switches immediately and remembers your choice. Server output and plugin content stay in their original languages.
 
