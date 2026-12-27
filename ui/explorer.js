@@ -25,7 +25,7 @@ function changeSort(sort, key) {
         : -1;
   sort.key = key;
 }
-function grid(el, cols, sort, items, min, values, { reset = false, kind }) {
+function grid(el, cols, sort, items, min, values, { reset = false, kind, session }) {
   const top = reset ? 0 : el.scrollTop,
     left = reset ? 0 : el.scrollLeft;
   el.style.setProperty('--cols', cols.map((c) => c[2]).join(' '));
@@ -37,15 +37,18 @@ function grid(el, cols, sort, items, min, values, { reset = false, kind }) {
   rows.style.minWidth = 'var(--min)';
   let previous = -1;
   const render = () => {
-    const index = Math.max(0, Math.floor((el.scrollTop - 28) / rowHeight) - 8);
-    if (index === previous) return;
+    const first = Math.max(0, Math.floor((el.scrollTop - 28) / rowHeight));
+    // Keep the existing overscan rows while the viewport still fits inside them.
+    if (previous >= 0 && first >= previous && first <= previous + 15) return;
+    const index = Math.max(0, first - 8);
     previous = index;
     const count = Math.ceil(el.clientHeight / rowHeight) + 20;
     rows.style.paddingTop = index * rowHeight + 'px';
     const html = items
       .slice(index, index + count)
       .map((r, j) => {
-        const chosen = kind === 'file' && r.name === active.selected;
+        const chosen = session?.fileSelection.has(r.name);
+        const current = chosen && r.name === session.selected;
         const cells = values(r)
           .map((text, k) => {
             let prefix = '',
@@ -57,7 +60,7 @@ function grid(el, cols, sort, items, min, values, { reset = false, kind }) {
             return `<span class="${style}" title="${esc(text)}">${prefix}<span>${esc(text)}</span></span>`;
           })
           .join('');
-        return `<div class="grid ${chosen ? 'chosen' : ''}" data-index="${j + index}">${cells}</div>`;
+        return `<div class="grid${chosen ? ' chosen' : ''}${current ? ' current' : ''}" data-index="${j + index}">${cells}</div>`;
       })
       .join('');
     rows.innerHTML = html;
@@ -112,17 +115,73 @@ function stamp(sec) {
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
+// Bound both many small folders and a handful of large ones. Map iteration
+// order tracks visits and explicit expansions, not background repaints.
+function touchTree(s, path) {
+  if (!s.tree.has(path)) return false;
+  const names = s.tree.get(path);
+  s.tree.delete(path);
+  s.tree.set(path, names);
+  return true;
+}
+function forgetTree(s, path) {
+  if (!s.tree.has(path)) return;
+  s.treeNames -= s.tree.get(path).length;
+  s.treeUnits -= s.treeCosts.get(path) || 0;
+  s.treeCosts.delete(path);
+  s.tree.delete(path);
+}
+function cacheTree(s, path, names) {
+  s.treeCosts ??= new Map();
+  s.treeNames ??= 0;
+  s.treeUnits ??= 0;
+  forgetTree(s, path);
+  let units = path.length;
+  const kept = [];
+  for (const name of names) {
+    if (kept.length >= 1600 || units + name.length > 128 * 1024) break;
+    kept.push(name);
+    units += name.length;
+  }
+  s.tree.set(path, kept);
+  s.treeNames += kept.length;
+  s.treeUnits += units;
+  s.treeCosts.set(path, units);
+  while (s.tree.size > 96 || s.treeNames > 4096 || s.treeUnits > 512 * 1024) {
+    const oldest = s.tree.keys().next().value;
+    forgetTree(s, oldest);
+    s.expanded.delete(oldest);
+  }
+}
+const filesVisible = (s) =>
+  active === s && s.pane === 'files' && !options.lowLoad && !$('desktop').classList.contains('noBottom');
+
 function gotFiles(s, m) {
+  // The SFTP worker serializes folder requests. Accumulate bounded slices,
+  // paint the first page promptly, and sort the complete list only once.
+  if (m.first !== false) s.fileBatch = { path: m.path, entries: [] };
+  if (s.fileBatch?.path !== m.path) return;
+  for (const f of m.entries) {
+    f.kind = kind(f);
+    f.owner = `${f.uid ?? '—'} / ${f.gid ?? '—'}`;
+    s.fileBatch.entries.push(f);
+  }
   const changed = m.path !== s.path;
+  const done = m.type !== 'fileBatch';
+  if (!done && (!m.first || !changed)) {
+    if (filesVisible(s)) updateStatus(s);
+    return;
+  }
   s.fileError = '';
   s.path = m.path;
-  s.entries = m.entries.map((f) => ({
-    ...f,
-    kind: kind(f),
-    owner: `${f.uid ?? '—'} / ${f.gid ?? '—'}`,
-  }));
+  s.entries = done ? s.fileBatch.entries : m.entries;
+  s.sortedFiles = null;
+  s.partialFiles = !!m.partial;
+  if (done) s.fileBatch = null;
   if (changed) {
     s.selected = null;
+    s.fileSelection = new Set();
+    s.fileAnchor = null;
     s.filter = '';
     if (s.pendingPos != null && s.trail[s.pendingPos] === m.path) s.pos = s.pendingPos;
     else {
@@ -134,21 +193,21 @@ function gotFiles(s, m) {
     }
   }
   s.pendingPos = null;
-  s.tree.set(
-    m.path,
-    s.entries.filter((e) => e.dir).map((e) => e.name),
-  );
+  cacheTree(s, m.path, s.entries.filter((e) => e.dir).map((e) => e.name));
   let cur = m.path;
-  while (true) {
+  for (let depth = 0; depth < 36; depth++) {
     s.expanded.add(cur);
     if (cur === '/') break;
     cur = parentPath(cur);
-    if (!s.tree.has(cur) && s.tree.size < 100) {
-      s.tree.set(cur, []);
+    if (!touchTree(s, cur) && depth < 8 && !options.lowLoad) {
+      cacheTree(s, cur, []);
       send(s, { op: 'tree', path: cur });
-    }
+    } else if (!s.tree.has(cur)) break;
   }
-  if (s === active) renderFiles(s, changed);
+  if (filesVisible(s)) {
+    renderFiles(s, changed);
+    if (s.partialFiles) toast('目录过大或包含无效名称，仅显示部分项目');
+  }
 }
 function renderTree(s) {
   const box = $('tree');
@@ -184,7 +243,9 @@ function renderFiles(s, reset = false) {
   $('back').disabled = s.pos <= 0;
   $('forward').disabled = s.pos >= s.trail.length - 1;
   $('up').disabled = !s.path || s.path === '/';
-  $('upload').disabled = $('mkdir').disabled = !s.path || s.phase !== 'ready';
+  for (const id of ['upload', 'uploadMore', 'mkdir'])
+    $(id).disabled = !s.path || s.phase !== 'ready';
+  updateDownloadTitle();
   if (!document.activeElement.isSameNode($('path'))) {
     $('path').value = s.path;
     $('path').hidden = true;
@@ -209,15 +270,28 @@ function renderFiles(s, reset = false) {
   renderTree(s);
   renderList(s, reset);
 }
-function renderList(s, reset = false, layoutOnly = false) {
-  if (!layoutOnly || !s.visible) {
-    const order = compare(s.fileSort),
-      filter = s.filter.toLowerCase();
-    s.visible = s.entries
-      .filter((f) => !filter || f.name.toLowerCase().includes(filter))
-      .sort((a, b) => Number(b.dir) - Number(a.dir) || order(a, b));
+function renderList(s, reset = false) {
+  s.fileSelection ??= new Set();
+  const { key, dir } = s.fileSort;
+  const filter = s.filter.toLowerCase();
+  const sortChanged = !s.sortedFiles || s.sortedFiles.key !== key || s.sortedFiles.dir !== dir;
+  if (sortChanged) {
+    const order = compare(s.fileSort);
+    const items = s.entries.slice().sort((a, b) => Number(b.dir) - Number(a.dir) || order(a, b));
+    s.sortedFiles = { key, dir, items };
   }
-  if (!s.visible.some((e) => e.name === s.selected)) s.selected = null;
+  if (sortChanged || s.visibleFilter !== filter) {
+    const items = s.sortedFiles.items;
+    s.visible = filter ? items.filter((f) => f.name.toLowerCase().includes(filter)) : items;
+    s.visibleFilter = filter;
+    if (s.fileSelection.size) {
+      const names = new Set(s.visible.map((f) => f.name));
+      for (const name of s.fileSelection) if (!names.has(name)) s.fileSelection.delete(name);
+      if (!s.fileSelection.has(s.selected))
+        s.selected = s.fileSelection.values().next().value ?? null;
+      if (!names.has(s.fileAnchor)) s.fileAnchor = s.selected;
+    }
+  }
   grid(
     $('listing'),
     fcols,
@@ -225,18 +299,40 @@ function renderList(s, reset = false, layoutOnly = false) {
     s.visible,
     748,
     (f) => [f.name, f.dir ? '' : bytes(f.size), f.kind, stamp(f.mtime), f.mode || '—', f.owner],
-    { kind: 'file', reset },
+    { kind: 'file', reset, session: s },
   );
-  selectFile(s, s.selected);
+  updateFileSelection(s);
 }
-function selectFile(s, name) {
-  const item = s.visible.find((x) => x.name === name);
-  s.selected = item?.name ?? null;
-  $('download').disabled = !item || item.dir || s.phase !== 'ready';
-  $('listing')
-    .querySelectorAll('[data-index]')
-    .forEach((div) => div.classList.toggle('chosen', s.visible[div.dataset.index] === item));
+function updateFileSelection(s) {
+  const count = s.fileSelection.size;
+  $('download').disabled = !count || s.phase !== 'ready';
+  $('download').title = count
+    ? `下载选中的 ${count} 项`
+    : '选择文件或文件夹后下载，按 Ctrl / ⌘ 或 Shift 多选';
+  $('listing').querySelectorAll('[data-index]').forEach((div) => {
+    const name = s.visible[div.dataset.index].name;
+    div.classList.toggle('chosen', s.fileSelection.has(name));
+    div.classList.toggle('current', name === s.selected);
+  });
   updateStatus(s);
+}
+function selectFile(s, name, { ctrlKey, metaKey, shiftKey } = {}) {
+  const selected = s.fileSelection;
+  const additive = ctrlKey || metaKey;
+  if (!name || !additive) selected.clear();
+  if (name && shiftKey) {
+    s.fileAnchor ??= s.visible[0].name;
+    const anchor = s.visible.findIndex((f) => f.name === s.fileAnchor);
+    const index = s.visible.findIndex((f) => f.name === name);
+    for (let i = Math.min(anchor, index); i <= Math.max(anchor, index); i++)
+      selected.add(s.visible[i].name);
+  } else if (name) {
+    if (selected.has(name)) selected.delete(name);
+    else selected.add(name);
+  }
+  s.selected = selected.has(name) ? name : selected.values().next().value ?? null;
+  if (!shiftKey || !name) s.fileAnchor = s.selected;
+  updateFileSelection(s);
 }
 function navigate(path, position = null) {
   if (active.phase !== 'ready') return toast('请先连接到服务器');
@@ -246,10 +342,26 @@ function navigate(path, position = null) {
 function fileAction(op) {
   const s = active;
   if (!s.selected) return;
+  if (op === 'copy' || op === 'download') {
+    const paths = s.visible
+      .filter((f) => s.fileSelection.has(f.name))
+      .map((f) => joinPath(s.path, f.name));
+    if (op === 'copy') return copy(paths.join('\n'));
+    if (paths.length && s.phase === 'ready') send(s, { op, path: paths[0], paths });
+    return;
+  }
   const path = joinPath(s.path, s.selected);
-  if (op === 'copy') return copy(path);
   if (op === 'open' && s.entries.find((e) => e.name === s.selected)?.dir) return navigate(path);
   if (s.phase === 'ready') send(s, { op, path });
+}
+function updateDownloadTitle() {
+  $('openDownloads').title = downloadPath
+    ? `打开本地下载目录\n${downloadPath}`
+    : '打开本地下载目录';
+}
+function uploadFiles(folders, s = active, path = s.path) {
+  if (path && s === active && s.path === path && s.phase === 'ready')
+    send(s, { op: 'upload', path, folders });
 }
 function initExplorer() {
   $('back').onclick = () => navigate(active.trail[active.pos - 1], active.pos - 1);
@@ -258,7 +370,17 @@ function initExplorer() {
   $('home').onclick = () => navigate('.');
   $('refresh').onclick = () => navigate(active.path || '.');
   $('download').onclick = () => fileAction('download');
-  $('upload').onclick = () => send(active, { op: 'upload', path: active.path });
+  $('upload').onclick = () => uploadFiles(false);
+  $('uploadMore').onclick = (e) => {
+    const s = active;
+    const path = s.path;
+    menu(e.currentTarget, [
+      ['上传文件（可多选）', 'Files', () => uploadFiles(false, s, path)],
+      ['上传文件夹', 'Folder', () => uploadFiles(true, s, path)],
+    ]);
+  };
+  $('openDownloads').onpointerenter = updateDownloadTitle;
+  $('openDownloads').onclick = () => openDownloads();
   $('fileQuery').oninput = (e) => {
     active.filter = e.target.value;
     renderList(active, true);
@@ -293,7 +415,10 @@ function initExplorer() {
       if (active.expanded.has(p)) active.expanded.delete(p);
       else {
         active.expanded.add(p);
-        if (!active.tree.has(p)) send(active, { op: 'tree', path: p });
+        if (!touchTree(active, p)) {
+          cacheTree(active, p, []);
+          send(active, { op: 'tree', path: p });
+        }
       }
       renderTree(active);
     } else navigate(p);
@@ -323,9 +448,11 @@ function initExplorer() {
       renderList(active, true);
       return;
     }
-    selectFile(active, entry(e)?.name);
+    list.focus({ preventScroll: true });
+    selectFile(active, entry(e)?.name, e);
   };
   list.ondblclick = (e) => {
+    if (e.shiftKey || e.ctrlKey || e.metaKey) return;
     const item = entry(e);
     if (item) {
       selectFile(active, item.name);
@@ -336,31 +463,53 @@ function initExplorer() {
     e.preventDefault();
     const item = entry(e);
     if (!item) return;
-    selectFile(active, item.name);
-    const actions = [
-      [
+    list.focus({ preventScroll: true });
+    const s = active;
+    if (!s.fileSelection.has(item.name)) selectFile(s, item.name);
+    const count = s.fileSelection.size;
+    const path = s.path;
+    const action = (op) => () => {
+      if (s === active && s.path === path && s.fileSelection.has(item.name)) fileAction(op);
+    };
+    const actions = [];
+    if (count === 1)
+      actions.push([
         item.dir ? '打开文件夹' : '打开编辑器',
         item.dir ? 'FolderOpen' : 'Pencil',
-        () => fileAction('open'),
-      ],
-      ['复制路径', 'Copy', () => fileAction('copy')],
-    ];
-    if (!item.dir) actions.push(['下载到本机', 'Download', () => fileAction('download')]);
+        action('open'),
+      ]);
+    actions.push(
+      ['复制路径', 'Copy', action('copy')],
+      [count > 1 ? `下载 ${count} 项到本机` : '下载到本机', 'Download', action('download')],
+    );
     menu({ x: e.clientX, y: e.clientY }, actions);
   };
   list.onkeydown = (e) => {
-    if (e.key === 'Enter') fileAction('open');
-    if (e.key === 'Backspace' && active.path !== '/') $('up').click();
-    if (['ArrowUp', 'ArrowDown'].includes(e.key) && active.visible.length) {
+    if (e.isComposing || e.target !== list) return;
+    $('popover').hidden = true;
+    const s = active;
+    const key = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && (key === 'a' || key === 'c')) {
       e.preventDefault();
-      const idx = Math.max(
-        0,
-        Math.min(
-          active.visible.length - 1,
-          active.visible.findIndex((x) => x.name === active.selected) + (e.key === 'ArrowUp' ? -1 : 1),
-        ),
-      );
-      selectFile(active, active.visible[idx].name);
+      if (key === 'c') return fileAction('copy');
+      s.fileSelection = new Set(s.visible.map((f) => f.name));
+      s.fileAnchor = s.selected = s.visible[0]?.name ?? null;
+      return updateFileSelection(s);
+    }
+    if (e.key === 'Escape') return selectFile(s, null);
+    if (e.key === 'Enter' && s.fileSelection.size === 1) return fileAction('open');
+    if (e.key === 'Backspace' && s.path !== '/') {
+      e.preventDefault();
+      return $('up').click();
+    }
+    if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key) && s.visible.length) {
+      e.preventDefault();
+      const last = s.visible.length - 1;
+      const current = s.visible.findIndex((x) => x.name === s.selected);
+      let idx = Math.max(0, Math.min(last, current + (e.key === 'ArrowUp' ? -1 : 1)));
+      if (e.key === 'Home') idx = 0;
+      if (e.key === 'End') idx = last;
+      selectFile(s, s.visible[idx].name, { shiftKey: e.shiftKey });
       const row = parseInt(getComputedStyle(list).getPropertyValue('--row')),
         y = idx * row;
       if (y < list.scrollTop) list.scrollTop = y;

@@ -7,6 +7,71 @@ const netColumns = [
   ['txTotal', '累计发送', '1fr'],
 ];
 
+function monitorMode(s) {
+  if (options.lowLoad || document.hidden || s !== active) return 'background';
+  if (taskView?.session === s) return taskView.paused ? 'background' : 'full';
+  const layout = $('desktop').classList;
+  const bottom = !s.frozen && !layout.contains('noBottom');
+  if (bottom && s.pane === 'processes') return 'full';
+  if (!layout.contains('noLeft')) return 'summary';
+  return bottom && s.pane === 'interfaces' ? 'network' : 'background';
+}
+
+function redrawMonitor(s) {
+  if (!s || s !== active || options.lowLoad || document.hidden || taskView) return;
+  renderMonitor(s);
+  if (['interfaces', 'processes'].includes(s.pane)) renderDetails(s);
+}
+
+// Avoid replacing identical SVGs or controls on every frame. The start page
+// and disconnected state can replace these nodes outside the monitor.
+const monitorMarkup = new WeakMap();
+function setMonitorHTML(id, html) {
+  const el = $(id);
+  if (monitorMarkup.get(el.firstChild) === html) return;
+  el.innerHTML = html;
+  if (el.firstChild) monitorMarkup.set(el.firstChild, html);
+}
+
+function receiveMonitor(s, m) {
+  try {
+    // A view can change between queuing a frame and WebView processing it.
+    // Discard stale frames, but always release their independent credit.
+    const mode = options.lowLoad ? 'low' : monitorMode(s);
+    if (s.phase !== 'ready' || mode === 'background' || (m.monitor && m.monitor !== mode)) return;
+    if (mode === 'low') {
+      if (m.type === 'lightMetrics') {
+        s.light = { load: m.load, latency: m.latency, time: Date.now() };
+        if (s === active && !document.hidden) updateStatus(s);
+      }
+      return;
+    }
+    if (m.type === 'metricsError') {
+      s.metricError = '监控暂不可用 · ' + m.text;
+      if (taskView?.session === s) taskView.updateStatus();
+      else renderMonitor(s);
+      return;
+    }
+    if (m.type !== 'metrics') return;
+    const details = m.data;
+    if (wantsCommandColumn(s) && !s.frozen && !details.summary) s.processFrame = details;
+    // Retain command arguments only in views explicitly displaying them.
+    record(s, details.detailed ? {
+      ...details,
+      detailed: false,
+      processes: details.processes.map(({ cmdline, ...summary }) => summary),
+    } : details);
+    if (taskView?.session === s) {
+      if (!details.summary) taskView.onFrame(details);
+    } else {
+      renderMonitor(s);
+      if (!s.frozen && ['interfaces', 'processes'].includes(s.pane)) renderDetails(s);
+    }
+  } finally {
+    if (m.frame) send(s, { op: 'ack', frame: m.frame });
+  }
+}
+
 function record(s, data) {
   s.data = data;
   s.metricError = '';
@@ -47,7 +112,7 @@ function plot(id, series, paints, latency = false) {
     <polyline points="${points}" fill="none" stroke="${color}" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
     <circle cx="252" cy="${line.at(-1)[1]}" r="2.3" fill="${color}"/>`;
   }
-  $(id).innerHTML = svg + '<line x1="0" x2="254" y1="100%" y2="100%" stroke="#b9cbdc"/></svg>';
+  setMonitorHTML(id, svg + '<line x1="0" x2="254" y1="100%" y2="100%" stroke="#b9cbdc"/></svg>');
   $(id).title = latency
     ? 'SSH 通道往返延迟，峰值 ' + maximum + ' ms'
     : '最近采样峰值 ' + bytes(maximum) + '/s';
@@ -60,10 +125,13 @@ function meter(name, fraction, detail, color) {
   return `<div class="meter"><span>${name}</span><div class="rail"><span style="--percent:${v}%;--color:${color}"></span><output>${detail}</output></div><strong>${pct(v)}</strong></div>`;
 }
 function renderMonitor(s) {
+  if (s !== active || options.lowLoad || document.hidden || taskView || $('desktop').classList.contains('noLeft')) return;
   const d = s.data;
   const connected = s.phase === 'ready';
-  $('state').innerHTML =
-    `<span class="dot ${connected ? 'ok' : s.phase === 'waiting' ? 'wait' : 'off'}"></span>${connected ? '已连接' : s.phase === 'waiting' ? '连接中' : '已断开'}`;
+  setMonitorHTML(
+    'state',
+    `<span class="dot ${connected ? 'ok' : s.phase === 'waiting' ? 'wait' : 'off'}"></span>${connected ? '已连接' : s.phase === 'waiting' ? '连接中' : '已断开'}`,
+  );
   $('address').textContent = s.profile.host;
   $('address').title = s.profile.host;
   $('metricError').hidden = !s.metricError;
@@ -89,18 +157,22 @@ function renderMonitor(s) {
   $('uptime').textContent = `${Math.floor(t / 1440)} 天 ${Math.floor(t / 60) % 24} 小时 ${t % 60} 分`;
   $('load').textContent = d.load.map((x) => x.toFixed(2)).join('  /  ');
   const detail = (m) => (m.total ? bytes(m.used, true) + ' / ' + bytes(m.total, true) : '未启用');
-  $('meters').innerHTML =
+  setMonitorHTML('meters',
     meter('CPU', d.cpu, d.cores + ' 核', '#78d4b8') +
     meter('内存', (d.memory.used * 100) / d.memory.total, detail(d.memory), '#88bdf9') +
-    meter('交换', (d.swap.used * 100) / d.swap.total, detail(d.swap), '#f8c68a');
-  $('nproc').textContent = d.processes.length;
+    meter('交换', (d.swap.used * 100) / d.swap.total, detail(d.swap), '#f8c68a'),
+  );
+  $('nproc').textContent = d.processCount ?? d.processes.length;
   const cols = [
     ['command', '进程名'],
     ['cpu', 'CPU'],
     ['rss', '内存'],
   ];
-  const ps = [...d.processes].sort(compare(s.miniSort));
-  $('miniTable').innerHTML =
+  const { key, dir } = s.miniSort;
+  const ps = [...(d.top || d.processes)].sort((a, b) =>
+    a[key] === b[key] ? a.pid - b.pid : (a[key] < b[key] ? -1 : 1) * dir,
+  );
+  setMonitorHTML('miniTable',
     '<div class="miniRow miniHead">' +
     cols.map((c) => sortButton(c, s.miniSort)).join('') +
     '</div>' +
@@ -108,9 +180,10 @@ function renderMonitor(s) {
       .slice(0, innerHeight > 1000 ? 7 : innerHeight < 740 ? 4 : 5)
       .map(
         (p) =>
-          `<div class="miniRow" data-pid="${p.pid}" data-start="${p.start}" title="查看详情 · PID ${p.pid} · ${esc(p.user)} · ${esc(p.command)}"><span>${esc(p.command)}</span><span class="usage"><span style="--percent:${p.cpu}%"></span>${pct(p.cpu)}</span><span>${bytes(p.rss, true)}</span></div>`,
+          `<div class="miniRow" data-pid="${p.pid}" data-start="${p.start}" title="查看详情 · PID ${p.pid} · ${esc(p.command)}"><span>${esc(p.command)}</span><span class="usage"><span style="--percent:${p.cpu}%"></span>${pct(p.cpu)}</span><span>${bytes(p.rss, true)}</span></div>`,
       )
-      .join('');
+      .join(''),
+  );
   const nic = d.nets.find((n) => n.name === s.iface);
   const selector = $('iface');
   const sig = JSON.stringify(d.nets.map((n) => n.name));
@@ -119,8 +192,9 @@ function renderMonitor(s) {
     selector.dataset.keys = sig;
   }
   selector.value = s.iface || '';
-  $('rates').innerHTML =
-    `<span class="down" title="接收">${icon('ArrowDown')}${nic ? bytes(nic.rx) + '/s' : '—'}</span><span class="up" title="发送">${icon('ArrowUp')}${nic ? bytes(nic.tx) + '/s' : '—'}</span>`;
+  setMonitorHTML('rates',
+    `<span class="down" title="接收">${icon('ArrowDown')}${nic ? bytes(nic.rx) + '/s' : '—'}</span><span class="up" title="发送">${icon('ArrowUp')}${nic ? bytes(nic.tx) + '/s' : '—'}</span>`,
+  );
   const list = s.series.map((frame) => frame.nets.find((n) => n.name === s.iface));
   plot(
     'networkChart',
@@ -146,18 +220,21 @@ function renderMonitor(s) {
 }
 
 function renderDetails(s, reset = false) {
+  if (s !== active || options.lowLoad) return;
   if (isComponent(s.pane)) return renderComponent(s, reset);
   if (s.pane === 'files') return;
   if (s.pane === 'commands') return renderCommands(s, reset);
+  if (document.hidden || taskView || $('desktop').classList.contains('noBottom')) return;
   const proc = s.pane === 'processes';
   const list = $('results'),
     q = $('query').value.trim().toLowerCase();
   $('panelLabel').textContent = proc ? '进程监控' : '网络接口';
   $('openProcesses').hidden = $('chooseColumns').hidden = !proc;
   $('query').placeholder = proc ? '进程、用户、PID 或备注' : '网卡名称';
-  $('panelAction').innerHTML = s.frozen ? icon('Play') + '继续刷新' : icon('Pause') + '暂停刷新';
+  setMonitorHTML('panelAction', s.frozen ? icon('Play') + '继续刷新' : icon('Pause') + '暂停刷新');
   const data = s.processFrame || s.frozen || s.data;
-  if (!data) {
+  $('panelAction').disabled = !data || (proc && data.summary);
+  if ($('panelAction').disabled) {
     clearProcessList(list);
     $('panelInfo').textContent = '等待采集';
     return;
@@ -186,6 +263,15 @@ function formatTime(seconds) {
     .join(':');
 }
 function initMonitor() {
+  document.addEventListener('visibilitychange', () => {
+    if (options.lowLoad) {
+      if (!document.hidden && active) updateStatus(active);
+      return;
+    }
+    syncProcessSampling(active);
+    if (!document.hidden && taskView) taskView.render(false);
+    redrawMonitor(active);
+  });
   $('iface').onchange = (e) => {
     active.iface = e.target.value;
     renderMonitor(active);

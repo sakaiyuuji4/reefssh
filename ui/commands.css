@@ -152,11 +152,6 @@ dialog.groupEditor {
 #groupSize.overLimit {
   color: #c2342e;
 }
-@container (max-width: 840px) {
-  #cmdHint {
-    display: none;
-  }
-}
 @container (max-width: 630px) {
   #commandDesk .tools {
     gap: 4px;

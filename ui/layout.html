@@ -56,6 +56,10 @@
       <div class="push"></div>
       <button id="new" class="primary"><i data-i="Plus"></i>新建连接</button>
       <em></em>
+      <button id="lowLoad" aria-pressed="false" title="所有连接仅保留终端和传输，每 30 秒采样负载和延迟">
+        低负载<span aria-hidden="true"></span>
+      </button>
+      <button id="lowTransfers" title="传输管理器"><i data-i="ArrowRightLeft"></i>传输</button>
       <button id="showMonitor" title="显示或隐藏系统监控" data-i="PanelLeft"></button>
       <button id="showBottom" title="显示或隐藏下方面板" data-i="PanelBottom" disabled></button>
       <button id="prefs" title="设置" data-i="Settings"></button>
@@ -63,7 +67,7 @@
     <section id="welcome" aria-labelledby="quickTitle">
       <div id="quickConnect">
         <div class="quickHeading">
-          <h2 id="quickTitle"><i data-i="PlugZap"></i>快速连接</h2>
+          <h2 id="quickTitle"><i data-i="Server"></i>Linux 服务器</h2>
           <span id="quickCount" class="push dim"></span>
         </div>
         <div class="quickList">
@@ -71,16 +75,23 @@
             <thead>
               <tr>
                 <th scope="col">服务器名称</th>
-                <th scope="col">IP 地址</th>
+                <th scope="col">IP 地址或域名</th>
                 <th scope="col">使用账号</th>
               </tr>
             </thead>
             <tbody id="quickRows"></tbody>
           </table>
-          <div id="quickEmpty" hidden>
-            <p>还没有保存的连接</p>
-            <button id="quickNew" class="primary"><i data-i="Plus"></i>新建 SSH 连接</button>
-          </div>
+        </div>
+        <div id="quickEmpty" hidden>
+          <svg class="reefMark" width="126" height="98" viewBox="0 0 126 98" fill="none" aria-hidden="true">
+            <rect x="20" y="4" width="86" height="74" rx="20" fill="#106fe9"/>
+            <path d="M20 50Q45 37 68 53T106 53V60Q106 78 86 78H40Q20 78 20 58Z" fill="#1056c9"/>
+            <path d="M41 24L53 35L41 46M62 47H80" stroke="white" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M7 71Q21 61 35 71T63 71T91 71T119 71" stroke="#eaf6ff" stroke-width="12" stroke-linecap="round"/>
+            <path d="M7 71Q21 61 35 71T63 71T91 71T119 71M26 86Q36 80 46 86T66 86T86 86T106 86" stroke="#19aab6" stroke-width="4" stroke-linecap="round"/>
+          </svg>
+          <h1 id="greeting">欢迎来到 ReefSSH</h1>
+          <button id="quickNew" class="primary"><i data-i="Plus"></i>新建 SSH 连接</button>
         </div>
       </div>
     </section>
@@ -118,7 +129,7 @@
           <input
             type="search"
             id="recentFilter"
-            placeholder="搜索命令，选择后填入输入框"
+            placeholder="搜索命令"
             autocomplete="off"
           />
           <div id="recentItems"></div>
@@ -133,6 +144,7 @@
         <button data-pane="processes"><i data-i="Activity"></i>进程</button>
         <button data-pane="interfaces"><i data-i="Network"></i>网络</button>
         <span class="push" id="progress"></span>
+        <button id="transfers" data-i="ArrowRightLeft" title="传输管理器" aria-label="传输管理器"></button>
         <button id="addComponent" data-i="Plus" title="添加组件" aria-label="添加组件"></button>
         <button id="grow" data-i="ChevronsUpDown" title="展开或还原面板"></button
         ><button id="hideBottom" data-i="ChevronDown" title="收起面板"></button>
@@ -151,8 +163,25 @@
           </div>
           <button id="mkdir" title="新建文件夹" data-i="FolderPlus"></button>
           <em></em>
-          <button id="upload"><i data-i="Upload"></i>上传</button>
-          <button id="download"><i data-i="Download"></i>下载</button>
+          <button id="upload" title="上传文件（可多选）" aria-label="上传文件">
+            <i data-i="Upload"></i><span>上传</span>
+          </button>
+          <button
+            id="uploadMore"
+            data-i="ChevronDown"
+            title="上传文件或文件夹"
+            aria-label="上传选项"
+            aria-haspopup="true"
+          ></button>
+          <button id="download" title="下载选中的文件和文件夹" aria-label="下载选中项">
+            <i data-i="Download"></i><span>下载</span>
+          </button>
+          <button
+            id="openDownloads"
+            data-i="FolderOpen"
+            title="打开本地下载目录"
+            aria-label="打开本地下载目录"
+          ></button>
           <label class="filter"
             ><i data-i="Search"></i><input id="fileQuery" placeholder="筛选文件" type="search"
           /></label>
@@ -160,7 +189,7 @@
         <div class="explorer">
           <div id="tree"></div>
           <div class="sizer" id="treeSizer"></div>
-          <div id="listing" tabindex="0"></div>
+          <div id="listing" tabindex="0" aria-label="远程文件列表"></div>
         </div>
       </div>
       <div id="secondary" class="pane" hidden>

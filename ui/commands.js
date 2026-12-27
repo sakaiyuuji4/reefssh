@@ -61,12 +61,11 @@ function editGroup(s, index = -1, seed = '') {
   dialog(
     index < 0 ? '新建命令组' : '编辑命令组',
     'SquareTerminal',
-    `<label>名称<input id="groupName" class="entry" required placeholder="例如，查看服务状态" autofocus></label>
-     <div class="groupLocation"><label>执行目录（可选）<input id="groupDir" class="entry" spellcheck="false" placeholder="留空使用终端当前目录，例如 /var/log"></label>
+    `<label>名称<input id="groupName" class="entry" required autofocus></label>
+     <div class="groupLocation"><label>执行目录<input id="groupDir" class="entry" spellcheck="false" placeholder="当前目录"></label>
        <button type="button" id="useFilePath">${icon('FolderOpen')}使用文件面板路径</button></div>
      <label><span class="groupLabel">命令内容<small class="push" id="groupSize"></small></span>
-       <textarea class="entry" id="groupCommands" spellcheck="false" placeholder="每行一条命令，例如&#10;pwd&#10;ls -lah"></textarea></label>
-     <p class="dim">在独立的 sh 中按顺序执行，进入目录失败时停止。执行后终端目录保持不变。<br>命令组按连接保存在本机，请勿写入密码或密钥。</p>`,
+       <textarea class="entry" id="groupCommands" spellcheck="false" placeholder="每行一条命令"></textarea></label>`,
     '保存',
     () => {
       const value = {
@@ -114,12 +113,25 @@ function groupShellLine({ dir, commands }) {
   return 'sh -c \'code=$(printf "%b." "$1"); exec sh -c "${code%.}"\' sh ' + quote(payload);
 }
 
+function canRunCommand(s, line) {
+  if (!s || active !== s || s.phase !== 'ready') {
+    toast('请先连接服务器');
+    return false;
+  }
+  if (s.term.buffer.active.type === 'alternate') {
+    toast('请先退出全屏程序，确认终端处于命令提示符');
+    return false;
+  }
+  if (typeof line === 'string' && commandControls.test(line)) {
+    toast('命令含有控制字符，请检查后手动输入');
+    return false;
+  }
+  return true;
+}
+
 function runDeskCommand(s, item) {
-  if (active !== s || s.phase !== 'ready') return toast('请先连接服务器');
-  if (s.term.buffer.active.type === 'alternate')
-    return toast('请先退出全屏程序，确认终端处于命令提示符');
+  if (!canRunCommand(s, item)) return;
   if (typeof item === 'string') {
-    if (commandControls.test(item)) return toast('历史命令含控制字符，请检查后手动输入');
     send(s, { op: 'input', data: item + '\r' });
   } else {
     const issue = groupError(item);
@@ -136,7 +148,6 @@ function renderCommands(s, reset = false) {
       <div class="commandTabs"><button id="cmdHistoryTab">${icon('History')}历史命令</button>
         <button id="cmdGroupsTab">${icon('Layers')}保存的命令组</button></div>
       <label class="filter">${icon('Search')}<input id="cmdFilter" type="search" autocomplete="off"></label>
-      <span class="dim" id="cmdHint">请在终端空闲时执行</span>
       <button class="push" id="cmdClear">${icon('Trash2')}清空</button>
       <button id="cmdNewGroup" class="primary">${icon('Plus')}新建命令组</button>
     </div><div id="commandRows"></div>`;
@@ -192,8 +203,8 @@ function renderCommands(s, reset = false) {
       q
         ? '没有匹配的命令'
         : grouped
-          ? '点击「新建命令组」，保存常用命令和执行目录'
-          : '在终端下方的命令栏执行命令后，历史会显示在这里',
+          ? '暂无命令组'
+          : '暂无历史命令',
     );
   if (reset) rows.scrollTop = 0;
 }

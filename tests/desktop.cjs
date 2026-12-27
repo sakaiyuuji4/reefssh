@@ -2,13 +2,15 @@
 // Dedicated disposable application directory. The real HarborData directory
 // and any WebView running outside that directory never participate.
 const { chromium } = require('../.build/node_modules/playwright-core');
-const { spawn } = require('node:child_process');
-const { join } = require('node:path'),
+const { spawn, execFile } = require('node:child_process');
+const runFile = require('node:util').promisify(execFile);
+const { join, toNamespacedPath } = require('node:path'),
   fs = require('node:fs'),
   assert = require('node:assert/strict');
 const scratch = join(__dirname, '..', '.build');
 const dir = fs.mkdtempSync(join(scratch, 'desktop-')),
   data = join(dir, 'HarborData'),
+  downloads = join(dir, 'downloads'),
   cfg = join(data, 'connections.json');
 for (const name of ['ReefSSH.exe', 'WebView2Loader.dll']) {
   const from = join(__dirname, '..', 'dist', name);
@@ -16,9 +18,10 @@ for (const name of ['ReefSSH.exe', 'WebView2Loader.dll']) {
 }
 console.log('Test workspace:', dir);
 fs.mkdirSync(data, { recursive: true });
+fs.mkdirSync(downloads);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const errors = [];
-let browser, child, page, ssh;
+let browser, child, page, ssh, initialSize;
 const click = (q, options) => page.click(q, options),
   fill = (q, v) => page.fill(q, v);
 const text = (q) => page.locator(q).innerText();
@@ -27,6 +30,27 @@ const shot = async (n) => {
   await sleep(140);
   await page.screenshot({ path: join(dir, n + '.png') });
 };
+// Read the native frame of this disposable process only. The WebView's
+// viewport excludes window chrome and can be emulated independently by CDP.
+async function nativeSize() {
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName UIAutomationClient
+    $handle = (Get-Process -Id ${child.pid}).MainWindowHandle
+    if ($handle -eq [IntPtr]::Zero) { throw 'No test window' }
+    $bounds = [System.Windows.Automation.AutomationElement]::FromHandle($handle).Current.BoundingRectangle
+    if ($bounds.Width -le 0 -or $bounds.Height -le 0) { throw 'Invalid test window bounds' }
+    "$($bounds.Width)x$($bounds.Height)"`;
+  const shell = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const { stdout } = await runFile(shell, ['-NoProfile', '-NonInteractive', '-Command', script], {
+    windowsHide: true, encoding: 'utf8', timeout: 12000,
+  });
+  return stdout.trim();
+}
+async function checkSize(step) {
+  assert.equal(await nativeSize(), initialSize, 'Desktop window resized during ' + step);
+  assert.deepEqual(await page.evaluate(() => window.testResizes), [], 'WebView resized during ' + step);
+}
 async function start() {
   const file = join(data, 'WebView', 'EBWebView', 'DevToolsActivePort');
   if (fs.existsSync(file)) fs.unlinkSync(file);
@@ -56,12 +80,22 @@ async function start() {
     errors.push(e.message);
     console.error(e.stack);
   });
-  await page.setViewportSize({ width: 1440, height: 900 });
   await sleep(500);
   await wait(
     () => document.querySelector('#desktop.landing') && !document.querySelector('#dialog').open,
   );
   assert.equal(await page.evaluate(() => sessions.size), 0);
+  initialSize = await nativeSize();
+  await page.evaluate(() => {
+    // Also catch a temporary resize that is undone between native checks.
+    const dimensions = () => [outerWidth, outerHeight, innerWidth, innerHeight].join('x');
+    const initial = dimensions();
+    window.testResizes = [];
+    window.addEventListener('resize', () => {
+      const size = dimensions();
+      if (size !== initial) window.testResizes.push({ initial, size });
+    });
+  });
 }
 async function stop() {
   if (page) await page.evaluate(() => window.ipc.postMessage('quit')).catch(() => {});
@@ -70,6 +104,160 @@ async function stop() {
   page = null;
   await sleep(600);
   if (child?.exitCode === null) child.kill();
+}
+async function testBusyTerminal() {
+  // This 512 KiB download lasts at least 8 s at 64 KiB/s. A terminal that
+  // waits for the entire transfer would fail well before it can answer.
+  const marker = 'pty-' + process.pid;
+  const { key, done } = await page.evaluate(() => {
+    const task = [...active.transferTasks.values()].find((t) => t.name === 'paced.bin');
+    return { key: task.key, done: task.done };
+  });
+  const frame = await page.evaluateHandle(() => active.data);
+  try {
+    await fill('#cmd', ' echo ' + marker);
+    const start = performance.now();
+    await page.press('#cmd', 'Enter');
+    // Match the fixture's reply as a whole xterm line, never the typed
+    // command or its history entry. Include scrollback on short displays.
+    await page.waitForFunction((expected) => {
+      const buffer = active.term.buffer.active;
+      const cursor = buffer.baseY + buffer.cursorY;
+      for (let i = cursor; i >= Math.max(0, cursor - 3); i--)
+        if (buffer.getLine(i)?.translateToString(true) === expected) return true;
+      return false;
+    }, marker, { timeout: 3000 });
+    const ms = Math.round(performance.now() - start);
+    assert(ms <= 3000, 'Slow loopback terminal response during download: ' + ms + ' ms');
+    await page.waitForFunction(({ previous, key, done }) => {
+      const task = active.transferTasks.get(key);
+      return active.data && active.data !== previous && task?.state === 'working' &&
+        task.done > done && task.done < task.total;
+    }, { previous: frame, key, done }, { timeout: 4500 });
+    console.log('OK terminal reply during active download (' + ms + ' ms), monitor and transfer both advanced');
+  } finally {
+    await frame.dispose();
+  }
+}
+async function testTransfers() {
+  // Stop before any download if this build did not load our disposable directory.
+  const target = await page.evaluate(() => downloadPath);
+  assert.equal(toNamespacedPath(target).toLowerCase(), toNamespacedPath(downloads).toLowerCase());
+  const entry = (name) => page.locator('#listing [data-index]').filter({ hasText: name }).first();
+  await click('#uploadMore');
+  assert.match(await text('#popover'), /上传文件夹/);
+  await page.keyboard.press('Escape');
+  await entry('Projects').click();
+  assert(await page.isEnabled('#download'));
+  await entry('note.txt').click({ modifiers: ['Shift'] });
+  assert((await page.locator('#listing .chosen').count()) > 2);
+  await page.keyboard.press('Control+a');
+  assert(await page.evaluate(() => active.fileSelection.size === active.visible.length));
+  await page.keyboard.press('Escape');
+  assert(await page.isDisabled('#download'));
+  await entry('Projects').click();
+  await entry('note.txt').click({ modifiers: ['Control'] });
+  assert.equal(await page.locator('#listing .chosen').count(), 2);
+  await entry('Projects').click({ button: 'right' });
+  await page.locator('#popover button').filter({ hasText: '下载 2 项' }).click();
+  await click('#transfers');
+  await wait(() => {
+    const tasks = [...active.transferTasks.values()];
+    return !active.progress && tasks.length && tasks.every((t) => t.state === 'complete');
+  });
+  assert.equal(
+    fs.readFileSync(join(downloads, 'Projects', 'demo', 'main.rs'), 'utf8'),
+    'fn main() {}\n',
+  );
+  assert.match(fs.readFileSync(join(downloads, 'Projects', 'README.md'), 'utf8'), /Linux SSH/);
+  assert.match(fs.readFileSync(join(downloads, 'note.txt'), 'utf8'), /Hello SSH!/);
+  await click('#clearTransfers');
+  await page.locator('#transferEmpty').waitFor();
+  await click('#cancel');
+
+  await click('#prefs');
+  assert.equal(await page.inputValue('#downloadLimit'), '0');
+  assert.equal(await page.inputValue('#retries'), '3');
+  await fill('#downloadLimit', '64');
+  await click('#confirm');
+  await wait(() => options.downloadLimit === 64);
+  await page.press('#listing', 'Control+l');
+  await fill('#path', '/tmp');
+  await page.press('#path', 'Enter');
+  await wait(() => active.path === '/tmp');
+  await entry('paced.bin').click();
+  await click('#download');
+  await wait(() =>
+    [...active.transferTasks.values()].some(
+      (t) => t.name === 'paced.bin' && t.state === 'working' && t.done > 0 && t.done < t.total && t.limit === 64,
+    ),
+  );
+  await testBusyTerminal();
+  await click('#transfers');
+  const speed = '#transferList .transferLimit input';
+  const control = (action) => click('#transferList [data-action="' + action + '"]');
+  assert.equal(await page.inputValue(speed), '64');
+  await page.selectOption('#transferList .transferLimit select', 'MiB');
+  await fill(speed, '0.125');
+  const before = await page.evaluate(() => [...active.transferTasks.values()][0].done);
+  await page.waitForFunction((n) => [...active.transferTasks.values()][0].done > n, before);
+  assert.equal(await page.inputValue(speed), '0.125');
+  assert(
+    await page.evaluate(() => document.activeElement === document.querySelector('.transferLimit input')),
+  );
+  await control('limit');
+  await wait(() => [...active.transferTasks.values()].some((t) => t.limit === 128));
+  await control('pause');
+  await page.locator('#transferList [data-state="paused"]').waitFor();
+  await shot('transfers');
+  await click('#cancel');
+  await click('#showMonitor');
+  await click('#full');
+  await click('#lowLoad');
+  await page.keyboard.press('F11');
+  assert(await page.locator('#desktop.lowLoad.noLeft:not(.noBottom)').count());
+  for (const id of ['monitor', 'bottom', 'showMonitor', 'showBottom'])
+    assert(await page.locator('#' + id).isHidden());
+  await wait(() => active.light?.load && $('status').textContent.includes(active.light.load));
+  assert(await page.evaluate(() => !active.data && !active.processFrame && !active.series.length));
+  await page.press('#cmd', 'Alt+d');
+  assert(await page.locator('#path').isHidden());
+  await fill('#cmd', 'pwd');
+  await page.press('#cmd', 'Enter');
+  await click('#history');
+  assert.match(await text('#recentItems'), /pwd/);
+  await page.keyboard.press('Escape');
+  await shot('low-load');
+  await click('#lowTransfers');
+  await page.locator('#transferList [data-state="paused"]').waitFor();
+  await control('resume');
+  await wait(
+    () => active.progress && [...active.transferTasks.values()].some((t) => t.state === 'working'),
+  );
+  await fill(speed, '0');
+  await page.press(speed, 'Enter');
+  await wait(
+    () =>
+      !active.progress &&
+      [...active.transferTasks.values()].some((t) => t.state === 'complete' && t.limit === 0),
+  );
+  const binary = fs.readFileSync(join(downloads, 'paced.bin'));
+  assert.equal(binary.length, 512 * 1024);
+  assert(binary.every((byte, i) => byte === i % 251));
+  await click('#cancel');
+  await click('#lowLoad');
+  assert(await page.locator('#monitor').isHidden());
+  assert(await page.locator('#bottom').isVisible());
+  assert(!(await text('#status')).includes('SSH 延迟'));
+  await click('#showMonitor');
+  await wait(() => active.data && !active.light);
+  await click('#prefs');
+  assert.equal(await page.inputValue('#downloadLimit'), '64');
+  await fill('#downloadLimit', '0');
+  await click('#confirm');
+  await click('#home');
+  await wait(() => active.path === '/home/dev' && options.downloadLimit === 0);
+  console.log('OK isolated file + directory downloads, pause/resume, default and per-task rate limits');
 }
 async function main() {
   const folder = 'ssh-test-' + process.pid + '-' + Date.now();
@@ -81,8 +269,12 @@ async function main() {
   const ep = JSON.parse(await new Promise((r) => ssh.stdout.once('data', r)));
   fs.unlinkSync(join(scratch, folder, 'dev.key'));
   fs.rmdirSync(join(scratch, folder));
-  fs.writeFileSync(cfg, '{}');
+  fs.writeFileSync(cfg, JSON.stringify({ download_dir: downloads }));
   await start();
+  assert.equal(await page.getAttribute('#lowLoad', 'aria-pressed'), 'false');
+  await page.locator('#quickEmpty').waitFor();
+  assert.equal(await text('#greeting'), '欢迎来到 ReefSSH');
+  assert(await page.locator('.quickList').isHidden());
   await shot('empty');
   await click('#quickNew');
   await fill('#host', '127.0.0.1');
@@ -97,6 +289,20 @@ async function main() {
   await wait(() => active?.phase === 'ready' && active.data && active.path);
   await shot('connected');
   console.log('OK landing, login, key, shell and SFTP');
+  await click('#prefs');
+  await page.locator('#downloadLimit').waitFor();
+  await checkSize('settings dialog');
+  await shot('settings');
+  assert.equal(await page.isChecked('#blink'), false);
+  await click('#cancel');
+  await click('#showBottom');
+  await click('#showMonitor');
+  assert(await page.locator('#bottom').isHidden());
+  assert(await page.locator('#monitor').isHidden());
+  await checkSize('panel collapse');
+  await click('#showMonitor');
+  await click('#showBottom');
+  await checkSize('panel restore');
   await click('[data-pane=processes]');
   await click('#results [data-sort=state]', { button: 'right' });
   await shot('columns');
@@ -114,7 +320,12 @@ async function main() {
     ),
   );
   await page.evaluate(() => ($('results').scrollLeft = 9999));
-  await sleep(2100);
+  const frame = await page.evaluateHandle(() => active.processFrame);
+  await page.waitForFunction(
+    (old) => active.processFrame?.detailed && active.processFrame !== old, frame, { timeout: 8000 },
+  );
+  await frame.dispose();
+  await checkSize('monitor refresh');
   assert(await page.evaluate(() => $('results').scrollLeft > 150));
   assert.equal(await text('#results [data-pid="4316"] .pc-nice'), '-5');
   assert(!/fixture-only|unrelated-reused/.test(await text('#results')));
@@ -145,6 +356,7 @@ async function main() {
   await fill('#taskSearch', '');
   await click('#taskPause');
   await click('#taskExpand');
+  await checkSize('expanded process manager');
   await click('#taskExpand');
   await click('#taskColumns');
   await page.check('#columnMenu input[value="uid"]');
@@ -153,14 +365,13 @@ async function main() {
   await page.mouse.move(120, 100);
   await sleep(3600);
   await shot('tasks');
-  await page.setViewportSize({ width: 910, height: 620 });
-  await shot('small');
   await click('#taskClose');
+  await checkSize('process manager close');
+  console.log('OK stable native window and WebView size throughout settings, panels, refresh and process manager:', initialSize);
   await click('#chooseColumns');
   await click('#resetColumns');
   await click('#finishColumns');
   await wait(() => !active.collectArgs && !active.processFrame && !active.data.detailed);
-  await page.setViewportSize({ width: 1440, height: 900 });
   await click('#allProcs');
   await wait(() => taskView?.data.detailed);
   await click('#taskList [data-pid="4316"]');
@@ -168,6 +379,27 @@ async function main() {
   await page.keyboard.press('Escape');
   await wait(() => !taskView && !active.collectArgs);
   console.log('OK note limit, save, auto save, pause, filter, restore and close');
+  // Simulate a full-screen terminal program without running a remote editor.
+  await page.evaluate(() => new Promise((done) => active.term.write('\x1b[?1049h', done)));
+  await fill('#cmd', 'echo blocked-in-full-screen');
+  await page.press('#cmd', 'Enter');
+  assert.equal(await page.inputValue('#cmd'), 'echo blocked-in-full-screen');
+  assert(await page.evaluate(() => !active.commands.includes('echo blocked-in-full-screen')));
+  await page.evaluate(() => new Promise((done) => active.term.write('\x1b[?1049l', done)));
+  for (const line of ['curl -u user:fake localhost', 'mysql -uroot -pfake', 'echo https://u:fake@example.invalid', ' echo fake']) {
+    await fill('#cmd', line);
+    await page.press('#cmd', 'Enter');
+  }
+  await fill('#cmd', 'echo history-ok');
+  await page.press('#cmd', 'Enter');
+  await wait(() => active.commands[0] === 'echo history-ok');
+  assert(await page.evaluate(() => !active.commands.some((s) => s.includes('fake'))));
+  await click('#history');
+  await click('#clearRecent');
+  await click('#confirm');
+  await wait(() => active.commands.length === 0);
+  if (await page.locator('#recent').isVisible()) await page.keyboard.press('Escape');
+  console.log('OK full-screen guard, server-side history filter and acknowledged clear');
   await fill('#cmd', 'pwd');
   await page.press('#cmd', 'Enter');
   await click('[data-pane=commands]');
@@ -204,24 +436,54 @@ async function main() {
   await click('#addComponent');
   await page.locator('#choosePlugins').waitFor();
   assert.equal(await page.locator('.componentChoice').count(), 0);
+  await shot('picker');
   await click('#cancel');
+  assert.equal(await page.locator('.componentTab').count(), 0);
+  await click('[data-pane=files]');
+  console.log('OK empty plugin picker, no bundled plugins');
+  await sleep(3600);
+  await shot('files');
+  await testTransfers();
+  await page.locator('#listing [data-index]').filter({ hasText: '资料' }).first().dblclick();
+  await wait(() => active.path === '/home/dev/资料');
+  await page.locator('#listing [data-index]').filter({ hasText: '中文 文件.txt' }).first().dblclick();
+  await fill('#editText', '中文文本通过 SFTP 编辑');
+  await click('#save');
+  await wait(() => $('editorInfo').textContent.includes('已保存'));
+  await click('#close');
+  console.log('OK SFTP Unicode folder, download and save');
+  await page.evaluate(() => send(active, { op: 'open', path: '/tmp/editor-replaced' }));
+  await fill('#editText', '第一次保存');
+  await click('#save');
+  await wait(() => $('editorInfo').textContent.includes('保存结果未知'));
+  assert.equal(await page.inputValue('#editText'), '第一次保存');
+  await fill('#editText', '保留这份草稿');
+  assert(await page.isDisabled('#save'));
+  assert(await page.isEnabled('#copyDraft'));
+  await click('#close');
+  await click('#discard');
+  console.log('OK unconfirmed write keeps editor draft, prevents blind retry, allows exit');
   await click('[data-pane=processes]');
   await click('#chooseColumns');
   await page.check('#columnMenu input[value="nice"]');
   await click('#finishColumns');
+  await click('#lowLoad');
   await page.evaluate(() => closeSession(active));
   await click('#confirm');
   await page.locator('#quickRows tr').waitFor();
+  assert(await page.locator('.quickList').isVisible());
   assert.match(await text('#quickRows'), /开发服务器/);
   await click('#quickRows tr');
   assert.equal(await page.inputValue('#secret'), '');
   await click('#cancel');
   console.log('OK history, command groups, path, UI validation, last tab closed, quick connect');
+  await checkSize('transfers, low-load mode and editor');
   await stop();
   const json = JSON.parse(fs.readFileSync(cfg, 'utf8'));
   assert(!/local-test-42|--token|fixture-only-|server.js/.test(JSON.stringify(json)));
   assert.equal(Object.keys(json.notes).length, 3);
   assert(json.options.processColumns.includes('nice'));
+  assert.equal(json.options.lowLoad, true);
   json.profiles.push(
     { name: '应用测试机', user: 'deploy', port: 22, host: '192.0.2.35', keyPath: '' },
     { name: '数据服务', user: 'ops', port: 22, host: '192.0.2.48', keyPath: '' },
@@ -229,11 +491,19 @@ async function main() {
   fs.writeFileSync(cfg, JSON.stringify(json));
   await start();
   assert.equal(await page.locator('#quickRows tr').count(), 3);
+  assert.equal(await page.getAttribute('#lowLoad', 'aria-pressed'), 'true');
+  await click('#lowLoad');
   await shot('home');
+  await click('#lowLoad');
   await click('#quickRows tr:first-child');
   await fill('#secret', 'local-test-42');
   await click('#confirm');
-  await wait(() => active?.phase === 'ready' && active.data);
+  await wait(() => active?.phase === 'ready' && active.light?.load);
+  assert(await page.evaluate(() => !active.path && !active.data && !active.collectArgs));
+  await click('#lowLoad');
+  await wait(() => active.data && active.path && !active.light);
+  console.log('OK low-load toggle, F11, transfer controls, persisted mode and SFTP on exit');
+  assert.equal(await page.locator('.componentTab').count(), 0);
   await click('[data-pane=commands]');
   await click('#cmdGroupsTab');
   assert.equal(await page.locator('.cmdGroupRow').count(), 2);
@@ -272,6 +542,7 @@ async function main() {
   assert((await page.locator('#taskList [data-pid]').count()) < 80);
   console.log('OK filtered process note focus and 12,000-row virtual scrolling');
   await click('#taskClose');
+  await checkSize('interactions after restart');
   console.log('OK restart, profile storage, group and note reload/delete, persisted columns');
   assert.deepEqual(errors, []);
 }

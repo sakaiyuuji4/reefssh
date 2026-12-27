@@ -135,9 +135,30 @@
   min-height: 167px;
   color: var(--dim);
 }
-#quickNew {
-  height: 32px;
+#desktop.landing.firstVisit :is(#monitor, #sidebarSizer, #showMonitor, .quickList, .quickHeading) {
+  display: none;
 }
+.firstVisit #welcome {
+  background: radial-gradient(ellipse 48% 60% at 50% 42%, #eaf6ff 0%, #f7fbff 62%, #fff 100%);
+  grid-template-rows: 0 minmax(0, 1fr) 6%;
+}
+.firstVisit #quickConnect {
+  overflow: auto;
+  justify-content: center;
+}
+#greeting {
+  margin: 5px 0 0;
+  font-size: 29px;
+  font-weight: 650;
+  color: #15315a;
+}
+#quickNew {
+  margin-top: 13px;
+  height: 40px;
+  padding: 0 22px;
+  box-shadow: 0 4px 12px #176ce524;
+}
+.reefMark { filter: drop-shadow(0 8px 12px #1055ad1f); }
 .landing .address strong {
   color: var(--dim);
   font-size: 13px;

@@ -1,6 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -115,6 +121,7 @@ impl CommandGroup {
 #[serde(default)]
 pub struct Settings {
     pub plugin_source: Option<crate::components::Source>,
+    pub download_dir: Option<PathBuf>,
     pub profiles: Vec<Profile>,
     pub hosts: BTreeMap<String, String>,
     pub commands: BTreeMap<String, Vec<String>>,
@@ -124,19 +131,190 @@ pub struct Settings {
 }
 
 pub struct Store {
+    // A sibling of the atomically replaced JSON. Keep the same inode locked
+    // for the entire lifetime of the in-memory host-key and history state.
+    _lease: fs::File,
     path: PathBuf,
     pub data: Settings,
 }
 
+pub fn prepare_data_directory(dir: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir)?;
+    let attrs = fs::symlink_metadata(dir)?;
+    ensure!(attrs.is_dir(), "数据目录必须为独立文件夹");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            attrs.file_attributes() & 0x400 == 0,
+            "请勿使用重解析点作为数据目录"
+        );
+    }
+    #[cfg(unix)]
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+// One policy is used both for newly submitted commands and for old files.
+// Keep the command out of history completely: a masked version must never
+// be offered for re-execution. A leading space is always an explicit opt-out.
+pub fn recordable(command: &str) -> bool {
+    if command.is_empty()
+        || command.len() > 4096
+        || command.starts_with(char::is_whitespace)
+        || command
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return false;
+    }
+    let normalized = command.to_ascii_lowercase().replace(['\'', '"', '\\'], "");
+    if [
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "apikey",
+        "api_key",
+        "api-key",
+        "authorization",
+        "bearer ",
+        "private_key",
+        "access_key",
+        "cookie:",
+        "--user",
+        "--proxy-user",
+        "--oauth",
+        "--data-urlencode",
+        "--netrc",
+        "--pass",
+        "--header",
+        "--cookie",
+        "--proxy-header",
+        "--aws-sigv4",
+        "--key",
+        "--credential",
+        "sshpass",
+        "mysql_pwd",
+        "pgpassword",
+        "rediscli_auth",
+    ]
+    .iter()
+    .any(|s| normalized.contains(s))
+    {
+        return false;
+    }
+    // Userinfo can appear in a URL nested in an assignment or another flag.
+    if normalized.split("://").skip(1).any(|s| {
+        s.split(['/', '?', '#'])
+            .next()
+            .is_some_and(|authority| authority.contains('@'))
+    }) {
+        return false;
+    }
+    let mut curl = false;
+    let mut database = false;
+    for word in normalized.split(|c: char| c.is_whitespace() || "|&;()".contains(c)) {
+        let name = word.rsplit('/').next().unwrap_or_default();
+        curl |= matches!(name, "curl" | "curl.exe");
+        database |= name.starts_with("mysql")
+            || name.starts_with("mariadb")
+            || matches!(
+                name,
+                "redis-cli" | "mongo" | "mongosh" | "docker" | "podman"
+            );
+        if let Some(flags) = word
+            .strip_prefix('-')
+            .filter(|flags| !flags.starts_with('-'))
+        {
+            // curl accepts bundled flags and credentials joined to -u.
+            if curl && flags.contains(['u', 'b', 'h'])
+                || database && (flags.starts_with('p') || flags.starts_with('a'))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 impl Store {
+    pub fn downloads(&self) -> Result<PathBuf> {
+        let path = match &self.data.download_dir {
+            Some(path) => path.clone(),
+            None => dirs::download_dir()
+                .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+                .context("未找到下载目录，请在设置中选择文件夹")?
+                .join("ReefSSH"),
+        };
+        ensure!(path.is_absolute(), "请重新选择下载目录");
+        Ok(path)
+    }
+    pub fn transfer_dir(&self) -> PathBuf {
+        self.path.with_file_name("transfers")
+    }
     pub fn load(path: PathBuf) -> Result<Self> {
-        let data = match fs::read(&path) {
+        let lock_path = path.with_extension("lock");
+        let mut options = fs::OpenOptions::new();
+        options.create(true).read(true).write(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Do not share FILE_SHARE_DELETE on the stable lock file.
+            options.share_mode(3);
+        }
+        #[cfg(unix)]
+        options.mode(0o600);
+        for file in [&lock_path, &path] {
+            match fs::symlink_metadata(file) {
+                Ok(attrs) => ensure!(attrs.is_file(), "配置或锁文件必须是普通文件"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let lease = options.open(&lock_path).context("无法打开配置锁文件")?;
+        lease
+            .try_lock()
+            .context("此数据目录已被占用，请在已打开的 ReefSSH 窗口新建会话")?;
+        #[cfg(unix)]
+        {
+            lease.set_permissions(fs::Permissions::from_mode(0o600))?;
+            if let Ok(meta) = path.symlink_metadata() {
+                fs::set_permissions(
+                    &path,
+                    fs::Permissions::from_mode(meta.permissions().mode() & 0o600),
+                )?;
+            }
+        }
+        let mut data: Settings = match fs::read(&path) {
             Ok(raw) => serde_json::from_slice(&raw)
                 .context("连接配置损坏，请备份后修复 connections.json")?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { path, data })
+        let mut removed = false;
+        let keep = data.options["keep"] == true;
+        data.commands.retain(|_, history| {
+            let old = history.len();
+            history.retain(|cmd| keep && recordable(cmd));
+            history.truncate(200);
+            removed |= old != history.len();
+            !history.is_empty()
+        });
+        let mut db = Self {
+            path,
+            data,
+            _lease: lease,
+        };
+        if removed {
+            db.change(|_| {})?;
+        }
+        Ok(db)
     }
     pub fn set_process_note(&mut self, key: &str, note: &str) -> Result<String> {
         validate_note_key(key)?;
@@ -193,12 +371,21 @@ impl Store {
         let tmp = self
             .path
             .with_extension(format!("{}.{}.new", std::process::id(), nonce));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            let mode = match self.path.symlink_metadata() {
+                Ok(meta) => meta.permissions().mode() & 0o600,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o600,
+                Err(e) => return Err(e.into()),
+            };
+            options.mode(mode);
+        }
+        let mut file = options.open(&tmp)?;
         let result = (|| -> Result<()> {
-            file.write_all(&serde_json::to_vec_pretty(&next)?)?;
+            file.write_all(&serde_json::to_vec(&next)?)?;
+            file.sync_all()?;
             drop(file);
             fs::rename(&tmp, &self.path).context("无法保存连接配置")?;
             Ok(())

@@ -3,10 +3,37 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+// The light monitor runs only these two shell builtins. A marker separates
+// the measurement from any messages printed by shell startup scripts.
+pub const LIGHT: &str = r#"read -r l1 l5 l15 unused < /proc/loadavg &&
+printf '__REEFSSH_LOAD__ %s %s %s\n' "$l1" "$l5" "$l15"
+"#;
+
+pub fn light_load(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let line = text
+        .lines()
+        .rev()
+        .find_map(|s| s.strip_prefix("__REEFSSH_LOAD__ "))?;
+    let mut values = line.split_ascii_whitespace();
+    let mut load = [0.0_f64; 3];
+    for n in &mut load {
+        let field = values.next()?;
+        if field.len() > 16 || !field.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+            return None;
+        }
+        *n = field.parse().ok()?;
+    }
+    values
+        .next()
+        .is_none()
+        .then(|| format!("{:.2} / {:.2} / {:.2}", load[0], load[1], load[2]))
+}
+
 // Read /proc rather than parsing locale- and version-dependent top output.
 // The ordinary sidebar only reads executable names, never process arguments.
 // Pipe the glob into awk so a large process count won't exceed exec's ARG_MAX.
-const SUMMARY: &str = r#"export LC_ALL=C
+const SYSTEM: &str = r#"export LC_ALL=C
 read -r up unused < /proc/uptime || exit 1
 read -r l1 l5 l15 unused < /proc/loadavg || exit 1
 hz=$(getconf CLK_TCK 2>/dev/null) || hz=100
@@ -20,8 +47,27 @@ cat /proc/meminfo
 printf '%s\n' '[net]'
 cat /proc/net/dev
 printf '%s\n' '[df]'
-df -Pk -l 2>/dev/null || df -Pk 2>/dev/null
-printf '%s\n' '[proc3]'
+"#;
+const DISKS: &str = "df -Pk -l 2>/dev/null || df -Pk 2>/dev/null\n";
+// The sidebar needs names, RSS and time deltas, not UIDs, /proc/*/status or
+// command lines. Keep the same PID + start time key across view changes.
+const SIDEBAR: &str = r#"printf '%s\n' '[proc]'
+printf '%s\n' /proc/[0-9]*/stat | awk '
+{
+    file=$0
+    ok=(getline line < file)
+    close(file)
+    if (ok<=0 || line !~ /^[0-9]+ \(.*\) . [0-9]+ /) next
+    pid=substr(line,1,index(line," ")-1)
+    tail=line
+    sub(/^[0-9]+ \(.*\) /,"",tail)
+    if (split(tail,f," ") < 22) next
+    comm=substr(line,length(pid)+3,length(line)-length(pid)-length(tail)-4)
+    gsub(/[[:cntrl:]]/,"?",comm)
+    print pid,f[20],f[12],f[13],f[22],"?",f[1],comm
+}' 2>/dev/null
+"#;
+const PROCESSES: &str = r#"printf '%s\n' '[proc3]'
 printf '%s\n' /proc/[0-9]*/stat | awk '
 BEGIN {
     while ((getline line < "/etc/passwd") > 0) {
@@ -94,7 +140,15 @@ printf '%s\n' /proc/[0-9]*/cmdline | awk -v monitor="$$" '
 
 pub fn script(detailed: bool) -> String {
     let extra = if detailed { DETAIL } else { "" };
-    format!("{SUMMARY}{extra}printf '%s\\n' '[end]'\n")
+    format!("{SYSTEM}{DISKS}{PROCESSES}{extra}printf '%s\\n' '[end]'\n")
+}
+
+pub fn summary_script(network_only: bool) -> String {
+    if network_only {
+        format!("{SYSTEM}printf '%s\\n' '[proc]' '[end]'\n")
+    } else {
+        format!("{SYSTEM}{DISKS}{SIDEBAR}printf '%s\\n' '[end]'\n")
+    }
 }
 
 fn secret_name(name: &str) -> bool {
@@ -231,8 +285,52 @@ fn disk(mut line: &str) -> Option<(&str, Value)> {
     None
 }
 
+struct MiniProcess<'a> {
+    pid: u32,
+    start: u64,
+    cpu: f64,
+    rss: u64,
+    command: &'a str,
+}
+
+// The sidebar shows at most seven rows. Select both ends of each sort key
+// in linear time so changing its sort never requires a full process frame.
+fn rankings(rows: &mut [MiniProcess<'_>]) -> Vec<Value> {
+    const LIMIT: usize = 7;
+    let mut selected = HashSet::new();
+    let mut result = Vec::new();
+    for key in ["cpu", "rss", "command"] {
+        for desc in [false, true] {
+            if rows.len() > LIMIT {
+                rows.select_nth_unstable_by(LIMIT, |a, b| {
+                    let order = match key {
+                        "cpu" => a.cpu.total_cmp(&b.cpu),
+                        "rss" => a.rss.cmp(&b.rss),
+                        _ => a.command.cmp(b.command),
+                    };
+                    (if desc { order.reverse() } else { order }).then(a.pid.cmp(&b.pid))
+                });
+            }
+            for p in rows.iter().take(LIMIT) {
+                if selected.insert(p.pid) {
+                    result.push(json!({
+                        "pid":p.pid, "start":p.start, "cpu":p.cpu, "rss":p.rss, "command":p.command
+                    }));
+                }
+            }
+        }
+    }
+    result
+}
+
 impl Sampler {
     pub fn sample(&mut self, raw: &str) -> Result<Value, String> {
+        self.parse(raw, false)
+    }
+    pub fn summary(&mut self, raw: &str) -> Result<Value, String> {
+        self.parse(raw, true)
+    }
+    fn parse(&mut self, raw: &str, summary: bool) -> Result<Value, String> {
         let mut lines = raw.lines().skip_while(|s| *s != "__RUST_SSH_METRICS_V1__");
         lines
             .next()
@@ -347,6 +445,7 @@ impl Sampler {
             .collect();
 
         let mut processes: Vec<Value> = Vec::new();
+        let mut mini = Vec::new();
         let mut by_identity: HashMap<(u32, u64), usize> = HashMap::new();
         let mut detailed = false;
         let mut complete = false;
@@ -423,6 +522,16 @@ impl Sampler {
                 _ => 0.0,
             };
             next.ticks.insert((pid, start), ticks);
+            mini.push(MiniProcess {
+                pid,
+                start,
+                cpu: pct,
+                rss,
+                command,
+            });
+            if summary {
+                continue;
+            }
             by_identity.insert((pid, start), processes.len());
             processes.push(json!({
                 "pid":pid, "user":user, "cpu":pct, "rss":rss, "command":command,
@@ -437,18 +546,47 @@ impl Sampler {
             return Err("监控数据不完整".into());
         }
         *self = next;
-        Ok(json!({
+        let mut data = json!({
             "boot":boot, "uptime":uptime, "load":load, "cpu":cpu, "cores":cores,
             "memory":{"used":memory.saturating_sub(available), "total":memory},
             "swap":{"used":swap.saturating_sub(kb("SwapFree")), "total":swap},
-            "disks":disks, "nets":nets, "processes":processes, "detailed":detailed
-        }))
+            "disks":disks, "nets":nets, "detailed":detailed && !summary,
+            "summary":summary, "processCount":mini.len()
+        });
+        let top = Value::Array(rankings(&mut mini));
+        if summary {
+            data["processes"] = top;
+        } else {
+            data["top"] = top;
+            data["processes"] = Value::Array(processes);
+        }
+        Ok(data)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_monitor_only_accepts_three_load_averages() {
+        assert_eq!(
+            light_load(b"banner\n__REEFSSH_LOAD__ 0.12 1.2 23.00\r\n").as_deref(),
+            Some("0.12 / 1.20 / 23.00")
+        );
+        for invalid in [
+            "0.12 1.2 2",
+            "__REEFSSH_LOAD__ 1 2",
+            "__REEFSSH_LOAD__ 1 2 3 4",
+            "__REEFSSH_LOAD__ 1 -2 3",
+            "__REEFSSH_LOAD__ 1 NaN 3",
+            "__REEFSSH_LOAD__ 1 2 3.4.5",
+        ] {
+            assert!(light_load(invalid.as_bytes()).is_none());
+        }
+        assert_eq!(LIGHT.matches("/proc/").count(), 1);
+        assert!(LIGHT.contains("/proc/loadavg"));
+    }
 
     const RAW: &str = "login banner
 __RUST_SSH_METRICS_V1__

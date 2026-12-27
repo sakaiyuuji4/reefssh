@@ -21,7 +21,9 @@ function bytes(n, compact = false) {
 function bridge(op, data = {}) {
   window.ipc.postMessage(JSON.stringify({ op, ...data }));
 }
+const panelRequests = new Set(['list', 'tree', 'open', 'mkdir', 'upload', 'download', 'component', 'processView']);
 function send(s, message) {
+  if (options.lowLoad && panelRequests.has(message.op)) return;
   bridge(message.op, { id: s.id, ...message });
 }
 function copy(text) {
@@ -66,8 +68,8 @@ let active,
   counter = 0,
   profiles = [],
   previous = {},
-  persisted = {},
-  options = { font: 15, interval: 2, keep: false };
+  options = { font: 15, interval: 2, keep: false, blink: false, downloadLimit: 0, retries: 3, lowLoad: false };
+let downloadPath = '', customDownload = false;
 let modalCancel = null,
   edit = null;
 const modal = $('dialog');
@@ -157,7 +159,6 @@ function showHosts() {
           const key = profileId(p);
           bridge('remove', { profile: p });
           delete previous[key];
-          delete persisted[key];
           for (const s of sessions.values()) if (s.keyId === key) s.commands = [];
           if (active?.pane === 'commands') renderDetails(active, true);
           manager();
@@ -178,7 +179,7 @@ function login(p = { host: '', port: 22, user: '', name: '', keyPath: '' }, repl
     <label>认证方式<select class="entry" id="auth"><option value="pw">密码</option><option value="key">私钥文件</option></select></label></div>
     <label id="keyBlock" hidden>私钥文件<div class="keyField"><input id="keyPath" class="entry" placeholder="选择本地私钥" spellcheck="false"><button id="pick" title="浏览" type="button">${icon('FolderOpen')}</button></div></label>
     <label><span id="passLabel"></span><input type="password" maxlength="4096" class="entry" id="secret" autocomplete="new-password"></label>
-    <label class="check"><input type="checkbox" id="remember" checked> 保存连接信息<span class="dim">密码和私钥口令不会保存</span></label>`,
+    <label class="check"><input type="checkbox" id="remember" checked> 保存连接（不含密码）</label>`,
     '连接',
     () => {
       const profile = {
@@ -217,34 +218,57 @@ function login(p = { host: '', port: 22, user: '', name: '', keyPath: '' }, repl
   $('auth').onchange();
   $(p.host ? 'secret' : 'host').focus();
 }
+function openDownloads() {
+  bridge('openDownloads');
+}
+function showDownloadPath() {
+  updateDownloadTitle();
+  if (!$('downloadPath')) return;
+  $('downloadPath').value = $('downloadPath').title = downloadPath;
+  $('resetDownloads').disabled = !customDownload;
+}
 function settings() {
   dialog(
     '设置',
     'Settings',
     `<div class="fields"><label>终端字号<input class="entry" type="number" id="font" min="11" max="26" value="${options.font}" required></label>
    <label>监控间隔（秒）<input class="entry" id="interval" type="number" min="1" max="30" value="${options.interval}" required></label></div>
-   <label class="check"><input type="checkbox" id="keep" ${options.keep ? 'checked' : ''}> 在本机保留命令栏历史</label>
-   <p class="dim">只记录底部命令栏提交的命令，每个连接最多 200 条。开启后以明文保存在本机，关闭并保存后清除磁盘中的命令记录。直接在终端键入的内容交给远端 Shell 管理。</p>
-   <p class="dim">Ctrl+Shift+C / V 复制与粘贴　·　Ctrl+Shift+F 查找<br>Alt+H 历史命令　·　Alt+D 编辑路径　·　F11 专注模式</p>`,
+   <label>下载目录<span class="fields"><input class="entry" id="downloadPath" readonly>
+    <button type="button" id="chooseDownloads">选择目录</button>
+    <button type="button" id="resetDownloads">恢复默认</button></span></label>
+   <div class="fields"><label>下载限速（KiB/s）<input class="entry" type="number" id="downloadLimit" title="按任务限速，0 不限速" min="0" max="1048576" required value="${Number(options.downloadLimit)}"></label>
+    <label>自动重试（次）<input class="entry" id="retries" type="number" min="0" max="6" required value="${Number(options.retries)}"></label></div>
+   <div class="fields"><label class="check" title="关闭后清除本机历史"><input type="checkbox" id="keep" ${options.keep ? 'checked' : ''}> 本地历史（明文）</label>
+    <label class="check"><input type="checkbox" id="blink" ${options.blink ? 'checked' : ''}> 光标闪烁</label></div>
+   <div class="shortcuts"><span><kbd>Ctrl+Shift+C</kbd>复制</span><span><kbd>Ctrl+Shift+V</kbd>粘贴</span><span><kbd>Ctrl+Shift+F</kbd>查找</span>
+   <span><kbd>Alt+H</kbd>历史</span><span><kbd>Alt+D</kbd>路径</span><span><kbd>F11</kbd>专注</span></div>`,
     '保存',
     () => {
+      const intervalChanged = Number($('interval').value) !== options.interval;
       options = {
         ...options,
         font: Number($('font').value),
         interval: Number($('interval').value),
+        downloadLimit: Number($('downloadLimit').value),
+        retries: Number($('retries').value),
         keep: $('keep').checked,
+        blink: $('blink').checked,
       };
       bridge('options', { options });
-      if (!options.keep) persisted = {};
       for (const s of sessions.values()) {
         s.term.options.fontSize = options.font;
-        if (s.phase === 'ready') send(s, { op: 'interval', interval: options.interval });
+        syncCursorBlink(s);
+        if (intervalChanged && s.phase === 'ready')
+          send(s, { op: 'interval', interval: options.interval });
       }
       closeDialog();
       fit();
       active?.term.focus();
     },
   );
+  $('chooseDownloads').onclick = () => bridge('chooseDownloads');
+  $('resetDownloads').onclick = () => bridge('resetDownloads');
+  showDownloadPath();
 }
 function nextPending() {
   if (modal.open) return;
@@ -284,7 +308,9 @@ function openEditor(s, m) {
   modal.className = 'edit';
   modal.innerHTML = `<div class="dialogTitle">${icon('FileText')}<span id="editorTitle"></span><button id="close" class="push">${icon('X')}</button></div>
     <div class="codeBox"><div id="lineNumbers" aria-hidden="true"></div><textarea id="editText" spellcheck="false" wrap="off" autocomplete="off"></textarea></div>
-    <div class="actions"><span id="editorInfo"></span><button id="discard" class="push" hidden>放弃修改</button><button class="push" id="cancel">关闭</button>
+    <div class="actions"><span id="editorInfo" role="status"></span>
+    <button id="copyDraft" class="push" title="复制编辑器中的全部内容">${icon('Copy')}复制草稿</button>
+    <button id="discard" hidden>放弃修改</button><button id="cancel">关闭</button>
     <button class="primary" id="save">${icon('Save')}保存到服务器</button></div>`;
   $('editorTitle').textContent = m.path;
   const area = $('editText');
@@ -311,10 +337,10 @@ function openEditor(s, m) {
     const text = area.value;
     while ((pos = text.indexOf('\n', pos + 1)) >= 0) lineCount++;
     renderNumbers();
-    $('editorInfo').textContent =
+    $('editorInfo').textContent = edit.blocked ||
       (area.value === edit.initial ? '' : '未保存 · ') + 'UTF-8  ·  Ctrl+S 保存';
     $('discard').hidden = true;
-    $('save').disabled = area.value === edit.initial || s.phase !== 'ready';
+    $('save').disabled = !!edit.blocked || edit.pending || area.value === edit.initial || s.phase !== 'ready';
   }
   area.oninput = update;
   area.onkeydown = (e) => {
@@ -329,8 +355,10 @@ function openEditor(s, m) {
     }
   };
   $('close').onclick = $('cancel').onclick = () => closeEditor();
+  $('copyDraft').onclick = () => copy(area.value);
   $('discard').onclick = () => closeEditor(true);
   $('save').onclick = () => {
+    if (edit.blocked || edit.pending || s.phase !== 'ready') return;
     if (area.value.length > 2097152 || new TextEncoder().encode(area.value).length > 2097152) {
       $('editorInfo').textContent = '内容超过 2 MiB，未保存。请缩短内容或另行上传。';
       return;
@@ -347,9 +375,10 @@ function openEditor(s, m) {
   area.focus();
 }
 function closeEditor(discard = false) {
-  if (edit.pending) return;
-  if (!discard && edit.initial !== $('editText').value) {
-    $('editorInfo').textContent = '有未保存的修改';
+  if (!discard && (edit.pending || edit.initial !== $('editText').value)) {
+    $('editorInfo').textContent = edit.pending
+      ? '尚未确认写入结果。关闭不会撤销远程写入，请先复制草稿。'
+      : edit.blocked || '有未保存的修改';
     $('discard').hidden = false;
     return;
   }
@@ -358,18 +387,28 @@ function closeEditor(discard = false) {
   closeDialog();
 }
 function editResult(s, m) {
-  if (edit?.s !== s) return;
+  if (edit?.s !== s || (m.path && edit.path !== m.path)) return;
+  if (!edit.pending && m.type !== 'closed') return;
+  if (m.unconfirmed || (m.type === 'closed' && edit.pending)) {
+    edit.blocked = '保存结果未知，请复制草稿，重新打开远程文件后核对。';
+  } else if (m.type === 'closed' && !edit.blocked) {
+    edit.blocked = '连接已断开。请复制草稿，重连后再编辑。';
+  }
   edit.pending = false;
   $('editText').readOnly = false;
-  $('save').disabled = m.type === 'saved' || s.phase !== 'ready';
-  $('editorInfo').textContent = m.type === 'saved' ? '已保存 · UTF-8' : m.text;
+  $('save').disabled = !!edit.blocked || m.type === 'saved' || s.phase !== 'ready';
+  $('editorInfo').textContent = edit.blocked || (m.type === 'saved' ? '已保存 · UTF-8' : m.text);
+  $('editorInfo').title = m.text || '';
   if (m.type === 'saved') {
+    $('discard').hidden = true;
     edit.token = m.token;
     edit.initial = edit.sent;
     send(s, { op: 'list', path: s.path });
   }
 }
 function renderQuickHosts() {
+  $('desktop').classList.toggle('firstVisit', profiles.length === 0);
+  $('welcome').setAttribute('aria-labelledby', profiles.length ? 'quickTitle' : 'greeting');
   $('quickCount').textContent = profiles.length ? '已保存 ' + profiles.length + ' 个连接' : '';
   $('quickEmpty').hidden = profiles.length > 0;
   $('quickRows').innerHTML = profiles
@@ -388,15 +427,63 @@ function renderQuickHosts() {
 function setLanding(on) {
   $('desktop').classList.toggle('landing', on);
   $('welcome').hidden = !on;
-  for (const id of ['showBottom', 'ipCopy', 'allProcs', 'iface']) $(id).disabled = on;
+  $('showMonitor').disabled = options.lowLoad;
+  for (const id of ['showBottom', 'ipCopy', 'allProcs', 'iface']) $(id).disabled = on || options.lowLoad;
 }
-function showStart() {
+function restoreLayout() {
   const desktop = $('desktop');
   if (desktop.dataset.full) {
     desktop.className = desktop.dataset.full.slice(1);
+    desktop.classList.toggle('lowLoad', options.lowLoad);
     delete desktop.dataset.full;
     $('full').innerHTML = icon('Maximize');
   }
+}
+function syncCursorBlink(s) {
+  if (!s) return;
+  const blink =
+    options.blink === true && s === active && s.phase === 'ready' && !options.lowLoad && !document.hidden && document.hasFocus();
+  s.root.classList.toggle('steadyCursor', !blink);
+  if (s.term.options.cursorBlink !== blink) s.term.options.cursorBlink = blink;
+}
+function displayLowLoad() {
+  $('desktop').classList.toggle('lowLoad', options.lowLoad);
+  $('lowLoad').setAttribute('aria-pressed', options.lowLoad);
+  syncCursorBlink(active);
+  setLanding(!active);
+}
+function toggleLowLoad() {
+  options.lowLoad = !options.lowLoad;
+  bridge('options', { options });
+  displayLowLoad();
+  closeColumnMenu();
+  if (options.lowLoad) clearProcessList($('results'));
+  for (const s of sessions.values()) {
+    s.light = null;
+    if (options.lowLoad) {
+      s.data = s.processFrame = s.frozen = null;
+      s.collectArgs = false;
+      s.monitor = 'background';
+      s.metricError = '';
+      s.series = [];
+    } else {
+      // New low-load sessions get their initial directory from the SFTP worker.
+      const path = s.refreshPath || s.path;
+      if (path && s.phase === 'ready') send(s, { op: 'list', path });
+      s.refreshPath = null;
+    }
+  }
+  if (!active) return;
+  if (!options.lowLoad) {
+    renderMonitor(active);
+    showPane(active.pane, false);
+  }
+  updateStatus(active);
+  active.term.focus();
+}
+function showStart() {
+  restoreLayout();
+  clearTimeout(lightExpiry);
   active = null;
   setLanding(true);
   $('reconnect')?.remove();
@@ -414,7 +501,6 @@ function showStart() {
   renderTabs();
   renderQuickHosts();
 
-  // Keep the familiar monitor layout without creating a terminal or a sample connection.
   $('state').innerHTML = '<span class="dot"></span>未连接';
   $('address').textContent = '主机地址　--';
   $('address').removeAttribute('title');
@@ -450,7 +536,7 @@ function create(profile, password = '') {
     lineHeight: 1.22,
     allowTransparency: true,
     scrollback: 7000,
-    cursorBlink: true,
+    cursorBlink: false,
     cursorStyle: 'block',
     cursorInactiveStyle: 'outline',
     rightClickSelectsWord: true,
@@ -538,10 +624,12 @@ function create(profile, password = '') {
   term.writeln(
     '\x1b[38;2;149;189;217m正在连接 ' + safeText(profile.host) + ':' + profile.port + ' …\x1b[0m',
   );
+  s.monitor = monitorMode(s);
   bridge('connect', {
     id,
     profile,
     password,
+    monitor: s.monitor,
     interval: options.interval,
     cols: term.cols,
     rows: term.rows,
@@ -576,18 +664,24 @@ function activate(s) {
   const last = active;
   if (active) active.draft = $('cmd').value;
   active = s;
-  if (last && last !== s) syncProcessSampling(last);
+  if (last && last !== s) {
+    syncProcessSampling(last);
+    syncCursorBlink(last);
+  }
   for (const item of sessions.values()) item.root.hidden = item !== s;
   $('cmd').value = s.draft;
   $('cmd').disabled = $('execute').disabled = s.phase !== 'ready';
   $('recent').hidden = $('searchBar').hidden = true;
-  $('progress').textContent = s.progress;
+  syncTransfers(s);
   $('session').innerHTML = icon('LockKeyhole') + esc(s.profile.user + '@' + s.profile.host);
   renderTabs();
-  renderMonitor(s);
-  showPane(s.pane, false);
+  if (!options.lowLoad) {
+    renderMonitor(s);
+    showPane(s.pane, false);
+  }
   fit();
   s.term.focus();
+  syncCursorBlink(s);
   updateStatus(s);
   $('reconnect')?.remove();
   if (s.phase === 'closed') {
@@ -599,15 +693,28 @@ function activate(s) {
     $('terminal').append(b);
   }
 }
+let lightExpiry;
 function updateStatus(s) {
   if (s !== active) return;
-  $('transport').textContent = s.phase === 'ready' && s.path ? 'SSH 2  ·  SFTP' : 'SSH 2';
+  clearTimeout(lightExpiry);
+  $('transport').textContent = !options.lowLoad && s.phase === 'ready' && s.path ? 'SSH 2  ·  SFTP' : 'SSH 2';
   let text =
     s.pane === 'files'
       ? s.path
-        ? `${s.visible?.length ?? s.entries.length} 个项目${s.selected ? '　已选中 ' + s.selected : ''}`
+        ? `${s.visible?.length ?? s.entries.length} 个项目${s.fileSelection?.size > 1 ? '　已选中 ' + s.fileSelection.size + ' 项' : s.selected ? '　已选中 ' + s.selected : ''}`
         : s.fileError || '等待文件服务'
       : '';
+  if (s.pane === 'files' && s.fileBatch) text = `已读取 ${s.fileBatch.entries.length} 个项目…`;
+  else if (s.pane === 'files' && s.partialFiles) text += '　仅显示部分项目';
+  if (options.lowLoad && s.phase === 'ready') {
+    const left = s.light ? s.light.time + 45000 - Date.now() : 0;
+    text = '低负载 · 等待采样';
+    if (left > 0) {
+      const { load, latency } = s.light;
+      text = `负载 ${load}　·　SSH 延迟 ${latency < 1 ? '< 1' : latency} ms`;
+      lightExpiry = setTimeout(() => updateStatus(s), left);
+    }
+  }
   if (s.phase === 'closed') text = '会话已结束';
   if (s.phase === 'waiting') text = '正在连接…';
   $('status').textContent = text || s.profile.name || s.profile.host;
@@ -658,7 +765,7 @@ function askQuit() {
   else window.ipc.postMessage('quit');
 }
 function showPane(pane, unhide = true) {
-  if (!active) return;
+  if (!active || options.lowLoad) return;
   closeColumnMenu();
   if (unhide) $('desktop').classList.remove('noBottom');
   const s = active;
@@ -675,22 +782,42 @@ function showPane(pane, unhide = true) {
     clearProcessList($('results'));
   syncProcessSampling(s);
   $('query').value = '';
-  if (pane === 'files') renderFiles(s, true);
-  else renderDetails(s, true);
+  if (pane === 'files') {
+    if (filesVisible(s)) renderFiles(s, true);
+  } else renderDetails(s, true);
   updateStatus(s);
+}
+function terminalBytes(encoded) {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(encoded);
+  // Older WebViews can skip the per-byte iterator and intermediate array.
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
 }
 function receive(m) {
   if (m.type === 'pluginDirectory') return pluginDirectoryUpdated(m);
+  if (m.type === 'init' || m.type === 'downloads') {
+    downloadPath = m.downloadPath || '';
+    customDownload = !!m.customDownload;
+    showDownloadPath();
+    if (m.type === 'downloads') return toast('下载目录已更新');
+  }
   switch (m.type) {
     case 'init':
       for (const [k, v] of Object.entries(m.notes || {})) processNotes.set(k, v);
       receiveGroups(m);
       profiles = m.profiles || [];
       previous = m.commands || {};
-      persisted = { ...previous };
       if (m.options) options = { ...options, ...m.options };
+      options.lowLoad = options.lowLoad === true;
+      displayLowLoad();
       initComponents();
       if (!sessions.size) showStart();
+      return;
+    case 'historyEntry':
+    case 'historyCleared':
+      historyChanged(m.key, m.command);
       return;
     case 'processNote':
     case 'noteError':
@@ -711,17 +838,21 @@ function receive(m) {
   }
   const s = sessions.get(m.id);
   if (m.type === 'notice') {
-    if (s) {
-      s.progress = '';
-      if (s === active) $('progress').textContent = '';
-    }
     toast(m.text);
     return;
   }
   if (!s) return;
+  // Ignore full snapshots still in flight when the mode changed. In particular,
+  // a late directory listing must not trigger any parent-directory requests.
+  if (options.lowLoad && (m.type === 'files' || m.type === 'fileBatch')) {
+    s.fileBatch = null;
+    s.refreshPath = m.path;
+    return;
+  }
+  if (options.lowLoad && ['tree', 'editor'].includes(m.type)) return;
   switch (m.type) {
     case 'output': {
-      const content = m.base64 ? Uint8Array.from(atob(m.base64), (c) => c.charCodeAt(0)) : m.text;
+      const content = m.base64 ? terminalBytes(m.base64) : m.text;
       s.term.write(content, m.ack ? () => send(s, { op: 'ack' }) : undefined);
       break;
     }
@@ -741,9 +872,11 @@ function receive(m) {
       break;
     case 'closed':
       s.phase = 'closed';
+      s.fileBatch = null;
+      s.light = null;
       s.collectArgs = false;
       s.key = null;
-      s.progress = '';
+      syncTransfers(s);
       s.metricError = '连接已断开，采样已停止';
       if (taskView?.session === s) taskView.updateStatus();
       if (modal.open && modal.dataset.trust === String(s.id)) closeDialog();
@@ -752,35 +885,18 @@ function receive(m) {
       if (s === active) activate(s);
       else renderTabs();
       break;
+    case 'lightMetrics':
     case 'metrics':
-      // Only retain arguments in the views that explicitly display them.
-      const details = m.data;
-      if (wantsCommandColumn(s) && !s.frozen) s.processFrame = details;
-      if (details.detailed) {
-        m.data = {
-          ...details,
-          detailed: false,
-          processes: details.processes.map(({ cmdline, ...summary }) => summary),
-        };
-      }
-      record(s, m.data);
-      if (taskView?.session === s) taskView.onFrame(details);
-      if (s === active) {
-        renderMonitor(s);
-        if (!s.frozen && ['interfaces', 'processes'].includes(s.pane)) renderDetails(s);
-      }
-      break;
     case 'metricsError':
-      s.metricError = '监控暂不可用 · ' + m.text;
-      if (taskView?.session === s) taskView.updateStatus();
-      if (s === active) renderMonitor(s);
+      receiveMonitor(s, m);
       break;
+    case 'fileBatch':
     case 'files':
       gotFiles(s, m);
       break;
     case 'tree':
-      s.tree.set(m.path, m.names);
-      if (s === active) renderTree(s);
+      cacheTree(s, m.path, m.names);
+      if (filesVisible(s)) renderTree(s);
       break;
     case 'editor':
       s.editor = m;
@@ -790,24 +906,34 @@ function receive(m) {
       editResult(s, m);
       break;
     case 'fileError':
-      if (m.op === 'tree') break;
-      s.progress = '';
+      if (m.op === 'tree') {
+        forgetTree(s, m.path);
+        s.expanded.delete(m.path);
+        if (filesVisible(s)) renderTree(s);
+        break;
+      }
+      if (s.fileBatch && ['list', 'open', 'mkdir'].includes(m.op)) {
+        s.fileBatch = null;
+        s.partialFiles = true;
+        if (filesVisible(s)) updateStatus(s);
+      }
       s.pendingPos = null;
       if (m.op === 'save') editResult(s, m);
       else {
         if (!s.path) {
           s.fileError = m.text;
-          if (s === active) renderFiles(s);
+          if (filesVisible(s)) renderFiles(s);
         }
         if (s === active) {
-          $('progress').textContent = '';
           toast(m.text);
         }
       }
       break;
-    case 'transfer':
-      s.progress = `${m.name}　${bytes(m.done)} / ${bytes(m.total)}`;
-      if (s === active) $('progress').textContent = s.progress;
+    case 'transferTask':
+      receiveTransfer(s, m);
+      if (!options.lowLoad && m.state === 'complete' && m.direction === 'upload' && s.path === m.destination)
+        send(s, { op: 'list', path: s.path });
+      if (s === active && ['complete','failed','waiting'].includes(m.state)) toast(m.text);
       break;
     case 'paste':
       if (active === s) pasteText(s, m.text);
@@ -836,41 +962,27 @@ function pasteText(s, text) {
     $('cancel').focus();
   } else paste();
 }
-function historyChanged(added) {
-  const s = active;
-  previous[s.keyId] = s.commands;
-  for (const tab of sessions.values()) if (tab.keyId === s.keyId) tab.commands = s.commands;
-  if (options.keep) {
-    const old = persisted[s.keyId] || [];
-    persisted[s.keyId] = added ? [added, ...old.filter((x) => x !== added)].slice(0, 200) : [];
-    bridge('history', { key: s.keyId, items: persisted[s.keyId] });
-  }
-  if (s.pane === 'commands') renderDetails(s, true);
+function historyChanged(key, added) {
+  const commands = added ? [added, ...(previous[key] || []).filter((x) => x !== added)].slice(0, 200) : [];
+  previous[key] = commands;
+  for (const tab of sessions.values()) if (tab.keyId === key) tab.commands = commands;
+  if (active?.keyId !== key) return;
+  if (active.pane === 'commands') renderDetails(active, true);
+  if (!$('recent').hidden) renderRecent();
 }
 function clearCommands() {
   if (!active.commands.length) return;
-  confirmBox('清空命令历史', '清空此连接的本地命令记录？', '清空', () => {
-    active.commands = [];
-    historyChanged();
-    renderRecent();
-  });
+  const key = active.keyId;
+  confirmBox('清空命令历史', '清空此连接的本地命令记录？', '清空', () => bridge('clearHistory', { key }));
 }
 function execute() {
   const cmd = $('cmd').value,
     s = active;
-  if (!cmd.trim() || s.phase !== 'ready') return;
-  if (
-    !/^\s|password|passwd|secret|token|api[_-]?key|authorization|bearer\s|--?p\S*\s|[\x00-\x1f]/i.test(
-      cmd,
-    )
-  ) {
-    s.commands = [cmd, ...s.commands.filter((x) => x !== cmd)].slice(0, 200);
-    historyChanged(cmd);
-  }
+  if (!cmd.trim() || !canRunCommand(s, cmd)) return;
+  send(s, { op: 'command', command: cmd });
   $('cmd').value = '';
   s.draft = '';
   $('recent').hidden = true;
-  send(s, { op: 'input', data: cmd + '\r' });
   s.term.focus();
 }
 function insertCommand(text) {
@@ -909,6 +1021,11 @@ function hit(back = false) {
   else active.term.clearSelection();
 }
 function wire() {
+  const syncCursor = () => syncCursorBlink(active);
+  document.addEventListener('visibilitychange', syncCursor);
+  window.addEventListener('blur', syncCursor);
+  window.addEventListener('focus', syncCursor);
+  initTransfers();
   document.querySelectorAll('[data-i]').forEach((e) => (e.innerHTML = icon(e.dataset.i)));
   initExplorer();
   initMonitor();
@@ -926,6 +1043,7 @@ function wire() {
   $('manage').onclick = manager;
   $('plus').onclick = () => (profiles.length ? manager() : login());
   $('prefs').onclick = settings;
+  $('lowLoad').onclick = toggleLowLoad;
   $('ipCopy').onclick = () => {
     if (active) copy(active.profile.host);
   };
@@ -940,27 +1058,30 @@ function wire() {
   $('tabs').onwheel = (e) => {
     $('tabs').scrollLeft += e.deltaY;
   };
-  $('showMonitor').onclick = () => $('desktop').classList.toggle('noLeft');
+  $('showMonitor').onclick = () => {
+    $('desktop').classList.toggle('noLeft');
+    syncProcessSampling(active);
+    if (active) renderMonitor(active);
+  };
   $('hideBottom').onclick = $('showBottom').onclick = () => {
     if (!active) return;
     $('desktop').classList.toggle('noBottom');
+    if (filesVisible(active)) renderFiles(active);
     syncProcessSampling(active);
-    if (active.pane === 'processes') renderDetails(active);
+    if (['processes', 'interfaces'].includes(active.pane)) renderDetails(active);
   };
   $('grow').onclick = () => $('desktop').classList.toggle('tall');
   $('full').onclick = () => {
     const d = $('desktop');
-    if (d.dataset.full) {
-      d.className = d.dataset.full.slice(1);
-      delete d.dataset.full;
-      $('full').innerHTML = icon('Maximize');
-    } else {
+    if (d.dataset.full) restoreLayout();
+    else {
       d.dataset.full = '!' + d.className;
       d.classList.add('noLeft', 'noBottom');
       $('full').innerHTML = icon('Minimize');
     }
+    if (filesVisible(active)) renderFiles(active);
     syncProcessSampling(active);
-    if (active.pane === 'processes') renderDetails(active);
+    redrawMonitor(active);
     active.term.focus();
   };
   $('execute').onclick = execute;
@@ -1029,9 +1150,10 @@ function wire() {
     raf = requestAnimationFrame(fit);
   }).observe($('terms'));
   new ResizeObserver(() => {
-    if (!active) return;
-    if (active.pane === 'files') renderList(active, false, true);
-    else if (active.pane !== 'commands') renderDetails(active);
+    if (!active || options.lowLoad) return;
+    if (active.pane === 'files') {
+      if (filesVisible(active)) renderList(active);
+    } else if (active.pane !== 'commands') renderDetails(active);
   }).observe($('bottom'));
   function drag(id, variable, get) {
     const bar = $(id);
@@ -1099,6 +1221,7 @@ function wire() {
       if (e.ctrlKey && e.shiftKey && k === 'o') action = manager;
       if ((e.ctrlKey && k === 'l' && !terminal) || (e.altKey && k === 'd'))
         action = () => {
+          if (options.lowLoad) return;
           showPane('files');
           editPath();
         };

@@ -1,0 +1,743 @@
+//! Restartable SFTP copies. The file on disk is authoritative for the offset.
+//! A checkpoint never contains file bytes or an arbitrary writable temp path.
+use crate::{
+    files::{Job, child, download_name},
+    transfer::Control,
+};
+use anyhow::{Context, Result, bail, ensure};
+use russh_sftp::{
+    client::{Config, SftpSession, error::Error as SftpError, fs::File as RemoteFile},
+    protocol::{FileAttributes, OpenFlags, StatusCode},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::Metadata,
+    io::{self, ErrorKind, SeekFrom},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use tokio::{
+    fs::{self, File},
+    io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt},
+    time::timeout,
+};
+
+const BLOCK: usize = 32 * 1024;
+const SAMPLE: usize = 4096;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+// russh-sftp 2.4 issues a single read per buffer. Limit actual reads below,
+// while leaving room for larger packets from directory listings.
+pub fn config() -> Config {
+    Config {
+        // Do not let a later write create a hole after an unacknowledged one.
+        max_concurrent_writes: 1,
+        request_timeout_secs: 20,
+        ..Default::default()
+    }
+}
+
+fn block_size(ctl: &Control, download: bool) -> usize {
+    if download {
+        ctl.download_block().clamp(512, BLOCK)
+    } else {
+        BLOCK
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Resume {
+    // Random basename only, always resolved under the destination from Job.
+    nonce: Option<[u8; 16]>,
+    source: Option<[u8; 32]>,
+    local_temp: Option<[u8; 32]>,
+}
+
+impl Resume {
+    pub(crate) fn validate(&self, download: bool) -> Result<()> {
+        ensure!(
+            self.nonce.is_some() == self.source.is_some()
+                && self.local_temp.is_some() == (download && self.nonce.is_some()),
+            "续传标识无效"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn temporary(&self, job: &Job) -> Option<String> {
+        let nonce = self.nonce?;
+        let name = format!(".reefssh-{:032x}.part", u128::from_be_bytes(nonce));
+        Some(match job {
+            Job::Download { dir, .. } => dir.join(name).display().to_string(),
+            Job::Upload { dir, .. } => child(dir, &name).ok()?,
+        })
+    }
+
+    fn prepare(&self, source: [u8; 32]) -> Result<(Self, String)> {
+        let mut nonce = [0u8; 16];
+        if let Some(saved) = self.nonce {
+            ensure!(
+                self.source == Some(source),
+                "源文件或目标目录已改变，请重新添加任务"
+            );
+            nonce = saved;
+        } else {
+            getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("无法生成临时文件名"))?;
+        }
+        let name = format!(".reefssh-{:032x}.part", u128::from_be_bytes(nonce));
+        Ok((
+            Self {
+                nonce: Some(nonce),
+                source: Some(source),
+                local_temp: self.local_temp,
+            },
+            name,
+        ))
+    }
+}
+
+fn local_file(attrs: &Metadata) -> Result<()> {
+    ensure!(attrs.is_file(), "只支持普通文件，不能传输链接或设备");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            attrs.file_attributes() & 0x400 == 0,
+            "不支持 Windows 重解析点"
+        );
+    }
+    Ok(())
+}
+
+fn remote_file(attrs: &FileAttributes) -> Result<u64> {
+    ensure!(
+        attrs.file_type().is_file(),
+        "只能传输普通文件，不能传输链接或设备"
+    );
+    attrs.size.context("服务器未返回文件大小")
+}
+
+// Preflight with lstat before opening, then inspect the opened handle too.
+// Keep resumptions append-only even if a file changes during the checks.
+async fn open_local(path: &Path, destination: bool, create: bool) -> Result<File> {
+    if !create {
+        local_file(&fs::symlink_metadata(path).await?)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).append(destination).create_new(create);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT | FILE_SHARE_READ (no writers/deleters).
+        opts.custom_flags(0x0020_0000).share_mode(1);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x100); // O_NOFOLLOW
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(0o400000); // O_NOFOLLOW
+    }
+    let file = fs::OpenOptions::from(opts).open(path).await?;
+    let attrs = file.metadata().await?;
+    local_file(&attrs)?;
+    #[cfg(unix)]
+    if destination {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(attrs.nlink() == 1, "临时文件存在其他硬链接，已停止下载");
+        ensure!(
+            attrs.mode() & 0o077 == 0,
+            "下载临时文件权限过宽，已停止续传"
+        );
+    }
+    Ok(file)
+}
+
+fn local_identity(attrs: &Metadata) -> [u8; 32] {
+    let mut h = Sha256::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        h.update(attrs.dev().to_le_bytes());
+        h.update(attrs.ino().to_le_bytes());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        h.update(attrs.creation_time().to_le_bytes());
+    }
+    h.finalize().into()
+}
+
+fn upload_stamp(path: &Path, target: &str, attrs: &Metadata) -> Result<[u8; 32]> {
+    local_file(attrs)?;
+    let mut h = Sha256::new();
+    h.update(b"upload\0");
+    h.update(path.as_os_str().as_encoded_bytes());
+    h.update([0]);
+    h.update(target.as_bytes());
+    h.update(attrs.len().to_le_bytes());
+    h.update(format!("{:?}", attrs.modified()?));
+    h.update(local_identity(attrs));
+    Ok(h.finalize().into())
+}
+
+fn download_stamp(path: &str, dir: &Path, attrs: &FileAttributes) -> Result<[u8; 32]> {
+    let mut h = Sha256::new();
+    h.update(b"download\0");
+    h.update(path.as_bytes());
+    h.update([0]);
+    h.update(dir.as_os_str().as_encoded_bytes());
+    h.update(remote_file(attrs)?.to_le_bytes());
+    h.update(format!(
+        "{:?}:{:?}:{:?}:{:?}",
+        attrs.mtime, attrs.uid, attrs.gid, attrs.permissions
+    ));
+    Ok(h.finalize().into())
+}
+
+// Probe the start, middle and seam. Small partials are compared in full.
+// Cost stays bounded for large transfers, including over metered links.
+fn probes(offset: u64, block: usize) -> Vec<(u64, usize)> {
+    let sample = block.min(SAMPLE);
+    let window = sample as u64;
+    if offset == 0 {
+        vec![]
+    } else if offset <= 3 * window {
+        vec![(0, offset as usize)]
+    } else {
+        vec![
+            (0, sample),
+            ((offset - window) / 2, sample),
+            (offset - window, sample),
+        ]
+    }
+}
+
+async fn check_partial(
+    local: &mut (impl AsyncRead + AsyncSeek + Unpin),
+    remote: &mut (impl AsyncRead + AsyncSeek + Unpin),
+    offset: u64,
+    total: u64,
+    ctl: &Control,
+    download: bool,
+) -> Result<()> {
+    ensure!(offset <= total, "临时文件长度已超过源文件，请重新添加任务");
+    if offset == 0 {
+        return Ok(());
+    }
+    let mut a = vec![0; SAMPLE * 3];
+    let mut b = vec![0; SAMPLE * 3];
+    for (at, n) in probes(offset, block_size(ctl, download)) {
+        ctl.checkpoint().await?;
+        if download {
+            ctl.acquire(n).await?;
+        }
+        local.seek(SeekFrom::Start(at)).await?;
+        remote.seek(SeekFrom::Start(at)).await?;
+        local.read_exact(&mut a[..n]).await?;
+        remote.read_exact(&mut b[..n]).await?;
+        ensure!(a[..n] == b[..n], "临时文件与源文件不符，请重新添加任务");
+    }
+    local.seek(SeekFrom::Start(offset)).await?;
+    remote.seek(SeekFrom::Start(offset)).await?;
+    Ok(())
+}
+
+async fn copy_remaining(
+    source: &mut (impl AsyncRead + Unpin),
+    output: &mut (impl AsyncWrite + Unpin),
+    name: &str,
+    mut done: u64,
+    total: u64,
+    ctl: &Control,
+    download: bool,
+) -> Result<()> {
+    let mut buffer = vec![0u8; BLOCK];
+    let mut last = Instant::now();
+    ctl.progress(name, done, total);
+    while done < total {
+        ctl.checkpoint().await?;
+        let len = (total - done).min(block_size(ctl, download) as u64) as usize;
+        if download {
+            ctl.acquire(len).await?;
+        }
+        let mut n = 0;
+        while n < len {
+            let read = source.read(&mut buffer[n..len]).await?;
+            ensure!(read > 0, "源文件提前结束，已停止传输");
+            n += read;
+        }
+        // russh-sftp 2.4 queues writes and waits for acks outside the usual
+        // request timeout. A lost channel must not permanently stall a job.
+        timeout(WRITE_TIMEOUT, output.write_all(&buffer[..len])).await??;
+        done += len as u64;
+        if last.elapsed() >= Duration::from_millis(100) {
+            ctl.progress(name, done, total);
+            last = Instant::now();
+        }
+    }
+    timeout(WRITE_TIMEOUT, output.flush()).await??;
+    ctl.checkpoint().await?;
+    Ok(())
+}
+
+fn candidate(dir: &Path, name: &str, index: u32) -> PathBuf {
+    if index == 0 {
+        return dir.join(name);
+    }
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .unwrap_or(name);
+    dir.join(format!("{stem} ({index}){}", &name[stem.len()..]))
+}
+
+// Windows rename replaces existing files. MoveFileW without any replacement
+// flags instead publishes in the same directory or fails on a name collision.
+#[cfg(windows)]
+async fn move_new(temp: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    // Both paths share the canonicalized (verbatim) download directory, so
+    // the extended-length prefix survives conversion to native UTF-16.
+    let encode = |path: &Path| -> io::Result<Vec<u16>> {
+        let mut words: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if words.contains(&0) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        words.push(0);
+        Ok(words)
+    };
+    let from = encode(temp)?;
+    let to = encode(target)?;
+    tokio::task::spawn_blocking(move || {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileW(existing: *const u16, new: *const u16) -> i32;
+        }
+        // SAFETY: The two NUL-terminated UTF-16 buffers remain alive and
+        // immutable for the entire synchronous call. No pointer is retained.
+        if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+            let err = io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(80 | 183) => Err(ErrorKind::AlreadyExists.into()),
+                _ => Err(err),
+            };
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[cfg(not(windows))]
+async fn move_new(temp: &Path, target: &Path) -> io::Result<()> {
+    fs::hard_link(temp, target).await?;
+    let _ = fs::remove_file(temp).await;
+    Ok(())
+}
+
+async fn publish_local(
+    temp: &Path,
+    dir: &Path,
+    name: &str,
+    id: [u8; 32],
+    total: u64,
+) -> Result<PathBuf> {
+    let attrs = fs::symlink_metadata(temp).await?;
+    local_file(&attrs)?;
+    ensure!(
+        local_identity(&attrs) == id && attrs.len() == total,
+        "下载临时文件已改变"
+    );
+    for i in 0..10_000 {
+        let target = candidate(dir, name, i);
+        match move_new(temp, &target).await {
+            Ok(()) => return Ok(target),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e)
+                if e.kind() == ErrorKind::PermissionDenied
+                    && fs::symlink_metadata(&target).await.is_ok() =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e).context("无法保存下载文件，请检查目标目录权限"),
+        }
+    }
+    bail!("同名文件过多，请更换下载目录")
+}
+
+async fn download(
+    sftp: &SftpSession,
+    path: &str,
+    dir: &Path,
+    ctl: &Control,
+    resume: &mut Resume,
+) -> Result<()> {
+    ensure!(
+        path.starts_with('/') && !path.contains('\0'),
+        "远程路径无效"
+    );
+    let actual = fs::canonicalize(dir).await.context("下载目录不可用")?;
+    ensure!(actual == dir, "本地下载目录已改变，请核对后重新添加");
+    let dir = actual;
+    let name = download_name(path);
+    let attrs = sftp.symlink_metadata(path).await?;
+    let total = remote_file(&attrs)?;
+    let stamp = download_stamp(path, &dir, &attrs)?;
+    let (state, suffix) = resume.prepare(stamp)?;
+    let temp = dir.join(suffix);
+    let mut src = sftp.open(path).await?;
+    ensure!(
+        download_stamp(path, &dir, &src.metadata().await?)? == stamp,
+        "下载源已改变"
+    );
+    let mut dst = open_local(&temp, true, resume.nonce.is_none())
+        .await
+        .with_context(|| {
+            if resume.nonce.is_some() {
+                "无法打开下载临时文件，若上次已完成请先核对目标文件"
+            } else {
+                "无法创建下载临时文件"
+            }
+        })?;
+    let partial = dst.metadata().await?;
+    let id = local_identity(&partial);
+    ensure!(
+        resume.nonce.is_none() || resume.local_temp == Some(id),
+        "下载临时文件已替换，请重新添加任务"
+    );
+    *resume = Resume {
+        local_temp: Some(id),
+        ..state
+    };
+    ctl.persist(resume).await?;
+    let offset = partial.len();
+    ensure!(
+        offset == 0 || attrs.mtime.is_some(),
+        "服务器未提供修改时间，无法校验断点"
+    );
+    check_partial(&mut dst, &mut src, offset, total, ctl, true).await?;
+    copy_remaining(&mut src, &mut dst, &name, offset, total, ctl, true).await?;
+    dst.sync_all().await?;
+    ctl.checkpoint().await?;
+    ensure!(dst.metadata().await?.len() == total, "下载文件长度校验失败");
+    ensure!(
+        download_stamp(path, &dir, &src.metadata().await?)? == stamp,
+        "下载源已改变"
+    );
+    src.close().await?;
+    ensure!(
+        download_stamp(path, &dir, &sftp.symlink_metadata(path).await?)? == stamp,
+        "下载源已替换"
+    );
+    drop(dst);
+    let target = publish_local(&temp, &dir, &name, id, total).await?;
+    let final_name = target.file_name().and_then(|n| n.to_str()).unwrap_or(&name);
+    ctl.progress(final_name, total, total);
+    Ok(())
+}
+
+async fn reject_existing(sftp: &SftpSession, target: &str) -> Result<()> {
+    match sftp.symlink_metadata(target).await {
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => bail!("服务器上已有同名文件或链接，上传不会覆盖"),
+    }
+}
+
+async fn open_upload(sftp: &SftpSession, temp: &str, create: bool) -> Result<RemoteFile> {
+    if !create {
+        remote_file(&sftp.symlink_metadata(temp).await?)?;
+    }
+    let flags = if create {
+        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE
+    } else {
+        OpenFlags::READ | OpenFlags::WRITE | OpenFlags::APPEND
+    };
+    Ok(sftp
+        .open_with_flags_and_attributes(
+            temp,
+            flags,
+            FileAttributes {
+                permissions: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .await?)
+}
+
+fn upload_size(attrs: &FileAttributes) -> Result<u64> {
+    let size = remote_file(attrs)?;
+    ensure!(
+        attrs.permissions.is_some_and(|mode| mode & 0o077 == 0),
+        "服务器没有为临时文件设置仅本人可读写权限，已停止上传"
+    );
+    Ok(size)
+}
+
+async fn upload(
+    sftp: &SftpSession,
+    path: &Path,
+    dir: &str,
+    ctl: &Control,
+    resume: &mut Resume,
+) -> Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .context("本地文件名无效")?;
+    let target = child(dir, name)?;
+    let mut src = open_local(path, false, false).await?;
+    let attrs = src.metadata().await?;
+    let total = attrs.len();
+    let stamp = upload_stamp(path, &target, &attrs)?;
+    let (state, suffix) = resume.prepare(stamp)?;
+    let temp = child(dir, &suffix)?;
+    reject_existing(sftp, &target)
+        .await
+        .with_context(|| format!("请先核对远端目标 {target}"))?;
+    let mut dst = open_upload(sftp, &temp, resume.nonce.is_none()).await?;
+    *resume = state;
+    ctl.persist(resume).await?;
+    let offset = upload_size(&dst.metadata().await?)?;
+    check_partial(&mut src, &mut dst, offset, total, ctl, false).await?;
+    copy_remaining(&mut src, &mut dst, name, offset, total, ctl, false).await?;
+    ensure!(
+        upload_size(&dst.metadata().await?)? == total,
+        "上传文件长度校验失败"
+    );
+    timeout(WRITE_TIMEOUT, dst.close()).await??;
+    ctl.checkpoint().await?;
+    ensure!(
+        upload_stamp(path, &target, &src.metadata().await?)? == stamp,
+        "上传源已改变"
+    );
+    ensure!(
+        upload_stamp(path, &target, &fs::symlink_metadata(path).await?)? == stamp,
+        "上传源已替换"
+    );
+    ensure!(
+        upload_size(&sftp.symlink_metadata(temp.as_str()).await?)? == total,
+        "上传临时文件已改变"
+    );
+    reject_existing(sftp, &target).await?;
+    // Standard SFTP v3 RENAME rejects existing destinations. Never opt into
+    // the replacing posix-rename@openssh.com extension.
+    sftp.rename(temp.as_str(), target.as_str())
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!("无法确认上传结果，请先核对目标文件 {target}。不会自动重试发布 · {e}")
+        })?;
+    ctl.progress(name, total, total);
+    Ok(())
+}
+
+pub async fn run(sftp: &SftpSession, job: &Job, ctl: &Control, resume: &mut Resume) -> Result<()> {
+    ctl.checkpoint().await?;
+    job.validate_parent().await?;
+    match job {
+        Job::Download { path, dir } => download(sftp, path, dir, ctl, resume).await,
+        Job::Upload { path, dir } => upload(sftp, path, dir, ctl, resume).await,
+    }
+}
+
+// High-level SFTP file reads and writes stringify the underlying errors
+// into io::ErrorKind::Other. Match only known transport failures.
+fn sftp_disconnected(message: &str) -> bool {
+    matches!(message, "session closed" | "sender dropped" | "Timeout")
+        || [
+            "SendError: ",
+            "RecvError: ",
+            "I/O: ",
+            "No connection: ",
+            "Connection lost: ",
+        ]
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
+}
+
+pub fn retryable(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(err) = cause.downcast_ref::<SftpError>() {
+            return match err {
+                SftpError::Status(status) => matches!(
+                    status.status_code,
+                    StatusCode::NoConnection | StatusCode::ConnectionLost
+                ),
+                SftpError::Timeout | SftpError::IO(_) => true,
+                SftpError::UnexpectedBehavior(message) => sftp_disconnected(message),
+                _ => false,
+            };
+        }
+        if let Some(io) = cause.downcast_ref::<io::Error>() {
+            if io.kind() == ErrorKind::Other {
+                return sftp_disconnected(&io.to_string());
+            }
+            return matches!(
+                io.kind(),
+                ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::NotConnected
+                    | ErrorKind::NetworkDown
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::TimedOut
+                    | ErrorKind::Interrupted
+                    | ErrorKind::UnexpectedEof
+            );
+        }
+        cause.is::<tokio::time::error::Elapsed>()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_refuses_public_partial_files_and_names_the_recovery_path() {
+        let mut attrs = FileAttributes {
+            permissions: Some(0o100600),
+            size: Some(32),
+            ..Default::default()
+        };
+        assert_eq!(upload_size(&attrs).unwrap(), 32);
+        attrs.permissions = Some(0o100644);
+        assert!(upload_size(&attrs).is_err());
+        let (state, name) = Resume::default().prepare([3; 32]).unwrap();
+        assert!(state.validate(false).is_ok());
+        assert!(state.validate(true).is_err());
+        let job = Job::Upload {
+            path: "a".into(),
+            dir: "/data".into(),
+        };
+        assert_eq!(state.temporary(&job), Some(format!("/data/{name}")));
+    }
+
+    #[test]
+    fn checkpoints_are_bound_to_one_source_and_destination() {
+        let attrs = FileAttributes {
+            size: Some(1024),
+            mtime: Some(1700000400),
+            permissions: Some(0o100644),
+            ..Default::default()
+        };
+        let dir = Path::new("downloads");
+        let stamp = download_stamp("/src/a", dir, &attrs).unwrap();
+        let (state, temp) = Resume::default().prepare(stamp).unwrap();
+        let saved = serde_json::to_string(&state).unwrap();
+        let restored: Resume = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.prepare(stamp).unwrap().1, temp);
+        assert!(!saved.contains("/src/"));
+        assert!(
+            restored
+                .prepare(download_stamp("/src/b", dir, &attrs).unwrap())
+                .is_err()
+        );
+        assert!(
+            restored
+                .prepare(download_stamp("/src/a", Path::new("elsewhere"), &attrs).unwrap())
+                .is_err()
+        );
+        let mut changed = attrs;
+        changed.mtime = Some(1700000401);
+        assert!(
+            restored
+                .prepare(download_stamp("/src/a", dir, &changed).unwrap())
+                .is_err()
+        );
+        changed.permissions = Some(0o120777);
+        assert!(download_stamp("/src/a", dir, &changed).is_err());
+    }
+
+    #[test]
+    fn bounded_partial_validation_always_includes_the_seam() {
+        for len in [1u64, 9000, 12288, 12289, 1 << 32, 1 << 44] {
+            let checks = probes(len, BLOCK);
+            assert_eq!(checks[0].0, 0);
+            assert!(checks.iter().map(|p| p.1).sum::<usize>() <= 3 * SAMPLE);
+            let &(last, n) = checks.last().unwrap();
+            assert_eq!(last + n as u64, len);
+        }
+        assert!(probes(0, BLOCK).is_empty());
+        assert_eq!(probes(65536, 512).last(), Some(&(65024, 512)));
+        assert!(download_name(&"界".repeat(150)).len() <= 230);
+        assert_eq!(
+            candidate(Path::new("d"), "报告.log", 3),
+            Path::new("d").join("报告 (3).log")
+        );
+        assert_eq!(
+            candidate(Path::new("d"), ".bashrc", 1),
+            Path::new("d").join(".bashrc (1)")
+        );
+    }
+
+    #[test]
+    fn only_disconnects_and_temporary_io_errors_are_retryable() {
+        assert!(retryable(
+            &anyhow::Error::from(io::Error::from(ErrorKind::BrokenPipe)).context("写入远端")
+        ));
+        assert!(retryable(&SftpError::Timeout.into()));
+        assert!(retryable(&io::Error::other("session closed").into()));
+        assert!(!retryable(
+            &io::Error::other("Permission denied: forbidden").into()
+        ));
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::AlreadyExists,
+            ErrorKind::NotFound,
+        ] {
+            assert!(!retryable(&io::Error::from(kind).into()));
+        }
+        assert!(!retryable(&anyhow::anyhow!("取消")));
+    }
+
+    #[tokio::test]
+    async fn publish_never_replaces_an_existing_file() -> Result<()> {
+        let (_, nonce) = Resume::default().prepare([1; 32])?;
+        let root = std::env::temp_dir().join(nonce);
+        fs::create_dir(&root).await?;
+        let final_path = root.join("report.txt");
+        let temp = root.join(".pending");
+        fs::write(&final_path, b"original").await?;
+        {
+            let mut initial = open_local(&temp, true, true).await?;
+            initial.write_all(b"part").await?;
+            initial.flush().await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    initial.metadata().await?.permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        {
+            let mut local = open_local(&temp, true, false).await?;
+            local.seek(SeekFrom::Start(0)).await?;
+            local.write_all(b"ial").await?;
+            local.flush().await?;
+            local.sync_all().await?;
+        }
+        let id = local_identity(&fs::metadata(&temp).await?);
+        assert!(
+            publish_local(&temp, &root, "report.txt", id, 8)
+                .await
+                .is_err()
+        );
+        let published = publish_local(&temp, &root, "report.txt", id, 7).await?;
+        assert_eq!(published, root.join("report (1).txt"));
+        assert_eq!(fs::read(&final_path).await?, b"original");
+        assert_eq!(fs::read(&published).await?, b"partial");
+        assert!(!temp.exists());
+        fs::remove_file(published).await?;
+        fs::remove_file(final_path).await?;
+        fs::remove_dir(root).await?;
+        Ok(())
+    }
+}

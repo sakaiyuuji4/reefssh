@@ -1,6 +1,10 @@
 'use strict';
 let taskView = null;
 const processNotes = new Map();
+// A snapshot's process array is immutable. Keep at most the most recent
+// filter/sort for each live array, without retaining closed sessions.
+const sortedProcesses = new WeakMap();
+let notesRevision = 0;
 const writingNotes = new Map(),
   retryNotes = new Map();
 const processStates = {
@@ -52,19 +56,25 @@ function columnsFor(large) {
 function wantsCommandColumn(s) {
   return (
     active === s &&
+    !document.hidden &&
     s.pane === 'processes' &&
     !$('desktop').classList.contains('noBottom') &&
     columnsFor(false).includes('cmdline')
   );
 }
 function syncProcessSampling(s) {
-  if (!s) return;
+  if (!s || options.lowLoad) return;
+  const monitor = monitorMode(s);
   const column = wantsCommandColumn(s);
   if (!column) s.processFrame = null;
-  const enabled = (taskView?.session === s && !taskView.paused) || (column && !s.frozen);
-  if (s.phase === 'ready' && !!s.collectArgs !== enabled) {
+  if (monitor !== 'full' && s.data?.top && !s.data.summary) {
+    s.data = { ...s.data, summary: true, processes: s.data.top };
+  }
+  const enabled = monitor === 'full' && (taskView?.session === s || (column && !s.frozen));
+  if (s.phase === 'ready' && (s.monitor !== monitor || !!s.collectArgs !== enabled)) {
     s.collectArgs = enabled;
-    send(s, { op: 'processView', enabled });
+    s.monitor = monitor;
+    send(s, { op: 'processView', enabled, monitor });
   }
 }
 function noteKey(s, data, p) {
@@ -94,14 +104,23 @@ function receiveProcessNote(m) {
   retryNotes.delete(m.key);
   if (m.note) processNotes.set(m.key, m.note);
   else processNotes.delete(m.key);
+  notesRevision++;
   if (pending && pending.latest !== m.note) submitNote(m.key, pending.latest);
-  if (taskView) taskView.render(false);
-  if (active?.pane === 'processes') renderDetails(active);
+  if (taskView) {
+    if (!document.hidden) taskView.render(false);
+  } else if (active?.pane === 'processes') renderDetails(active);
   toast(m.note ? '备注已保存到本机' : '备注已清除');
 }
 function processRows(s, data, query, state, sort) {
+  if (!data) return [];
+  const { key, dir } = sort;
+  const previous = sortedProcesses.get(data.processes);
+  if (
+    previous && previous.host === s.keyId && previous.boot === data.boot &&
+    previous.query === query && previous.state === state &&
+    previous.key === key && previous.dir === dir && previous.revision === notesRevision
+  ) return previous.rows;
   const rows = [];
-  if (!data) return rows;
   for (const p of data.processes) {
     if (state && state !== 'noted' && state !== p.state) continue;
     const key = noteKey(s, data, p),
@@ -116,12 +135,14 @@ function processRows(s, data, query, state, sort) {
       continue;
     rows.push({ p, key, note });
   }
-  const { key, dir } = sort;
   rows.sort((a, b) => {
     const av = key === 'note' ? a.note : a.p[key],
       bv = key === 'note' ? b.note : b.p[key];
     if (av == null || bv == null) return Number(av == null) - Number(bv == null);
     return (typeof av === 'number' ? av - bv : byName.compare(av, bv)) * dir || a.p.pid - b.p.pid;
+  });
+  sortedProcesses.set(data.processes, {
+    host: s.keyId, boot: data.boot, query, state, key, dir, revision: notesRevision, rows,
   });
   return rows;
 }
@@ -190,7 +211,9 @@ function processCell({ p, note }, field, large) {
 }
 // Keep only visible rows in the DOM. The header is not replaced on a timer
 // so horizontal scrolling, right clicks and keyboard focus stay in place.
-function drawProcesses(list, rows, sort, reset, large = false, selected = '') {
+const processViewports = new WeakMap();
+function drawProcesses(list, rows, sort, reset, manager = null) {
+  const large = !!manager;
   const keys = columnsFor(large);
   const signature = keys.join(',') + ':' + sort.key + ':' + sort.dir;
   list.classList.add('processList');
@@ -224,12 +247,20 @@ function drawProcesses(list, rows, sort, reset, large = false, selected = '') {
   }
   const body = list.querySelector('.procBody');
   const height = large ? 34 : parseInt(getComputedStyle(list).getPropertyValue('--row'));
+  const viewport = processViewports.get(body);
+  if (viewport?.rows === rows && viewport.height === height) {
+    if (reset) list.scrollTop = 0;
+    list.onscroll();
+    return;
+  }
+  processViewports.set(body, { rows, height });
   list.onscroll = null;
   body.style.height = rows.length * height + 'px';
   if (reset) list.scrollTop = 0;
   let last = -1,
     size = -1;
   list.onscroll = () => {
+    if (document.hidden || options.lowLoad || (!large && (taskView || $('desktop').classList.contains('noBottom')))) return;
     const first = Math.max(0, Math.floor(list.scrollTop / height) - 9);
     const count = Math.ceil(list.clientHeight / height) + 20;
     if (first === last && size === count) return;
@@ -241,7 +272,7 @@ function drawProcesses(list, rows, sort, reset, large = false, selected = '') {
         .slice(first, first + count)
         .map(
           ({ p, key, note }, i) =>
-            `<div class="grid ${key === selected ? 'chosen' : ''}" data-index="${i + first}" data-pid="${p.pid}" data-start="${p.start}">${keys.map((k) => processCell({ p, note }, k, large)).join('')}</div>`,
+            `<div class="grid ${key === manager?.current?.key ? 'chosen' : ''}" data-index="${i + first}" data-pid="${p.pid}" data-start="${p.start}">${keys.map((k) => processCell({ p, note }, k, large)).join('')}</div>`,
         )
         .join('') || empty('暂无匹配的进程');
   };
@@ -348,7 +379,7 @@ function sparkline(series, key, color) {
     <polyline points="${line}" stroke="${color}" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/></svg>`;
 }
 function openProcesses(target, focusNote = false) {
-  if (!active || modal.open) return;
+  if (!active || modal.open || options.lowLoad) return;
   closeColumnMenu();
   taskView = new TaskManager(active);
   taskView.open(target, focusNote);
@@ -361,6 +392,7 @@ function releaseProcesses() {
   modal.onkeydown = null;
   taskView = null;
   syncProcessSampling(view.session);
+  redrawMonitor(view.session);
 }
 class TaskManager {
   constructor(s) {
@@ -398,7 +430,7 @@ class TaskManager {
           <button id="taskCopy" title="复制显示的命令行">${icon('Copy')}复制</button>
         </div>
         <div class="taskLine">${icon('StickyNote')}<b>备注</b>
-          <div class="taskDraft"><input id="taskNote" aria-label="进程备注" placeholder="描述这个进程的用途，仅保存在本机" autocomplete="off" spellcheck="false">
+          <div class="taskDraft"><input id="taskNote" aria-label="进程备注" placeholder="进程用途" autocomplete="off" spellcheck="false">
           <span id="noteCount"></span></div>
           <button id="taskSave" class="primary" title="保存至本机，清空后保存可删除">${icon('Save')}保存</button>
         </div>
@@ -472,18 +504,8 @@ class TaskManager {
     this.observer = new ResizeObserver(() => list.onscroll?.());
     this.observer.observe(list);
     modal.showModal();
-    this.onFrame(s.processFrame || s.data);
-    if (target) {
-      const wanted = this.rows.find(
-        ({ p }) => String(p.pid) === target.pid && String(p.start) === target.start,
-      );
-      if (!wanted) toast('该进程已结束或不在当前采样中');
-      else {
-        this.select(wanted);
-        this.reveal();
-        if (focusNote) input.focus();
-      }
-    }
+    if (target) this.initialTarget = { pid: target.pid, start: target.start, focusNote };
+    this.onFrame(s.processFrame || (s.data?.summary ? null : s.data));
     syncProcessSampling(s);
   }
   onFrame(data) {
@@ -494,6 +516,11 @@ class TaskManager {
     if (data) {
       const ram = data.memory,
         ps = data.processes;
+      let running = 0, threads = 0;
+      for (const p of ps) {
+        if (p.state === 'R') running++;
+        threads += p.threads || 0;
+      }
       const main = (label, value, caption, graph = '') =>
         `<div><div><span>${label}</span><strong>${value}</strong><small>${caption}</small></div>${graph}</div>`;
       $('taskSummary').innerHTML =
@@ -509,14 +536,23 @@ class TaskManager {
           bytes(ram.used, true) + ' / ' + bytes(ram.total, true),
           sparkline(this.session.series, 'memory', '#287fe8'),
         ) +
-        main('进程', ps.length, ps.filter((p) => p.state === 'R').length + ' 个运行中') +
-        main(
-          '线程',
-          ps.reduce((v, p) => v + (p.threads || 0), 0),
-          '总计',
-        );
+        main('进程', ps.length, running + ' 个运行中') +
+        main('线程', threads, '总计');
     }
     this.render(false);
+    if (data && this.initialTarget) {
+      const target = this.initialTarget;
+      this.initialTarget = null;
+      const wanted = this.rows.find(
+        ({ p }) => String(p.pid) === target.pid && String(p.start) === target.start,
+      );
+      if (!wanted) toast('该进程已结束或不在当前采样中');
+      else {
+        this.select(wanted);
+        this.reveal();
+        if (target.focusNote) $('taskNote').focus();
+      }
+    }
   }
   updateStatus() {
     const s = this.session,
@@ -550,7 +586,7 @@ class TaskManager {
     else if (filter || !this.current) this.select(this.rows[0], false);
     this.ended = !!this.current && !found && !filter && !this.rows.includes(this.current);
     $('taskCount').textContent = this.rows.length + ' 个进程';
-    drawProcesses($('taskList'), this.rows, this.sort, reset, true, this.current?.key);
+    drawProcesses($('taskList'), this.rows, this.sort, reset, this);
     this.details();
   }
   select(row, repaint = true) {
@@ -563,7 +599,10 @@ class TaskManager {
     }
     if (repaint) {
       this.details();
-      drawProcesses($('taskList'), this.rows, this.sort, false, true, this.current?.key);
+      // Repaint only selection. Scrolling reads the live current key above.
+      for (const el of $('taskList').querySelectorAll('[data-index]')) {
+        el.classList.toggle('chosen', this.rows[Number(el.dataset.index)] === this.current);
+      }
     }
   }
   reveal() {
@@ -581,7 +620,7 @@ class TaskManager {
       ? '请先选择进程'
       : !valid
         ? '无法识别进程启动时间'
-        : '描述这个进程的用途，仅保存在本机';
+        : '进程用途';
     $('taskCopy').disabled = !p?.cmdline;
     const content =
       p?.cmdline || (!p ? '—' : this.data.detailed ? '无命令行或账户无读取权限' : '正在读取命令行…');

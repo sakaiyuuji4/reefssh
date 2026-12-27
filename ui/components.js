@@ -101,7 +101,7 @@ function pickComponents() {
   dialog(
     '添加组件',
     'LayoutGrid',
-    choices.join('') + `<p class="dim">${pluginDirectory ? esc(pluginDirectory) : '尚未加载外部插件。请选择包含插件的本地文件夹。'}</p>
+    choices.join('') + `<p class="dim">${pluginDirectory ? esc(pluginDirectory) : '未加载插件'}</p>
       <div class="pluginActions"><button type="button" id="choosePlugins">${icon('FolderOpen')}选择插件目录</button>
       ${pluginDirectory ? '<button type="button" id="removePlugins">断开目录</button>' : ''}</div>`,
     null,

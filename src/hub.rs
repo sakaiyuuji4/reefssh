@@ -1,29 +1,130 @@
 use crate::{
     connection::{Connection, Emit, Storage},
-    store::Profile,
+    store::{Profile, recordable},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::runtime::Handle;
 use zeroize::Zeroizing;
 
+struct Session {
+    key: String,
+    link: Connection,
+}
+
+#[derive(Default)]
+struct PendingHistory {
+    entries: BTreeMap<String, Vec<String>>,
+    scheduled: bool,
+}
+
+fn prepend_unique(commands: &mut Vec<String>, command: String) {
+    commands.retain(|item| item != &command);
+    commands.insert(0, command);
+    commands.truncate(200);
+}
+
+// Whenever both locks are needed, lock the store first. All writers,
+// including clear/opt-out, serialize with flush and host-key changes.
+fn flush_pending(storage: &Storage, pending: &Mutex<PendingHistory>) -> Result<()> {
+    let mut db = storage.lock().unwrap();
+    let batch = {
+        let mut queue = pending.lock().unwrap();
+        queue.scheduled = false;
+        std::mem::take(&mut queue.entries)
+    };
+    if batch.is_empty() || db.data.options["keep"] != true {
+        return Ok(());
+    }
+    let saved = db.change(|next| {
+        for (key, added) in &batch {
+            let commands = next.commands.entry(key.clone()).or_default();
+            for command in added.iter().rev() {
+                prepend_unique(commands, command.clone());
+            }
+        }
+    });
+    if saved.is_err() {
+        let mut queue = pending.lock().unwrap();
+        for (key, older) in batch {
+            let commands = queue.entries.entry(key).or_default();
+            for command in older {
+                if commands.len() == 200 {
+                    break;
+                }
+                if !commands.contains(&command) {
+                    commands.push(command)
+                }
+            }
+        }
+    }
+    saved
+}
+
 pub struct Hub {
     plugins: crate::components::Registry,
-    sessions: HashMap<u64, Connection>,
+    sessions: HashMap<u64, Session>,
+    keep_history: bool,
+    pending: Arc<Mutex<PendingHistory>>,
     storage: Storage,
     emit: Emit,
     rt: Handle,
 }
 impl Hub {
     pub fn new(storage: Storage, emit: Emit, rt: Handle) -> Self {
+        let keep_history = storage.lock().unwrap().data.options["keep"] == true;
         Self {
+            keep_history,
+            pending: Default::default(),
             plugins: Default::default(),
             storage,
             emit,
             rt,
             sessions: Default::default(),
         }
+    }
+    fn record(&self, key: &str, command: &str) {
+        if !recordable(command) {
+            return;
+        }
+        // Session-only history also goes through this policy. Only eligible
+        // lines ever return to the renderer as executable history.
+        (self.emit)(json!({"type":"historyEntry","key":key,"command":command}));
+        if !self.keep_history {
+            return;
+        }
+        let mut batch = self.pending.lock().unwrap();
+        prepend_unique(
+            batch.entries.entry(key.to_owned()).or_default(),
+            command.to_owned(),
+        );
+        if batch.scheduled {
+            return;
+        }
+        batch.scheduled = true;
+        let pending = self.pending.clone();
+        let storage = Arc::downgrade(&self.storage);
+        let emit = self.emit.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::task::spawn_blocking(move || {
+                if let Some(db) = storage.upgrade() {
+                    if let Err(e) = flush_pending(&db, &pending) {
+                        emit(json!({"type":"notice","text":format!("无法保存命令历史 · {e:#}")}));
+                    }
+                }
+            })
+            .await
+            .ok();
+        });
+    }
+    pub fn flush_history(&self) -> Result<()> {
+        flush_pending(&self.storage, &self.pending)
     }
     pub fn handle(&mut self, raw: &str) {
         if raw.len() > 14 * 1024 * 1024 {
@@ -80,8 +181,36 @@ impl Hub {
                 let db = self.storage.lock().unwrap();
                 emit(json!({
                     "type":"init", "profiles":db.data.profiles, "options":db.data.options,
+                    "downloadPath":db.downloads().ok(), "customDownload":db.data.download_dir.is_some(),
                     "commands":db.data.commands, "notes":db.data.notes, "groups":db.data.groups
                 }));
+            }
+            "chooseDownloads" | "resetDownloads" | "openDownloads" => {
+                let storage = self.storage.clone();
+                let action = op.to_owned();
+                self.rt.spawn_blocking(move || {
+                    if let Err(e) = download_settings(&storage, &action, &emit) {
+                        emit(json!({"type":"notice","text":format!("{e:#}")}));
+                    }
+                });
+            }
+            "download" | "upload" => {
+                let db = self.storage.lock().unwrap();
+                let opt = &db.data.options;
+                if op == "download" {
+                    cmd["downloadDir"] = json!(db.downloads()?);
+                }
+                cmd["limit"] = json!(if op == "download" {
+                    opt["downloadLimit"].as_u64().unwrap_or(0).min(1048576)
+                } else {
+                    0
+                });
+                cmd["retries"] = json!(opt["retries"].as_u64().unwrap_or(3).min(6));
+                self.sessions
+                    .get_mut(&id)
+                    .context("会话未连接")?
+                    .link
+                    .dispatch(cmd.take())?;
             }
             "saveGroups" => {
                 let raw = cmd["groups"].take();
@@ -111,8 +240,13 @@ impl Hub {
                 let font = o["font"].as_u64().unwrap_or(15).clamp(11, 26);
                 let interval = o["interval"].as_u64().unwrap_or(2).clamp(1, 30);
                 let keep = o["keep"] == true;
-                self.storage.lock().unwrap().change(|db| {
-                    db.options = json!({"font":font,"interval":interval,"keep":keep});
+                let low_load = o["lowLoad"] == true;
+                let blink = o["blink"] == true;
+                let mut storage = self.storage.lock().unwrap();
+                storage.change(|db| {
+                    let download_limit = o["downloadLimit"].as_u64().unwrap_or(0).min(1048576);
+                    let retries = o["retries"].as_u64().unwrap_or(3).min(6);
+                    db.options = json!({"font":font,"interval":interval,"keep":keep,"blink":blink,"downloadLimit":download_limit,"retries":retries,"lowLoad":low_load});
                     if let Some(components) = o["components"].as_array() {
                         db.options["components"] = json!(
                             components
@@ -120,9 +254,7 @@ impl Hub {
                                 .filter_map(|v| v.as_str())
                                 .filter(|v| v.len() <= 40
                                     && v.starts_with("extra-")
-                                    && v.bytes().all(|c| c.is_ascii_lowercase()
-                                        || c.is_ascii_digit()
-                                        || c == b'-'))
+                                    && v.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'))
                                 .take(24)
                                 .collect::<Vec<_>>()
                         );
@@ -144,29 +276,46 @@ impl Hub {
                         db.commands.clear();
                     }
                 })?;
+                self.keep_history = keep;
+                if !keep {
+                    self.pending.lock().unwrap().entries.clear()
+                }
+                drop(storage);
+                for session in self.sessions.values() {
+                    session.link.low_load(low_load);
+                }
             }
-            "history" => {
+            "command" => {
+                let command = cmd["command"].as_str().context("缺少命令")?;
+                ensure!(
+                    !command.trim().is_empty()
+                        && !command
+                            .chars()
+                            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+                    "请输入单行命令"
+                );
+                let session = self.sessions.get_mut(&id).context("会话未连接")?;
+                session
+                    .link
+                    .dispatch(json!({"op":"input","data":format!("{command}\r")}))?;
+                let key = session.key.clone();
+                self.record(&key, command);
+            }
+            "clearHistory" => {
                 let key = cmd["key"].as_str().context("缺少连接标识")?;
-                let history = cmd["items"]
-                    .as_array()
-                    .context("缺少命令列表")?
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
-                    .take(200)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
-                self.storage.lock().unwrap().change(|db| {
-                    if db.options["keep"] == true && !history.is_empty() {
-                        db.commands.insert(key.to_string(), history);
-                    } else {
-                        db.commands.remove(key);
-                    }
-                })?;
+                let mut db = self.storage.lock().unwrap();
+                if db.data.commands.contains_key(key) {
+                    db.change(|d| {
+                        d.commands.remove(key);
+                    })?;
+                }
+                self.pending.lock().unwrap().entries.remove(key);
+                emit(json!({"type":"historyCleared","key":key}));
             }
             "profile" | "remove" => {
                 let p: Profile = serde_json::from_value(cmd["profile"].take())?;
                 p.validate()?;
+                let key = p.id();
                 let mut db = self.storage.lock().unwrap();
                 db.change(|d| {
                     d.profiles.retain(|x| x.id() != p.id());
@@ -176,6 +325,9 @@ impl Hub {
                         d.commands.remove(&p.id());
                     }
                 })?;
+                if op == "remove" {
+                    self.pending.lock().unwrap().entries.remove(&key);
+                }
                 emit(json!({"type":"profiles","profiles":db.data.profiles}));
             }
             "selectKey" => {
@@ -217,7 +369,17 @@ impl Hub {
                 });
                 self.sessions.insert(
                     id,
-                    Connection::spawn(&self.rt, profile, secret, self.storage.clone(), send, cmd),
+                    Session {
+                        key: profile.id(),
+                        link: Connection::spawn(
+                            &self.rt,
+                            profile,
+                            secret,
+                            self.storage.clone(),
+                            send,
+                            cmd,
+                        ),
+                    },
                 );
             }
             "close" => {
@@ -228,16 +390,57 @@ impl Hub {
                 self.sessions
                     .get_mut(&id)
                     .context("会话未连接")?
+                    .link
                     .dispatch(cmd.clone())?;
             }
             _ => match self.sessions.get_mut(&id) {
-                Some(s) => s.dispatch(cmd.take())?,
+                Some(s) => s.link.dispatch(cmd.take())?,
                 None if op == "ack" || op == "resize" => {}
                 None => bail!("会话未连接"),
             },
         }
         Ok(())
     }
+}
+fn download_settings(storage: &Storage, action: &str, emit: &Emit) -> Result<()> {
+    if action == "openDownloads" {
+        let path = storage.lock().unwrap().downloads()?;
+        std::fs::create_dir_all(&path).context("无法创建下载目录")?;
+        let program = if cfg!(windows) {
+            "explorer.exe"
+        } else if cfg!(target_os = "macos") {
+            "/usr/bin/open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(program)
+            .arg(path)
+            .status()
+            .context("无法打开下载目录")?;
+        return Ok(());
+    }
+    let selected = if action == "chooseDownloads" {
+        let mut picker = rfd::FileDialog::new().set_title("选择下载目录");
+        if let Ok(dir) = storage.lock().unwrap().downloads() {
+            picker = picker.set_directory(dir);
+        }
+        let Some(path) = picker.pick_folder() else {
+            return Ok(());
+        };
+        ensure!(
+            path.is_absolute() && path.is_dir() && path.to_str().is_some(),
+            "下载目录不可用"
+        );
+        Some(path)
+    } else {
+        None
+    };
+    let mut db = storage.lock().unwrap();
+    db.change(|data| data.download_dir = selected)?;
+    emit(
+        json!({"type":"downloads","downloadPath":db.downloads()?,"customDownload":db.data.download_dir.is_some()}),
+    );
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
@@ -279,6 +482,7 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
+            let _ = fs::remove_file(self.0.with_extension("lock"));
             let _ = fs::remove_dir(self.0.parent().unwrap());
         }
     }
@@ -319,6 +523,7 @@ mod tests {
         assert_eq!(state["groups"][key], stored);
         assert_eq!(state["commands"], json!({}));
         assert_eq!(restarted(save(key, json!([])))["groups"], json!([]));
+        drop(restarted);
         let groups = scratch.client()(init);
         assert!(groups["groups"].get(key).is_none());
         assert_eq!(
@@ -359,6 +564,7 @@ mod tests {
         assert_eq!(restarted(update(&emoji)), success(&emoji));
         assert_eq!(restarted(init.clone())["notes"][key], emoji);
         assert_eq!(restarted(update("　 ")), success(""));
+        drop(restarted);
         assert_eq!(scratch.client()(init)["notes"], json!({}));
     }
 
@@ -372,18 +578,116 @@ mod tests {
             Arc::new(|v| assert_ne!(v["type"], "notice", "{v}")),
             Handle::current(),
         );
-        let history =
-            json!({"op":"history","key":"user@[example.org]:22","items":["df -h","ls -l"]})
-                .to_string();
-        hub.handle(&history);
-        assert!(Store::load(path.clone()).unwrap().data.commands.is_empty());
+        let key = "user@[example.org]:22";
+        let disk = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+        hub.record(key, "ls -l");
+        hub.flush_history().unwrap();
+        assert!(!path.exists());
         hub.handle(r#"{"op":"options","options":{"keep":true}}"#);
-        hub.handle(&history);
-        assert_eq!(
-            Store::load(path.clone()).unwrap().data.commands["user@[example.org]:22"].len(),
-            2
-        );
+        hub.record(key, "df -h");
+        hub.record(key, "ls -l");
+        hub.record(key, "df -h");
+        hub.record(key, "curl -u api:private example.org");
+        assert_eq!(disk()["commands"], json!({}));
+        assert_eq!(hub.pending.lock().unwrap().entries[key].len(), 2);
+        hub.flush_history().unwrap();
+        assert_eq!(disk()["commands"][key], json!(["df -h", "ls -l"]));
+        hub.record(key, "hostname");
+        hub.handle(&json!({"op":"clearHistory","key":key}).to_string());
+        hub.flush_history().unwrap();
+        assert_eq!(disk()["commands"], json!({}));
+        hub.record(key, "whoami");
+        for _ in 0..60 {
+            if hub.pending.lock().unwrap().entries.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(hub.storage.lock().unwrap().data.commands[key], ["whoami"]);
+        assert_eq!(disk()["commands"][key], json!(["whoami"]));
+        hub.record(key, "date");
         hub.handle(r#"{"op":"options","options":{"keep":false}}"#);
-        assert!(Store::load(path.clone()).unwrap().data.commands.is_empty());
+        hub.flush_history().unwrap();
+        assert_eq!(disk()["commands"], json!({}));
+    }
+
+    #[test]
+    fn stable_lock_prevents_host_and_history_rollback() {
+        let scratch = Scratch::new("exclusive");
+        let path = &scratch.0;
+        let mut first = Store::load(path.clone()).unwrap();
+        first
+            .change(|d| {
+                d.hosts.insert("host".into(), "old".into());
+                d.options = json!({"keep":true});
+                d.commands
+                    .insert("user@[host]:22".into(), vec!["pwd".into()]);
+            })
+            .unwrap();
+        assert!(Store::load(path.clone()).is_err());
+        first
+            .change(|d| {
+                d.hosts.insert("host".into(), "current".into());
+                d.options = json!({"keep":false});
+                d.commands.clear();
+            })
+            .unwrap();
+        assert!(Store::load(path.clone()).is_err());
+        drop(first);
+        let mut next = Store::load(path.clone()).unwrap();
+        next.change(|d| d.options["font"] = json!(18)).unwrap();
+        assert_eq!(next.data.hosts["host"], "current");
+        assert_eq!(next.data.options["keep"], false);
+        assert!(next.data.commands.is_empty());
+    }
+
+    #[test]
+    fn legacy_history_excludes_credentials() {
+        let scratch = Scratch::new("private");
+        let credentials = [
+            "curl -u user:pass https://example.org",
+            "curl -sSu'user:pass' example.org",
+            "mysql -uroot -pdemo",
+            "mysql -p'demo'",
+            "docker login server -p demo",
+            "git clone https://alice:private@example.org/repo",
+            "redis-cli -a demo",
+            "export API_KEY=demo",
+            "curl -H 'Authorization: Bearer abc' x",
+            " echo demo",
+            "ls\npwd",
+        ];
+        for line in credentials {
+            assert!(!recordable(line), "{line}");
+        }
+        let mut commands = credentials.to_vec();
+        commands.push("ls -la");
+        fs::write(
+            &scratch.0,
+            json!({"commands":{"key":commands},"options":{"keep":true}}).to_string(),
+        )
+        .unwrap();
+        let db = Store::load(scratch.0.clone()).unwrap();
+        assert_eq!(db.data.commands["key"], ["ls -la"]);
+        let saved: Value = serde_json::from_slice(&fs::read(&scratch.0).unwrap()).unwrap();
+        assert_eq!(saved["commands"]["key"], json!(["ls -la"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directory_and_config_keep_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("mode");
+        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let path = &scratch.0;
+        crate::store::prepare_data_directory(path.parent().unwrap()).unwrap();
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        let mut db = Store::load(path.clone()).unwrap();
+        db.change(|_| {}).unwrap();
+        assert_eq!(mode(path), 0o600);
+        assert_eq!(mode(&path.with_extension("lock")), 0o600);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+        db.change(|_| {}).unwrap();
+        assert_eq!(mode(path), 0o400);
     }
 }

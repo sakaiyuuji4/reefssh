@@ -46,9 +46,30 @@ put('.bashrc', 'export LANG=C.UTF-8\n');
 put('data.bin', Buffer.from([0xff, 0x00, 0x07, 0x08, 0x09]));
 put('/etc/hostname', 'lab\n');
 put('/boot/config-6.8.0', '# Linux kernel config\n');
+put('/tmp/mixed');
+put('/tmp/mixed/empty');
+put('/tmp/mixed/NUL.txt', 'reserved name');
+put('/tmp/mixed/..\\outside.txt', 'one component');
+put('/tmp/mixed/link', '../secret').mode = 0o120777;
+put('/tmp/mixed/pipe', '').mode = 0o10644;
+put('/tmp/upload');
+// Keep open handles valid while another writer changes the path or link.
+const replacedFile = put('/tmp/editor-replaced', 'base\n');
+const lostWrite = put('/tmp/editor-timeout', 'base\n');
+const linkSource = put('/tmp/editor-source', 'base\n');
+put('/tmp/editor-other', 'draft contents\n');
+put('/tmp/editor-link', 'editor-source').mode = 0o120777;
+let linkTarget = '/tmp/editor-source';
+const follow = (name) => (resolve(name) === '/tmp/editor-link' ? linkTarget : resolve(name));
+const binary = Buffer.alloc(512 * 1024);
+for (let i = 0; i < binary.length; i++) binary[i] = i % 251;
+put('/tmp/paced.bin', binary);
+const retryFile = put('/tmp/retry.bin', binary);
+let lostOnce = false;
+let replayBytes = 0;
 const attrs = (f) => ({
   size: f.dir ? 4096 : f.data.length,
-  mode: f.dir ? 0o40755 : 0o100644,
+  mode: f.mode ?? (f.dir ? 0o40755 : 0o100644),
   uid: 1000,
   gid: 1000,
   atime: f.mtime,
@@ -63,18 +84,25 @@ function resize(f, size) {
   return true;
 }
 function sftpServer(s) {
+  // Generate these listings one reply at a time. The server deliberately
+  // rejects looking past the client's budget or leaking a directory handle.
+  if (!files.has('/tmp/opaque')) put('/tmp/opaque', 'unchanged\n');
+  for (const dir of ['/tmp/pages', '/tmp/large-tree', '/tmp/limit']) put(dir);
   const handles = new Map();
   let seq = 0;
   const status = (id, code = S.OK) => s.status(id, code);
   const missing = (id) => status(id, S.NO_SUCH_FILE);
   const fail = (id) => status(id, S.FAILURE);
   function handle(id, name, flags) {
-    const h = Buffer.alloc(4);
-    h.writeUInt32BE(++seq);
-    handles.set(seq, { name, flags, file: files.get(name) });
+    // Preserve the original four-byte rollover at 128, then exercise
+    // variable-length handles containing NULs and non-UTF-8 octets.
+    const serial = Buffer.alloc(4);
+    serial.writeUInt32BE(++seq);
+    const h = seq <= 132 ? serial : Buffer.concat([Buffer.from([0xff, 0, 0x80, 0xf8]), serial, Buffer.alloc(seq % 17)]);
+    handles.set(h.toString('hex'), { name, flags, file: files.get(name) });
     s.handle(id, h);
   }
-  const get = (h) => (h.length === 4 ? handles.get(h.readUInt32BE()) : undefined);
+  const get = (h) => handles.get(h.toString('hex'));
   const stat = (id, name) => {
     const file = files.get(resolve(name));
     if (file) s.attrs(id, attrs(file));
@@ -87,23 +115,37 @@ function sftpServer(s) {
     status(id);
   };
   s.on('REALPATH', (id, name) => {
-    const filename = resolve(name),
+    const filename = follow(name),
       f = files.get(filename);
     if (!f) return missing(id);
     s.name(id, [{ filename, longname: filename, attrs: attrs(f) }]);
   });
-  s.on('STAT', stat).on('LSTAT', stat);
+  s.on('STAT', (id, name) => stat(id, follow(name))).on('LSTAT', stat);
   s.on('FSTAT', (id, h) => (get(h) ? s.attrs(id, attrs(get(h).file)) : fail(id)));
   s.on('SETSTAT', (id, name, a) => set(id, files.get(resolve(name)), a));
   s.on('FSETSTAT', (id, h, a) => set(id, get(h)?.file, a));
   s.on('OPENDIR', (id, name) => {
     const n = resolve(name);
+    if ([...handles.values()].some(({ name }) => name === '/tmp/large-tree' || name === '/tmp/limit'))
+      return fail(id);
     if (!files.get(n)?.dir) return missing(id);
     handle(id, n, 0);
   });
   s.on('READDIR', (id, h) => {
     const d = get(h);
     if (!d?.file.dir) return fail(id);
+    if (['/tmp/pages', '/tmp/large-tree', '/tmp/limit'].includes(d.name)) {
+      d.offset ??= 0;
+      if (d.name === '/tmp/pages' && d.offset >= 605) return status(id, S.EOF);
+      if (d.offset >= (d.name === '/tmp/large-tree' ? 1800 : 50200)) return fail(id);
+      const page = [];
+      const size = d.name === '/tmp/pages' ? Math.min(121, 605 - d.offset) : 200;
+      for (let i = 0; i < size; i++) {
+        const filename = 'folder-' + d.offset++;
+        page.push({ filename, longname: filename, attrs: attrs(d.file) });
+      }
+      return s.name(id, page);
+    }
     if (d.done) return status(id, S.EOF);
     d.done = true;
     const rows = [];
@@ -124,13 +166,14 @@ function sftpServer(s) {
     if (rows.length) s.name(id, rows);
     else status(id, S.EOF);
   });
-  s.on('OPEN', (id, name, flags) => {
-    const n = resolve(name);
+  s.on('OPEN', (id, name, flags, requested) => {
+    const n = follow(name);
     let file = files.get(n);
     if (file?.dir || (file && flags & F.EXCL && flags & F.CREAT)) return fail(id);
     if (!file) {
       if (!(flags & F.CREAT) || !files.get(posix.dirname(n))?.dir) return missing(id);
       file = put(n, '');
+      file.mode = 0o100000 | ((requested?.mode ?? 0o644) & 0o777);
     }
     if (flags & F.TRUNC && flags & F.WRITE) resize(file, 0);
     handle(id, n, flags);
@@ -140,21 +183,45 @@ function sftpServer(s) {
     if (!item || !(item.flags & F.READ)) return fail(id);
     const { data } = item.file;
     if (off >= data.length) return status(id, S.EOF);
+    if (item.file === retryFile) {
+      // Inject one synthetic transport error halfway through the first copy.
+      // Keep the SSH session alive and retain this state across SFTP channels.
+      const halfway = data.length / 2;
+      if (!lostOnce && off >= halfway) {
+        lostOnce = true;
+        return status(id, S.CONNECTION_LOST);
+      }
+      // Allow verification reads after the retry but reject a full restart.
+      if (lostOnce && off < halfway) {
+        replayBytes += n;
+        if (replayBytes > 64 * 1024) return fail(id);
+      }
+    }
     s.data(id, data.subarray(off, off + n));
   });
   s.on('WRITE', (id, h, off, b) => {
     const item = get(h);
     if (!item || !(item.flags & F.WRITE)) return fail(id);
     const f = item.file;
+    if (f === replacedFile && off === 0) put(item.name, 'other contents\n');
+    if (f === linkSource && off === 0) linkTarget = '/tmp/editor-other';
     if (item.flags & F.APPEND) off = f.data.length;
+    // Simulate a lost upload channel. Reject all its outstanding writes
+    // together so that only a contiguous prefix survives on the server.
+    if (item.name.startsWith('/tmp/upload/') && off >= 256 * 1024 && !(item.flags & F.APPEND))
+      return s.status(id, S.CONNECTION_LOST, 'Connection lost: upload interrupted');
     if (off + b.length > f.data.length && !resize(f, off + b.length)) return fail(id);
     b.copy(f.data, off);
     f.mtime = now();
+    if (f === lostWrite && !f.dropped) {
+      f.dropped = true;
+      return; // The bytes arrived, but the client's write acknowledgement never will.
+    }
     status(id);
   });
   s.on('CLOSE', (id, h) => {
     if (!get(h)) return fail(id);
-    handles.delete(h.readUInt32BE());
+    handles.delete(h.toString('hex'));
     status(id);
   });
   s.on('MKDIR', (id, name) => {
@@ -286,6 +353,8 @@ function shell(ch, pty) {
         else if (cmd === 'hostname') result = 'lab';
         else if (cmd === 'uname -a') result = 'Linux lab 6.8.0 x86_64 GNU/Linux';
         else if (cmd === 'stty size') result = pty.rows + ' ' + pty.cols;
+        // Report via the fixture pipe, independent of the blocked PTY output.
+        else if (cmd === 'probe-input') console.log(JSON.stringify([pty.rows, pty.cols]));
         else if (cmd.startsWith('ls'))
           result = 'Projects  logs  scripts  资料  note.txt  app.toml  data.bin';
         else if (cmd.startsWith('echo ')) result = cmd.slice(5);
@@ -322,6 +391,7 @@ const testKey = freshPair();
 const keyFile = path.join(__dirname, '..', '.build', folder, 'dev.key');
 fs.writeFileSync(keyFile, testKey.private, { flag: 'wx', mode: 0o600 });
 const devKey = utils.parseKey(testKey.public);
+const requests = { light: 0, full: 0, sftp: 0 };
 function server(hostKey) {
   return new Server({ hostKeys: [hostKey] }, (client) => {
     client.on('authentication', (auth) => {
@@ -347,11 +417,38 @@ function server(hostKey) {
         session.on('pty', size).on('window-change', size);
         session.on('env', (ok) => ok?.());
         session.on('shell', (ok) => shell(ok(), pty));
-        session.on('sftp', (ok) => sftpServer(ok()));
+        session.on('sftp', (ok) => {
+          requests.sftp++;
+          sftpServer(ok());
+        });
         session.on('exec', (ok, no, info) => {
+          if (info.command.includes('__REEFSSH_LOAD__')) {
+            requests.light++;
+            if (
+              !info.command.includes('read -r l1 l5 l15 unused < /proc/loadavg') ||
+              info.command.includes('__RUST_SSH_METRICS_V1__')
+            ) return no();
+            const ch = ok();
+            ch.write('__REEFSSH_LOAD__ 0.12 0.34 0.56\n');
+            ch.exit(0);
+            ch.end();
+            return;
+          }
           if (!info.command.includes('__RUST_SSH_METRICS_V1__')) return no();
+          requests.full++;
           const ch = ok();
-          ch.write(sample(info.command.includes('HARBOR_DETAIL=1')));
+          let raw = sample(info.command.includes('HARBOR_DETAIL=1'));
+          if (!info.command.includes('/proc/[0-9]*/stat')) {
+            raw = raw.split('[df]\n')[0] + '[df]\n[proc]\n[end]\n';
+          } else if (!info.command.includes('[proc3]')) {
+            const [base, rows] = raw.split('[proc3]\n');
+            const compact = rows.split('[end]')[0].trim().split('\n').map((row) => {
+              const f = row.split(' ');
+              return [...f.slice(0, 5), '?', f[6], ...f.slice(17)].join(' ');
+            });
+            raw = base + '[proc]\n' + compact.join('\n') + '\n[end]\n';
+          }
+          ch.write(raw);
           ch.exit(0);
           ch.end();
         });
@@ -379,5 +476,6 @@ listener.listen(0, '127.0.0.1', rotate);
 const control = createInterface({ input: process.stdin });
 control.on('line', (line) => {
   if (line === 'rotate') rotate();
+  if (line === 'requests') console.log(JSON.stringify(requests));
 });
 control.on('close', () => process.exit(0));
