@@ -28,6 +28,19 @@ env:
   CARGO_TARGET_DIR: ${{ github.workspace }}/.build/target
 
 jobs:
+  safe-save:
+    name: Linux file replacement tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check real file locks and atomic exchanges
+        run: |
+          python3 -I -B -c 'import ctypes; ctypes.CDLL(None).renameat2'
+          python3 -I -B tests/safe_save_test.py -v
+
   windows:
     name: Windows x64
     runs-on: windows-2025
@@ -49,11 +62,30 @@ jobs:
             if (Test-Path -LiteralPath "$bin\windres.exe") { $bin >> $env:GITHUB_PATH; break }
           }
           npm install --prefix .build --no-audit --no-fund --ignore-scripts --no-save ssh2@1.17.0
+      - name: Check out pinned companion test data outside dist
+        if: vars.REEFSSH_PLUGIN_REPOSITORY != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.REEFSSH_PLUGIN_REPOSITORY }}
+          ref: 0c462e01b2c207ea4d609541d8775e62b2c18790
+          path: .build/portable/plugins
+          persist-credentials: false
       - name: Build and check the installer, then run the GNU test suite
         shell: pwsh
+        env:
+          PLUGIN_REPO: ${{ vars.REEFSSH_PLUGIN_REPOSITORY }}
         run: |
           .\build-windows.ps1
-          cargo test --release --locked -- --include-ignored
+          if ($env:PLUGIN_REPO) {
+            $env:REEFSSH_TEST_PORTABLE = Join-Path $env:GITHUB_WORKSPACE '.build/portable/ReefSSH.exe'
+            cargo test --release --locked -- --include-ignored
+          } else {
+            "Companion plugin tests skipped. Set REEFSSH_PLUGIN_REPOSITORY to enable them." >> $env:GITHUB_STEP_SUMMARY
+            Write-Host '::warning::Companion plugin tests skipped (REEFSSH_PLUGIN_REPOSITORY unset)'
+            cargo test --release --locked
+            if ($LASTEXITCODE) { throw 'Unit tests failed' }
+            cargo test --release --locked integration_tests -- --ignored
+          }
           if ($LASTEXITCODE) { throw 'Tests failed' }
       - name: Hash Windows installer
         id: hash
@@ -86,14 +118,32 @@ jobs:
           rustup default stable
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           npm install --prefix .build --no-audit --no-fund --ignore-scripts --no-save ssh2@1.17.0
+      - name: Check out pinned companion test data outside dist
+        if: vars.REEFSSH_PLUGIN_REPOSITORY != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.REEFSSH_PLUGIN_REPOSITORY }}
+          ref: 0c462e01b2c207ea4d609541d8775e62b2c18790
+          path: .build/portable/plugins
+          persist-credentials: false
       - name: Test on the native Mac architecture
+        env:
+          PLUGIN_REPO: ${{ vars.REEFSSH_PLUGIN_REPOSITORY }}
         run: |
           case "$(uname -m)" in
             arm64) host=aarch64-apple-darwin ;;
             x86_64) host=x86_64-apple-darwin ;;
             *) echo "Unsupported macOS host"; exit 1 ;;
           esac
-          cargo test --release --locked --target "$host" -- --include-ignored
+          if [[ -n "$PLUGIN_REPO" ]]; then
+            export REEFSSH_TEST_PORTABLE="$GITHUB_WORKSPACE/.build/portable/ReefSSH.app/Contents/MacOS/ReefSSH"
+            cargo test --release --locked --target "$host" -- --include-ignored
+          else
+            echo "Companion plugin tests skipped. Set REEFSSH_PLUGIN_REPOSITORY to enable them." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Companion plugin tests skipped (REEFSSH_PLUGIN_REPOSITORY unset)"
+            cargo test --release --locked --target "$host"
+            cargo test --release --locked --target "$host" integration_tests -- --ignored
+          fi
       - name: Build and verify the universal disk image
         run: bash ./build-macos.sh
       - name: Hash macOS disk image
@@ -111,7 +161,7 @@ jobs:
 
   release:
     name: Publish verified installers
-    needs: [windows, macos]
+    needs: [safe-save, windows, macos]
     if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -147,7 +197,7 @@ jobs:
           }
           verify "$WINDOWS_SHA256" ReefSSH-Windows-x64-Setup.exe
           verify "$MACOS_SHA256" ReefSSH-macOS-universal.dmg
-      - name: Create a new tag and publish both installers
+      - name: Create or resume a verified release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -164,19 +214,8 @@ jobs:
           macos_name="ReefSSH-${tag}-macOS-universal.dmg"
           mv -- assets/ReefSSH-Windows-x64-Setup.exe "assets/$windows_name"
           mv -- assets/ReefSSH-macOS-universal.dmg "assets/$macos_name"
-          releases="$(gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name')"
-          if grep -Fxq -- "$tag" <<< "$releases"; then
-            echo "A release or draft already exists for $tag"
-            exit 1
-          fi
-          head="$(gh api "$repo/git/ref/heads/main" --jq '.object.sha')"
-          [[ "$head" == "$GITHUB_SHA" ]] || { echo "main has changed since this run started"; exit 1; }
-
-          # POST creates a new ref atomically and fails if it already exists.
-          gh api --method POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
-            --title "ReefSSH $tag · Windows 与 macOS 安装包" --notes-file - \
-            "assets/$windows_name" "assets/$macos_name" <<EOF
+          title="ReefSSH $tag · Windows 与 macOS 安装包"
+          notes="$(cat <<EOF
           ## 安装说明
 
           - Windows x64 请运行 $windows_name。安装包未做代码签名，系统可能提示发布者未知。
@@ -189,3 +228,60 @@ jobs:
               $WINDOWS_SHA256  $windows_name
               $MACOS_SHA256  $macos_name
           EOF
+          )"
+          check_main() {
+            [[ "$(gh api "$repo/git/ref/heads/main" --jq '.object.sha')" == "$GITHUB_SHA" ]] ||
+              { echo "main changed during this run"; exit 1; }
+          }
+          check_tag() {
+            gh api "$repo/git/ref/tags/$tag" |
+              jq -e --arg sha "$GITHUB_SHA" '.object.type == "commit" and .object.sha == $sha' >/dev/null ||
+              { echo "Expected a direct tag on $GITHUB_SHA"; exit 1; }
+          }
+          check_main
+          # Match exact names, including private drafts. Never retarget a tag.
+          rid="$(gh api --paginate "$repo/releases?per_page=100" |
+            jq -sr --arg tag "$tag" '[.[][] | select(.tag_name==$tag)] |
+              if length>1 then error("Multiple matching releases") else .[0].id // "" end')"
+          refs="$(gh api "$repo/git/matching-refs/tags/$tag" |
+            jq --arg ref "refs/tags/$tag" '[.[] | select(.ref==$ref)] | length')"
+          if [[ "$refs" == 0 && -z "$rid" ]]; then
+            gh api --method POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
+          fi
+          check_tag
+          if [[ -z "$rid" ]]; then
+            rid="$(gh api --method POST "$repo/releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" \
+              -f name="$title" -f body="$notes" -F draft=true --jq '.id')"
+          fi
+          [[ "$rid" =~ ^[0-9]+$ ]] || exit 1
+          # Resume only our own matching draft. A different build, unexpected
+          # file, partial upload or edited release requires manual review.
+          inspect_release() {
+            draft="$(gh api "$repo/releases/$rid" |
+              jq -r --arg tag "$tag" --arg title "$title" --arg notes "$notes" '
+                if .tag_name==$tag and .name==$title and (.body | rtrimstr("\n"))==$notes
+                  and .author.login=="github-actions[bot]" and (.prerelease|not)
+                then .draft else error("Release metadata does not match this build") end')"
+            names="$(gh api --paginate "$repo/releases/$rid/assets?per_page=100" |
+              jq -sr --arg w "$windows_name" --arg m "$macos_name" \
+                --arg wd "sha256:$WINDOWS_SHA256" --arg md "sha256:$MACOS_SHA256" '
+                [.[][]] | if all(.[]; .state=="uploaded" and
+                  ((.name==$w and .digest==$wd) or (.name==$m and .digest==$md)))
+                  and (length == (map(.name)|unique|length))
+                then .[].name else error("Unexpected release asset or SHA-256 mismatch") end')"
+          }
+          inspect_release
+          for name in "$windows_name" "$macos_name"; do
+            if ! grep -Fxq -- "$name" <<< "$names"; then
+              [[ "$draft" == true ]] || { echo "Published release missing $name"; exit 1; }
+              gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "assets/$name"
+            fi
+          done
+          inspect_release
+          grep -Fxq -- "$windows_name" <<< "$names"
+          grep -Fxq -- "$macos_name" <<< "$names"
+          check_main
+          check_tag
+          if [[ "$draft" == true ]]; then
+            gh api --method PATCH "$repo/releases/$rid" -F draft=false -f make_latest=true --silent
+          fi

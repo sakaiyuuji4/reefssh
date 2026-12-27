@@ -161,8 +161,44 @@ static void verifyCopy(const Asset *a, int in, int out) {
     if (out >= 0 && close(out)) err(1, "写入应用程序失败");
 }
 
-// Walk only known bundle paths or current-account data. Reject links, mounts,
-// unexpected bundle contents and unknown data at the top level before deletion.
+// A former download location may no longer appear in connections.json.
+// Never infer ownership from a containing directory alone.
+static bool dataEntry(int parent, const char *prefix, const char *name,
+                      int depth, const struct stat *st) {
+    bool directory = S_ISDIR(st->st_mode);
+    if (!directory && st->st_nlink != 1) return false;
+    if (depth == 0) {
+        if (directory) return !strcmp(name, "transfers") || !strcmp(name, "WebView");
+        return !strcmp(name, "connections.json") ||
+               (!strcmp(name, "connections.lock") && st->st_size == 0);
+    }
+    const char *hex = "0123456789abcdef";
+    if (depth == 1)
+        return !strcmp(prefix, "transfers") && directory &&
+               strlen(name) == 64 && strspn(name, hex) == 64;
+    if (depth != 2 || directory || strspn(name, hex) != 32 || name[32] != '.')
+        return false;
+    const char *extension = name + 33;
+    if (!strcmp(extension, "lock")) return st->st_size == 0;
+    char expected[80];
+    if (!strcmp(extension, "json"))
+        snprintf(expected, sizeof expected, "{\"key\":\"%.32s\",\"label\":", name);
+    else if (!strcmp(extension, "q0") || !strcmp(extension, "q1"))
+        strcpy(expected, "{\"pending\":");
+    else return false;
+    int fd = openat(parent, name, READFLAGS);
+    if (fd < 0) return false;
+    char bytes[sizeof expected];
+    size_t length = strlen(expected);
+    struct stat opened = inspect(fd);
+    bool valid = st->st_dev == opened.st_dev && st->st_ino == opened.st_ino &&
+                 read(fd, bytes, length) == (ssize_t)length &&
+                 !memcmp(bytes, expected, length);
+    close(fd);
+    return valid;
+}
+
+// Check the complete tree before deletion and repeat checks while removing.
 static void walk(int parent, const char *prefix, bool data, bool removeFiles, int depth) {
     if (depth > 64) errx(1, "目录层级过深");
     int copy = openat(parent, ".", DIRFLAGS);
@@ -187,11 +223,10 @@ static void walk(int parent, const char *prefix, bool data, bool removeFiles, in
         if (snprintf(path, sizeof path, "%s%s%s", prefix, depth ? "/" : "", name)
             >= (int)sizeof path) errx(1, "文件路径过长");
         bool isDir = S_ISDIR(st.st_mode);
-        if (data && !depth) {
-            bool known = isDir ? !strcmp(name, "WebView") || !strcmp(name, "transfers")
-                               : !strcmp(name, "connections.json") || !strcmp(name, "connections.lock");
-            if (!known) errx(1, "数据目录含其他文件，已保留，请手动检查");
-        } else if (!data && (isDir ? !bundleDirectory(path) : !asset(path))) {
+        if (data) {
+            if (!dataEntry(parent, prefix, name, depth, &st))
+                errx(1, "存在无法确认归属的文件，已保留，请检查 ~/Library/Application Support/ReefSSH");
+        } else if (isDir ? !bundleDirectory(path) : !asset(path)) {
             errx(1, "应用包中存在未知文件，已停止卸载");
         }
         if (isDir) {
@@ -259,12 +294,8 @@ static void uninstall(int parent) {
     if (unlinkat(parent, APP, AT_REMOVEDIR)) err(1, "无法移除应用目录");
 }
 
-static void cleanData(void) {
+static void cleanDataAt(int parent) {
     if (shared) errx(1, "禁止以管理员身份清理用户数据");
-    char path[PATH_MAX];
-    if (snprintf(path, sizeof path, "%s/Library/Application Support", home())
-        >= (int)sizeof path) errx(1, "主目录路径过长");
-    int parent = destination(path, false);
     int fd = openat(parent, "ReefSSH", DIRFLAGS);
     if (fd < 0 && errno == ENOENT) return;
     if (fd < 0 || inspect(fd).st_uid != getuid() || inspect(fd).st_dev != inspect(parent).st_dev)
@@ -280,8 +311,15 @@ static void cleanData(void) {
 int main(int argc, char **argv) {
     shared = geteuid() == 0;
     umask(0022);
+#ifdef REEF_CLEAN_TEST
+    if (argc != 2 || shared) errx(1, "测试需要独立的临时目录");
+    cleanDataAt(destination(argv[1], false));
+#else
     if (argc == 2 && !strcmp(argv[1], "clean")) {
-        cleanData();
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof path, "%s/Library/Application Support", home())
+            >= (int)sizeof path) errx(1, "主目录路径过长");
+        cleanDataAt(destination(path, false));
     } else if (argc == 4 && !strcmp(argv[1], "install")) {
         install(destination(argv[2], true), argv[3]);
     } else if (argc == 3 && !strcmp(argv[1], "uninstall")) {
@@ -289,5 +327,6 @@ int main(int argc, char **argv) {
     } else {
         errx(1, "安装参数无效");
     }
+#endif
     return 0;
 }

@@ -161,6 +161,29 @@ if [[ "$(id -u)" != 0 && "$stage" == "$HOME/"* ]]; then
   unlink "$testdir/ReefSSH.app/unexpected"
   "$tool" uninstall "$testdir"
   test ! -e "$testdir/ReefSSH.app"
+
+  # Build a separate test-only entry point; the bundled helper accepts no
+  # cleanup path. Use only synthetic files inside the temporary build tree.
+  cleanup_test="$stage/CheckReefCleanup"
+  xcrun clang -DREEF_CLEAN_TEST -I"$stage" packaging/macos/InstallTool.c -o "$cleanup_test"
+  data="$testdir/ReefSSH"
+  account="$data/transfers/$(printf '%064d' 1)"
+  key="$(printf '%032d' 2)"
+  mkdir -p "$account" "$data/WebView"
+  touch "$data/connections.lock" "$account/$key.lock"
+  printf '{}' > "$data/connections.json"
+  printf '{"key":"%s","label":"transfer"}' "$key" > "$account/$key.json"
+  printf '{"pending":[]}' > "$account/$key.q0"
+  for personal in "$data/WebView/download.log" "$account/personal.txt" "$account/$(printf '%032d' 3).json"; do
+    printf 'keep' > "$personal"
+    if "$cleanup_test" "$testdir"; then exit 1; fi
+    test "$(cat "$personal")" = keep
+    test -f "$account/$key.json"
+    test -f "$data/connections.json"
+    unlink "$personal"
+  done
+  "$cleanup_test" "$testdir"
+  test ! -e "$data"
 else
   echo "Installer smoke test requires a non-root build in the user's home directory." >&2
   if [[ "${CI:-}" = true ]]; then exit 1; fi

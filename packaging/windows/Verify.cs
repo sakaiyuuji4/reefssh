@@ -110,18 +110,22 @@ namespace ReefSetup
             Check(uninstall.GetManifestResourceNames().Length == 0, "Uninstaller embeds a payload.");
 
             string personal = Path.Combine(directory, "notes.txt");
-            string nested = Path.Combine(directory, "personal", "LICENSE");
+            string nested = Path.Combine(directory, "plugins", "LICENSE");
             Directory.CreateDirectory(Path.GetDirectoryName(nested));
             File.WriteAllText(personal, "keep");
             File.WriteAllText(nested, "keep nested");
             Engine.RemoveFiles(directory);
             Check(File.ReadAllText(personal) == "keep" && File.ReadAllText(nested) == "keep nested",
                 "Removal changed user content.");
+            string notice = Engine.RetainedFilesNotice(directory);
+            Check(notice != null && notice.Contains(directory) && notice.Contains("plugins"),
+                "Missing retained plugin location or reinstall hint.");
             File.Delete(personal);
             File.Delete(nested);
             Directory.Delete(Path.GetDirectoryName(nested));
             Check(Directory.GetFileSystemEntries(directory).Length == 0, "Removal left packaged files behind.");
             Directory.Delete(directory);
+            Check(Engine.RetainedFilesNotice(directory) == null, "Unexpected leftover files notice.");
             Directory.Delete(parent);
         }
     }

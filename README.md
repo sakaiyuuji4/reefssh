@@ -32,7 +32,7 @@ Both installers let you open ReefSSH when installation finishes. Neither has a v
 
 **Reinstalling?** Uninstall the old version first and keep your data to preserve settings.
 
-**Uninstall** using Windows Settings or the Windows uninstaller, or run the uninstaller included in the macOS disk image. Both keep [local data](#local-data) by default. Removing data takes a second confirmation and affects only the current account. Downloads and external plugin directories are left in place.
+**Uninstall** using Windows Settings or the Windows uninstaller, or run the uninstaller included in the macOS disk image. Both keep [local data](#local-data) by default. Removing data takes a second confirmation and affects only the current account. Downloads and external plugin directories are left in place. To reinstall into the same Windows folder, move any remaining files such as `plugins` out first, then move them back after installation.
 
 ## First connection
 
@@ -86,21 +86,21 @@ Enable SFTP on the server to use **Files**. **User / Group** shows numeric UIDs 
 | Action | How it works |
 | --- | --- |
 | Browse | Dimmed folders in the tree have not yet been read. Click to load one. Only folders with known subfolders have an arrow. Double-click a folder in the list to open it, or enter an absolute path with Alt+D on Windows or Option+D on macOS. |
-| Preview | Right-click a UTF-8 file and choose **Preview**. Scroll past the bottom in **From start** or past the top in **From end** to load ten more lines from the opening snapshot. **Live** follows the last 20 lines, then polls about once a second until paused or closed. The viewer hides terminal color codes and blocks detected binary files. |
+| Preview | Right-click a UTF-8 file and choose **Preview**. Scroll past the bottom in **From start** or past the top in **From end** to load ten more lines from the opening snapshot. **Live** follows the last 20 lines, then polls about once a second until paused or closed. It reads in larger batches when behind. **Jump to latest** skips the backlog and reads the last 20 lines. The viewer hides terminal color codes and blocks detected binary files. |
 | Edit visible lines | In a static preview, click **Edit visible lines**, then **Save visible lines**. Only the displayed lines are editable. Logs containing terminal controls are read-only in this mode. |
 | Edit full file | Click **Edit full file** to open a temporary UTF-8 copy (up to 256 MiB) in Notepad or TextEdit. Saving that copy updates the server until you choose **Stop sync** or close the preview. A remote conflict stops sync and keeps your draft. |
 | Move | Drag between the tree and list, or within either pane. Verify the destination and click **Move**. A conflict stops the batch without undoing earlier moves. Cross-filesystem moves may be refused. |
 | Manage | Right-click to create files or folders, copy paths, refresh, rename or edit permissions. In the list, press F2 or click a selected name again after a pause. Permission changes apply only to the selected item and preserve special bits. |
 | Edit | Double-click a UTF-8 file up to 2 MiB to open it in memory. Click **Save to server**, or press Ctrl+S on Windows or ⌘S on macOS. |
-| Resolve conflicts | ReefSSH checks for conflicts before saving and reopens the original path to verify the result. If the path changes or a write goes unacknowledged for 12 seconds, copy your draft, reconnect if needed, and verify the remote file. An interrupted edit can leave partial data. |
+| Resolve conflicts | Keep a copy of your draft if the server reports a conflict or a save is unconfirmed. Reopen the remote path and check any backup before retrying. You can cancel a segment save during preparation. |
 | Download | Select files and folders together with Ctrl on Windows or ⌘ on macOS, or use Shift for a range. Click **Download**. Local name conflicts get numbered suffixes. |
 | Upload | Browse to the destination and click **Upload** for files, or select **Upload folder** from the dropdown. Existing remote files and folders are never silently replaced or merged. |
 
-Small, equal-length edits write just the selected range. Changes in length, segments larger than 32 KiB and full-file sync require a writable remote folder. ReefSSH builds and verifies a replacement there. A replacement can break hard links or lose extended permissions. On SFTP servers without atomic replacement, the old file is renamed to a backup first. Check for a backup if the connection drops during the swap.
+Saving requires SSH command access, Python 3 and a Linux filesystem and libc supporting file leases and `renameat2(RENAME_EXCHANGE)`. You need read and write access to the file and its directory. Close any program holding the file open first. For a segment, ReefSSH sends the edited range and builds a complete, verified replacement on the server. Allow disk space for that copy and the uploaded changes. Saving stops if the server lacks support, the file has hard links or permissions cannot be preserved. An interrupted save may leave `.reefssh-*.part` or `.reefssh-*.bak` files. Stop active writers before editing logs, as they may keep writing to an old file handle.
 
-The default download folder is `ReefSSH` under the system Downloads directory. Under **Settings → Download folder**, click **Choose folder** or **Reset**. New transfers use the change immediately. The folder icon next to **Download** opens the local directory. On macOS, choose a file system that supports hard links, such as APFS.
+The default download folder is `ReefSSH` under the system Downloads directory. Under **Settings → Download folder**, click **Choose folder** or **Reset**. New transfers use the change immediately. The folder icon next to **Download** opens the local directory. On macOS, choose a file system that supports hard links, such as APFS. Choose a folder outside the app data directory.
 
-Independent files can transfer in parallel. A single file uses sequential blocks. Folder transfers skip links and special files, with a limit of 100,000 entries and 128 directory levels per batch.
+Downloads and fresh uploads can keep up to four 32 KiB requests in flight per file. Resumed uploads append in order. If a selected file becomes a folder, the upload stops. Folder transfers skip links and special files, with a limit of 100,000 entries and 128 directory levels per batch. Select the source again if a legacy upload record lacks file identity. Avoid uploading to shared directories where another user can redirect a path between checks.
 
 ### Speed limits, pause, and resume
 
@@ -111,7 +111,7 @@ Click the transfer icon or progress text to open **Transfers** at the bottom rig
 - After a disconnect, reconnect with the same host, port, username, and verified host key. Find the **Waiting** task and click **Resume**. Only one tab can take over a task. ReefSSH never signs in automatically when you start it.
 - For uploads, ReefSSH writes to a temporary file in the destination folder and renames it after the upload finishes.
 - To resume, keep the source and `.reefssh-*.part` files intact. Resuming checks metadata, length, and selected byte ranges. Sampling cannot detect every change. If validation fails, check the files and start a new task.
-- Using **Remove** keeps completed and partial files. Clean up temporary files only when you no longer need them. The built-in editor saves in place outside the transfer queue.
+- Using **Remove** keeps completed and partial files. Clean up temporary files only when you no longer need them. The built-in editor saves outside the transfer queue.
 
 ## Commands
 

@@ -140,7 +140,7 @@ namespace ReefSetup
                 if (Registration.Location(all) != null)
                     throw new IOException("该范围内已有 ReefSSH，请先卸载旧版，可选择保留应用数据。");
                 if (Directory.Exists(path) && Directory.GetFileSystemEntries(path).Length != 0)
-                    throw new IOException("目标目录非空，请更换路径或先卸载旧版。");
+                    throw new IOException("目标目录非空。请先卸载旧版，将保留的 plugins 等文件移出安装目录，重装后再移回。\n" + path);
                 string parent = Path.GetDirectoryName(path);
                 if (all) MachineParent(path, true);
                 string stage = Path.Combine(parent, ".ReefSSH-" + Guid.NewGuid().ToString("N"));
@@ -188,6 +188,14 @@ namespace ReefSetup
             File.Delete(Path.Combine(directory, Marker));
             if (Directory.GetFileSystemEntries(directory).Length == 0) Directory.Delete(directory, false);
         }
+#if UNINSTALLER || SELFTEST
+        internal static string RetainedFilesNotice(string directory) {
+            return Directory.Exists(directory)
+                ? "已保留安装目录中的其他文件。\n" + directory +
+                  "\n\n如需原址重装，请先将 plugins 等文件移出该目录，安装后再移回。"
+                : null;
+        }
+#endif
 #if UNINSTALLER
         internal static string DataNotice { get; private set; }
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -211,9 +219,13 @@ namespace ReefSetup
                 if (InstalledForAll && !Admin) Elevate("--remove-machine", InstalledPath);
                 else Remove(InstalledForAll);
             }
+            DataNotice = RetainedFilesNotice(InstalledPath);
             if (deleteData) {
                 try { UserData.Delete(); }
-                catch (Exception error) { DataNotice = "应用已卸载，部分数据已保留。" + error.Message; }
+                catch (Exception error) {
+                    DataNotice = "应用已卸载，部分数据已保留。" + error.Message +
+                        (DataNotice == null ? "" : "\n\n" + DataNotice);
+                }
             }
         }
         private static void Remove(bool all) {

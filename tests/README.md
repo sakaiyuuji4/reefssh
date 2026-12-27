@@ -4,7 +4,7 @@
 
 ## 1. 单元测试与原生打包
 
-Windows 和 macOS 使用同一条命令运行 Rust 单元测试。默认跳过标记为 `ignored` 的回环用例。
+Windows 和 macOS 使用同一条命令运行 Rust 单元测试。默认跳过标记为 `ignored` 的回环用例和五项需要独立插件集的便携版测试。
 
 ```sh
 cargo test --release --locked
@@ -20,6 +20,8 @@ Windows 在 PowerShell 中运行 `.\build-windows.ps1`，macOS 运行 `bash ./bu
 
 ## 2. SSH 和 SFTP 回环
 
+运行 `python3 -I -B tests/safe_save_test.py -v` 可单独验证远端保存逻辑。所有平台都会注入短写、并发替换、磁盘写满和确认中断等故障。Linux 上使用支持 `renameat2` 的 libc 与文件系统时，还会在临时目录执行真实文件交换。手动打包流程包含这组 Linux 测试，发布要等它通过。回环服务器只模拟协议，不能替代真实文件交换测试。
+
 回环测试服务器使用 Node.js 和 `ssh2`。macOS 将 `npm.cmd` 换成 `npm`，先用 `mkdir -p .build` 创建目录。
 
 ```powershell
@@ -28,7 +30,20 @@ npm.cmd install --prefix .build --cache .build/npm --ignore-scripts --no-audit -
 cargo test --release --locked integration_tests -- --ignored --nocapture
 ```
 
-同时运行单元测试和回环用例可用 `cargo test --release --locked -- --include-ignored`。如果 Cargo 依赖已缓存，可将 `--offline` 加在 `--locked` 后。使用 `cargo test --release --locked integration_tests -- --ignored --list` 查看当前回环用例清单。
+未准备便携插件时，请分别运行第 1 节单元测试和上面的回环测试。如果 Cargo 依赖已缓存，可将 `--offline` 加在 `--locked` 后。使用 `cargo test --release --locked integration_tests -- --ignored --list` 查看当前回环用例清单。
+
+### 便携版独立插件
+
+将独立插件仓库 `0c462e01b2c207ea4d609541d8775e62b2c18790` 的五个目录放在 `dist/plugins` 下。测试从指定程序路径推导插件目录，只读清单、视图和脚本，检查整个集合的 SHA-256，不启动客户端或执行远端脚本。
+
+```powershell
+$env:REEFSSH_TEST_PORTABLE = Join-Path $PWD 'dist/ReefSSH.exe'
+cargo test --release --locked portable_ -- --ignored
+```
+
+macOS 可将 `REEFSSH_TEST_PORTABLE` 设为 `"$PWD/dist/ReefSSH.app/Contents/MacOS/ReefSSH"`。同时准备好回环和插件后，用 `cargo test --release --locked -- --include-ignored` 运行全部测试。显式运行便携测试时，缺少环境变量、插件缺失或摘要不匹配都会失败。
+
+在 GitHub Actions 仓库变量 `REEFSSH_PLUGIN_REPOSITORY` 中填写构建任务可读取的独立仓库名，格式为 `owner/repo`。打包工作流按上述提交将测试数据检出到 `.build/portable/plugins`，不会放进安装包。未设置时，两个平台都会在日志和任务摘要中标记跳过插件测试，并继续执行单元测试与回环测试。
 
 Windows 下，回环测试用 `CREATE_NO_WINDOW` 启动 Node。只编译全部测试可用 `cargo test --release --locked --no-run`，不会运行 Node 或打开客户端。桌面联调会显示客户端窗口，应单独安排。
 
@@ -60,6 +75,8 @@ Windows 下，回环测试用 `CREATE_NO_WINDOW` 启动 Node。只编译全部�
 
 - 打开设置、切换面板和刷新监控时核对窗口尺寸。限速下载期间检查终端回显与监控刷新。
 - 核对当前用户和所有用户的安装、提权和卸载流程。在隔离的测试账户里验证默认保留数据、主动删除需再次确认。
+- Windows 卸载后若安装目录仍有 `plugins` 或个人文件，确认提示显示保留位置，移出后能原址重装。macOS 构建脚本用独立临时目录检查旧下载文件、未知记录和正常传输断点，清理测试入口不随安装包分发。
+- 在隔离的发布测试仓库验证只有标签、缺一个附件的草稿和已发布版本三种重试状态。仅复用同一提交且摘要匹配的产物。标签冲突、额外附件、摘要不一致或分支已更新时应停止发布，不得移动标签或替换已有附件。
 
 ## 4. 监控性能基准
 
