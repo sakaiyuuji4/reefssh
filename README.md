@@ -96,7 +96,18 @@ Enable SFTP on the server to use **Files**. **User / Group** shows numeric UIDs 
 | Download | Select files and folders together with Ctrl on Windows or ⌘ on macOS, or use Shift for a range. Click **Download**. Local name conflicts get numbered suffixes. |
 | Upload | Browse to the destination and click **Upload** for files, or select **Upload folder** from the dropdown. Existing remote files and folders are never silently replaced or merged. |
 
-Saving requires SSH command access, Python 3 and a Linux filesystem and libc supporting file leases and `renameat2(RENAME_EXCHANGE)`. You need read and write access to the file and its directory. Close any program holding the file open first. For a segment, ReefSSH sends the edited range and builds a complete, verified replacement on the server. Allow disk space for that copy and the uploaded changes. Saving stops if the server lacks support, the file has hard links or permissions cannot be preserved. An interrupted save may leave `.reefssh-*.part` or `.reefssh-*.bak` files. Stop active writers before editing logs, as they may keep writing to an old file handle.
+**Saving files** works over SSH with SFTP on Linux. No Python installation or manual setup is needed. If there is a conflict, keep your draft and check the remote file and any `.reefssh-*.bak` backup before retrying.
+
+<details>
+<summary>How saving works and compatibility limits</summary>
+
+ReefSSH uses standard Linux tools to assemble files on the server, uploading only the selected range for segment edits. If those commands are unavailable, ReefSSH streams data over SFTP and may transfer the entire file. Saving stops if the server cannot replace the file while keeping the original path available.
+
+You need read and write access to the file and permission to create and rename files in its directory. Allow space for a temporary copy and a backup. ReefSSH checks the owner, group and permission bits. Replacement can affect hard links, ACLs and extended attributes.
+
+Pause active log writers before editing. They may keep writing to the old file after replacement.
+
+</details>
 
 The default download folder is `ReefSSH` under the system Downloads directory. Under **Settings → Download folder**, click **Choose folder** or **Reset**. New transfers use the change immediately. The folder icon next to **Download** opens the local directory. On macOS, choose a file system that supports hard links, such as APFS. Choose a folder outside the app data directory.
 
@@ -211,7 +222,7 @@ Run `cargo test --release --locked` for unit tests. The [test guide in Chinese](
 
 Start the [packaging workflow](.github/workflows/package.yml) manually from **Actions → Package ReefSSH → Run workflow**. Branch and tag pushes skip packaging. It tests on Windows x64 and Apple silicon by default. Select `intel` to test on an Intel Mac. Both Mac runners build and verify the same universal package.
 
-**For maintainers** · Publishing requires a manual run on `main` with `publish` enabled. Both builds must pass and match their SHA-256 digests. The workflow creates a new `vX.Y.Z` tag from the version in `Cargo.toml` and publishes both installers. Use an unused version and keep `main` on the tested commit until publication finishes.
+**For maintainers** · Publishing requires a manual run on `main` with `publish` enabled. The Linux save tests and both desktop builds must pass, and both installers must match their SHA-256 digests. The workflow creates a new `vX.Y.Z` tag from the version in `Cargo.toml` and publishes both installers. Use an unused version and keep `main` on the tested commit until publication finishes.
 
 ## License
 

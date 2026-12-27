@@ -62,6 +62,7 @@ const editWrites = [];
 let rejectEditPublish = false;
 let saveFault = '';
 let saveTraffic = { read: 0, write: 0 };
+const nativeSave = () => saveFault.startsWith('sftp-only') || saveFault === 'bare-linux';
 // Keep the BOM, CRLF, multibyte offsets and unterminated last line visible to
 // the test independently of any normalization performed by the text editor.
 put(editPath, '\uFEFF' + Array.from({ length: 24 }, (_, i) => '行 ' + (i + 1)).join('\r\n')).mode = 0o100640;
@@ -116,7 +117,7 @@ const attrs = (f) => ({
   size: f.dir ? 4096 : f.data.length,
   mode: f.mode ?? (f.dir ? 0o40755 : 0o100644),
   uid: 1000,
-  gid: 1000,
+  gid: f.gid ?? 1000,
   atime: f.mtime,
   mtime: f.mtime,
 });
@@ -128,7 +129,61 @@ function resize(f, size) {
   f.mtime = now();
   return true;
 }
+function changeEditInPlace(file = files.get(editPath)) {
+  // Same size and mtime: metadata alone cannot detect this conflict.
+  file.data = Buffer.from(file.data.toString().replace('行 4\r\n', '行 9\r\n'));
+}
+function openSshSaveExtensions(s) {
+  const rename = 'posix-rename@openssh.com';
+  const link = 'hardlink@openssh.com';
+  const extensions = saveFault === 'sftp-only-no-hardlink' ? [rename] : [rename, link];
+  // ssh2 1.17 handles EXTENDED but hardcodes an empty SFTP v3 VERSION.
+  // Extend only the first packet on this channel, never the shared protocol.
+  const protocol = s._protocol;
+  s._protocol = Object.create(protocol);
+  s._protocol.channelData = (id, version) => {
+    s._protocol = protocol;
+    if (version.length !== 9 || version[4] !== 2 || version.readUInt32BE(5) !== 3)
+      throw new Error('Unexpected ssh2 VERSION packet');
+    const strings = extensions.flatMap((name) => [name, '1']).map((value) => {
+      const buf = Buffer.alloc(4 + Buffer.byteLength(value));
+      buf.writeUInt32BE(buf.length - 4);
+      buf.write(value, 4);
+      return buf;
+    });
+    const packet = Buffer.concat([version, ...strings]);
+    packet.writeUInt32BE(packet.length - 4);
+    s.outgoing.window -= packet.length - version.length;
+    protocol.channelData(id, packet);
+  };
+  s.on('EXTENDED', (id, name, data) => {
+    if (!extensions.includes(name)) return s.status(id, S.OP_UNSUPPORTED);
+    if (!data || data.length < 8) return s.status(id, S.BAD_MESSAGE);
+    const split = 4 + data.readUInt32BE();
+    if (split + 4 > data.length || split + 4 + data.readUInt32BE(split) !== data.length)
+      return s.status(id, S.BAD_MESSAGE);
+    const from = data.toString('utf8', 4, split);
+    const to = data.toString('utf8', split + 4);
+    if (!files.has(from) || !files.has(editPath)) return s.status(id, S.NO_SUCH_FILE);
+    if (name === link) {
+      if (from !== editPath || posix.dirname(to) !== '/tmp/edit' || !to.endsWith('.bak') || files.has(to))
+        return s.status(id, S.FAILURE);
+      files.set(to, files.get(from));
+      if (saveFault === 'sftp-only-conflict') changeEditInPlace();
+    } else {
+      if (to !== editPath || posix.dirname(from) !== '/tmp/edit' || !from.endsWith('.part'))
+        return s.status(id, S.FAILURE);
+      // The writer still holds the original inode after the name is replaced.
+      const old = files.get(to);
+      files.set(to, files.get(from));
+      files.delete(from);
+      if (saveFault === 'sftp-only-late-conflict') changeEditInPlace(old);
+    }
+    s.status(id, S.OK);
+  });
+}
 function sftpServer(s) {
+  if (saveFault.startsWith('sftp-only')) openSshSaveExtensions(s);
   // Generate these listings one reply at a time. The server deliberately
   // rejects looking past the client's budget or leaking a directory handle.
   if (!files.has('/tmp/opaque')) put('/tmp/opaque', 'unchanged\n');
@@ -157,6 +212,7 @@ function sftpServer(s) {
   };
   const set = (id, file, a) => {
     if (!file) return missing(id);
+    if (nativeSave() && file === files.get(editPath)) editWrites.push('setstat');
     if (a.mode !== undefined) {
       // A chmod request should send permission bits only, not file type,
       // size, timestamps or owner information copied from an earlier stat.
@@ -185,7 +241,17 @@ function sftpServer(s) {
     if (readOnly(n)) return denied(id);
     set(id, files.get(n), a);
   });
-  s.on('FSETSTAT', (id, h, a) => set(id, get(h)?.file, a));
+  s.on('FSETSTAT', (id, h, a) => {
+    const item = get(h);
+    if (nativeSave() && a.uid !== undefined) {
+      // dev belongs to both groups, but may not change the owner.
+      const { uid, gid, ...rest } = a;
+      if (!item || !(item.flags & F.WRITE) || uid !== 1000 || gid !== 1001) return denied(id);
+      item.file.gid = gid;
+      return set(id, item.file, rest);
+    }
+    set(id, item?.file, a);
+  });
   s.on('OPENDIR', (id, name) => {
     const n = resolve(name);
     if ([...handles.values()].some(({ name }) => name === '/tmp/large-tree' || name === '/tmp/limit'))
@@ -233,6 +299,7 @@ function sftpServer(s) {
     if (n === '/tmp/denied.txt') return denied(id);
     if (readOnly(n) && flags & (F.WRITE | F.CREAT | F.TRUNC | F.APPEND)) return denied(id);
     let file = files.get(n);
+    if (nativeSave() && n === editPath && flags & F.TRUNC) editWrites.push('truncate');
     // A competing writer creates this file between the client's stat and OPEN.
     if (!file && n === '/tmp/move/create-race.txt' && flags & F.CREAT) file = put(n, 'other writer\n');
     if (file && flags & F.EXCL && flags & F.CREAT) return s.status(id, S.FAILURE, 'File exists');
@@ -286,7 +353,7 @@ function sftpServer(s) {
     const f = item.file;
     if (item.name.endsWith('.part') && item.name.startsWith('/tmp/edit/')) {
       saveTraffic.write += b.length;
-      if (saveFault === 'write-error') {
+      if (saveFault === 'write-error' || saveFault === 'sftp-only-write-error') {
         resize(f, Math.min(8192, b.length));
         b.copy(f.data);
         return fail(id);
@@ -315,7 +382,8 @@ function sftpServer(s) {
     if (item.name.startsWith('/tmp/upload/') && off >= 256 * 1024 && !(item.flags & F.APPEND))
       return s.status(id, S.CONNECTION_LOST, 'Connection lost: upload interrupted');
     if (off + b.length > f.data.length && !resize(f, off + b.length)) return fail(id);
-    if (item.name === editPath) editWrites.push([off, b.length]);
+    if (item.name === editPath || (nativeSave() && f === files.get(editPath)))
+      editWrites.push([off, b.length]);
     b.copy(f.data, off);
     f.mtime = now();
     if (f === lostWrite && !f.dropped) {
@@ -338,6 +406,7 @@ function sftpServer(s) {
   });
   s.on('REMOVE', (id, name) => {
     const n = resolve(name);
+    if (nativeSave() && n === editPath) editWrites.push('remove');
     if (readOnly(n)) return denied(id);
     if (files.get(n)?.dir || !files.delete(n)) return fail(id);
     status(id);
@@ -508,17 +577,21 @@ const testKey = freshPair();
 const keyFile = path.join(__dirname, '..', '.build', folder, 'dev.key');
 fs.writeFileSync(keyFile, testKey.private, { flag: 'wx', mode: 0o600 });
 const devKey = utils.parseKey(testKey.public);
-// Emulate the fixed exchange protocol. Never run client-supplied shell code.
+// Emulate the fixed splice protocol. Never run client-supplied shell code.
 function editServer(ch) {
   const hash = data => createHash('sha256').update(data).digest('hex');
   let spec, old, proposed, backup, before;
   const finish = code => { ch.write(code); ch.exit(0); ch.end(); };
-  if (saveFault === 'unsupported') return finish('U');
+  if (saveFault === 'unsupported' || saveFault === 'bare-linux') return finish('U');
   ch.write('R');
+  let path;
   const input = createInterface({input: ch});
   input.on('line', line => {
     if (!spec) {
-      spec = JSON.parse(line);
+      if (path === undefined) { path = line; return; }
+      const [stem,size,uid,gid,mode,mtime,offset,remove,length,expected,digest] = line.split(' ');
+      if (!/^\.reefssh-[a-f0-9]{32}$/.test(stem)) return finish('C');
+      spec = { path, stem, size:+size, offset:+offset, remove:+remove, length:+length, expected, digest };
       const base = posix.join(posix.dirname(spec.path), spec.stem);
       const delta = files.get(base + '.part');
       backup = base + '.bak';
@@ -610,7 +683,29 @@ function server(hostKey) {
           sftpServer(ok());
         });
         session.on('exec', (ok, no, info) => {
-          if (info.command.startsWith('# REEFSSH_SAFE_SAVE_V1\n')) return editServer(ok());
+          if (info.command.startsWith('# REEFSSH_SAFE_SAVE_V2\n')) {
+            if (saveFault.startsWith('sftp-only') || !info.command.includes('sha256sum') ||
+                info.command.includes('python3')) return no();
+            return editServer(ok());
+          }
+          if (info.command.startsWith('# REEFSSH_MOVE_V1\n')) {
+            if (saveFault !== 'bare-linux') return no();
+            const ch = ok();
+            const input = createInterface({input: ch});
+            let from;
+            input.on('line', to => {
+              if (from === undefined) { from = to; return; }
+              if (to === editPath && posix.dirname(from) === '/tmp/edit' &&
+                  from.endsWith('.part') && files.has(from)) {
+                files.set(to,files.get(from));
+                files.delete(from);
+                ch.write('S');
+              } else ch.write('C');
+              ch.end();
+            });
+            ch.write('R');
+            return;
+          }
           if (info.command.includes('__REEFSSH_LOAD__')) {
             requests.light++;
             if (
@@ -674,6 +769,7 @@ control.on('line', (line) => {
   if (line === 'edit-reject') rejectEditPublish = true;
   if (line.startsWith('fault:')) {
     saveFault = line.slice(6);
+    if (nativeSave()) files.get(editPath).gid = 1001;
     if (saveFault === 'large') files.get(editPath).data = Buffer.from('a\n'.repeat(524288));
     if (saveFault === 'write-error') files.get(editPath).data = Buffer.from('a'.repeat(24575) + '\n');
     console.log(JSON.stringify({ armed: true }));
@@ -684,10 +780,10 @@ control.on('line', (line) => {
   if (line === 'edit-reject' || line === 'edit-armed') console.log(JSON.stringify({ armed: rejectEditPublish }));
   if (line === 'edit-snapshot' || line === 'edit-concurrent') {
     const file = files.get(editPath);
-    // Same size and mtime: metadata alone cannot detect this conflict.
-    if (line === 'edit-concurrent') file.data = Buffer.from(file.data.toString().replace('行 4\r\n', '行 9\r\n'));
+    if (line === 'edit-concurrent') changeEditInPlace();
     const names = [...files.keys()].filter((name) => name.startsWith('/tmp/edit/'));
-    console.log(JSON.stringify({ text: file.data.toString(), mode: attrs(file).mode, names, writes: editWrites }));
+    const { mode, uid, gid } = attrs(file);
+    console.log(JSON.stringify({ text: file.data.toString(), mode, uid, gid, names, writes: editWrites }));
   }
   if (['append', 'truncate-preview', 'rotate-preview'].includes(line)) updateLog(line);
 });

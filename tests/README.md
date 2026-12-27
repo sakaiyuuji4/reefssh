@@ -1,6 +1,6 @@
 # ReefSSH 测试指南
 
-所有命令都在项目根目录执行。先按[构建说明](../README.zh-CN.md#从源码构建)准备 Rust 工具链。主程序测试无需生产服务器、个人私钥或外部插件。测试脚本、临时密钥和样例连接不随客户端分发。
+所有命令都在项目根目录执行。运行 Cargo 命令前，先按[构建说明](../README.zh-CN.md#从源码构建)准备 Rust 工具链。主程序测试无需生产服务器、个人私钥或外部插件。测试脚本、临时密钥和样例连接不随客户端分发。
 
 ## 1. 单元测试与原生打包
 
@@ -18,9 +18,20 @@ Windows 在 PowerShell 中运行 `.\build-windows.ps1`，macOS 运行 `bash ./bu
 
 重点回归项包括配置目录独占锁、已清除历史与主机指纹的保护、常见凭据过滤、命令记录开关、插件目录内容摘要、传输恢复信息与重试分类。Unix 文件权限测试需在相应系统上执行。SFTP 使用[项目内维护的依赖](../vendor/russh-sftp)，测试覆盖二进制句柄和目录读取。
 
-## 2. SSH 和 SFTP 回环
+## 2. 远端保存与 SSH/SFTP 回环
 
-运行 `python3 -I -B tests/safe_save_test.py -v` 可单独验证远端保存逻辑。所有平台都会注入短写、并发替换、磁盘写满和确认中断等故障。Linux 上使用支持 `renameat2` 的 libc 与文件系统时，还会在临时目录执行真实文件交换。手动打包流程包含这组 Linux 测试，发布要等它通过。回环服务器只模拟协议，不能替代真实文件交换测试。
+### Linux 文件保存
+
+在 Linux 上用系统自带的 `sh` 和常用命令单独检查[保存脚本](../src/files/publish.sh)，无需启动 SSH 服务。
+
+```sh
+sh -n src/files/publish.sh
+sh tests/safe_save_test.sh
+```
+
+[测试脚本](safe_save_test.sh)在临时目录中实际拼接和替换文件，检查内容摘要、所有者和权限，并模拟并发修改和确认中断，核对原文件或备份仍可恢复。手动打包工作流在 Ubuntu 上执行这两条命令，通过后才允许发布。
+
+### SSH 和 SFTP 回环
 
 回环测试服务器使用 Node.js 和 `ssh2`。macOS 将 `npm.cmd` 换成 `npm`，先用 `mkdir -p .build` 创建目录。
 

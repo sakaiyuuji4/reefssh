@@ -182,7 +182,9 @@ impl Harness {
                     return event;
                 }
                 match event["type"].as_str() {
-                    Some("output" | "metrics" | "files") => self.pending.push_back(event),
+                    Some("output" | "metrics" | "lightMetrics" | "files") => {
+                        self.pending.push_back(event)
+                    }
                     _ => panic!("waiting for {kind}, got {event}"),
                 }
             }

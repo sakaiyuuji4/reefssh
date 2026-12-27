@@ -36,10 +36,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check real file locks and atomic exchanges
+      - name: Check server-side edits and file replacement
         run: |
-          python3 -I -B -c 'import ctypes; ctypes.CDLL(None).renameat2'
-          python3 -I -B tests/safe_save_test.py -v
+          sh -n src/files/publish.sh
+          sh tests/safe_save_test.sh
 
   windows:
     name: Windows x64

@@ -1,6 +1,6 @@
 //! A preview keeps line fingerprints, not an open handle or another text cache.
-//! All edits upload just the replacement bytes. The remote helper builds the
-//! new inode and checks both names on either side of a single atomic exchange.
+//! Use a server-side splice when available. A restricted server can use the
+//! same verified save protocol entirely over SFTP.
 use super::*;
 use crate::connection::Emit;
 use crate::connection::Session;
@@ -11,6 +11,8 @@ use std::sync::{
 };
 
 type Hash = [u8; 32];
+
+mod sftp;
 
 #[derive(Clone, Default)]
 pub(super) struct Lines {
@@ -160,7 +162,6 @@ async fn match_bytes(file: &mut RemoteFile, offset: u64, expected: &[u8]) -> Res
 
 async fn finish(mut file: RemoteFile) -> Result<()> {
     io(file.flush()).await?;
-    file_request(file.sync_all()).await?;
     io(file.close()).await
 }
 
@@ -358,12 +359,12 @@ pub(crate) async fn replace_remote(
 
 fn unavailable() -> &'static str {
     tr(
-        "服务器不支持安全保存，请保留草稿。需要 SSH 命令、Python 3、Linux 文件租约和原子交换",
-        "Safe save unavailable. Keep your draft. Requires SSH exec, Python 3, Linux file leases and atomic exchange.",
+        "无法安全替换文件，已保留草稿",
+        "Cannot safely replace the file. Draft kept.",
     )
 }
 
-async fn reply(stream: &mut (impl AsyncRead + Unpin), expected: u8) -> Result<()> {
+async fn reply(stream: &mut (impl AsyncRead + Unpin), expected: &[u8]) -> Result<u8> {
     // Heartbeats permit long local disk copies without an unbounded network wait.
     for _ in 0..600 {
         match io(stream.read_u8()).await? {
@@ -385,7 +386,7 @@ async fn reply(stream: &mut (impl AsyncRead + Unpin), expected: u8) -> Result<()
                 "服务器写入失败，请检查剩余空间和文件状态",
                 "Remote write failed. Check free space and the file."
             )),
-            value if value == expected => return Ok(()),
+            value if expected.contains(&value) => return Ok(value),
             _ => bail!(tr("无法确认远端保存状态", "Invalid remote save response.")),
         }
     }
@@ -399,6 +400,186 @@ fn digest_text(hash: &Hash) -> String {
         write!(text, "{byte:02x}").unwrap();
     }
     text
+}
+
+struct Save<'a> {
+    session: &'a Session,
+    sftp: &'a SftpSession,
+    path: &'a str,
+    attrs: &'a FileAttributes,
+    edit: Edit,
+    ctl: Option<&'a Control>,
+    stem: String,
+    temp: String,
+    backup: String,
+}
+
+impl Save<'_> {
+    fn check(&self) -> Result<()> {
+        self.ctl.map_or(Ok(()), Control::check)
+    }
+
+    fn building(&self) -> Result<()> {
+        self.check()?;
+        if let Some(c) = self.ctl {
+            c.progress("building");
+        }
+        Ok(())
+    }
+
+    fn begin_commit(&self) -> Result<()> {
+        if let Some(c) = self.ctl {
+            if c.state
+                .compare_exchange(PREPARING, COMMITTING, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                c.check()?;
+            }
+            c.progress("committing");
+        }
+        Ok(())
+    }
+
+    fn confirmed<T>(&self, result: Result<T>) -> Result<T> {
+        let backup = &self.backup;
+        result
+            .with_context(|| {
+                crate::trf!(
+                    "请核对原路径和可能保留的备份 {backup}",
+                    "Check the original path and any retained backup at {backup}"
+                )
+            })
+            .context(UnconfirmedSave)
+    }
+
+    async fn create(&self, path: &str) -> Result<RemoteFile> {
+        let mut private = FileAttributes::empty();
+        private.permissions = Some(0o600);
+        let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
+        file_request(
+            self.sftp
+                .open_with_flags_and_attributes(path, flags, private),
+        )
+        .await
+        .context(tr(
+            "无法创建临时文件，请检查目录写权限",
+            "Cannot create a temporary file. Check directory permissions.",
+        ))
+    }
+
+    async fn upload(
+        &self,
+        file: &mut RemoteFile,
+        source: &mut (impl AsyncRead + Unpin + Send),
+        mut complete: Option<&mut Sha256>,
+    ) -> Result<(Hash, u64)> {
+        let mut hash = Sha256::new();
+        let mut len = 0u64;
+        let mut buf = vec![0; 32 * 1024];
+        loop {
+            self.check()?;
+            let n = io(source.read(&mut buf)).await?;
+            if n == 0 {
+                break;
+            }
+            io(file.write_all(&buf[..n])).await?;
+            hash.update(&buf[..n]);
+            if let Some(all) = &mut complete {
+                all.update(&buf[..n]);
+            }
+            len += n as u64;
+        }
+        Ok((hash.finalize().into(), len))
+    }
+
+    // Send all variable data over stdin. The shell parses only the fixed script.
+    async fn command(
+        &self,
+        name: &str,
+        script: &str,
+    ) -> Result<impl AsyncRead + tokio::io::AsyncWrite + Unpin + Send + use<>> {
+        let command = format!("# {name}\nsh -c '{}'", script.replace('\'', "'\\''"));
+        use russh::ChannelMsg;
+        timeout(SAVE_IDLE, async {
+            let mut channel = self.session.channel_open_session().await?;
+            channel.exec(true, command).await?;
+            // into_stream discards a denied exec request. Inspect the initial
+            // reply directly so SFTP-only accounts don't wait for a timeout.
+            loop {
+                match channel.wait().await {
+                    Some(
+                        ChannelMsg::Success
+                        | ChannelMsg::WindowAdjusted { .. }
+                        | ChannelMsg::ExtendedData { .. },
+                    ) => continue,
+                    Some(ChannelMsg::Data { data }) if data.as_ref() == b"R" => {
+                        return Ok(channel.into_stream());
+                    }
+                    _ => {
+                        let _ = channel.close().await;
+                        bail!(unavailable())
+                    }
+                }
+            }
+        })
+        .await?
+    }
+
+    async fn via_shell(
+        &self,
+        mut stream: impl AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+        mut file: RemoteFile,
+        source: &mut (impl AsyncRead + Unpin + Send),
+    ) -> Result<Hash> {
+        let (hash, len) = self.upload(&mut file, source, None).await?;
+        finish(file).await?;
+        self.building()?;
+        let attrs = self.attrs;
+        let size = attrs.size.context(conflict())?;
+        let request = format!(
+            "{}\n{} {size} {} {} {:o} {} {} {} {len} {} {}\n",
+            self.path,
+            self.stem,
+            attrs.uid.context(conflict())?,
+            attrs.gid.context(conflict())?,
+            attrs.permissions.context(conflict())? & 0o777,
+            attrs.mtime.context(conflict())?,
+            self.edit.offset,
+            self.edit.removed,
+            digest_text(&self.edit.expected),
+            digest_text(&hash)
+        );
+        io(stream.write_all(request.as_bytes())).await?;
+        reply(&mut stream, b"P").await?;
+        ensure!(
+            unchanged(attrs, &regular(self.sftp, self.path).await?),
+            conflict()
+        );
+        self.begin_commit()?;
+        self.confirmed(
+            async {
+                io(stream.write_all(b"commit\n")).await?;
+                let linked = reply(&mut stream, b"XK").await? == b'X';
+                let current = regular(self.sftp, self.path).await?;
+                let backup = regular(self.sftp, &self.backup).await?;
+                ensure!(
+                    same_access(&current, attrs)
+                        && current.size == Some(size - self.edit.removed + len)
+                        && if linked {
+                            unchanged(attrs, &backup)
+                        } else {
+                            backup.size == attrs.size
+                                && backup.permissions.is_some_and(|m| m & 0o077 == 0)
+                        },
+                    conflict()
+                );
+                io(stream.write_all(b"finish\n")).await?;
+                reply(&mut stream, b"S").await?;
+                Ok(hash)
+            }
+            .await,
+        )
+    }
 }
 
 async fn publish(
@@ -415,101 +596,53 @@ async fn publish(
     let stem = format!(".reefssh-{:032x}", u128::from_be_bytes(nonce));
     let temp = child(parent(path), &format!("{stem}.part"))?;
     let backup = child(parent(path), &format!("{stem}.bak"))?;
-    // No pathname, file content, or other user input is interpolated into shell code.
-    // The SFTP-only, random patch name also proves that both channels see the same directory.
-    let command = format!(
-        "# REEFSSH_SAFE_SAVE_V1\npython3 -I -B -S -c '{}'",
-        include_str!("publish.py").replace('\'', "'\\''")
+    let save = Save {
+        session,
+        sftp,
+        path,
+        attrs,
+        edit,
+        ctl,
+        stem,
+        temp,
+        backup,
+    };
+    let size = attrs.size.context(conflict())?;
+    ensure!(
+        save.edit.offset <= size && save.edit.removed <= size - save.edit.offset,
+        conflict()
     );
-    let mut stream = timeout(SAVE_IDLE, async {
-        let channel = session.channel_open_session().await?;
-        channel.exec(true, command).await?;
-        Ok::<_, russh::Error>(channel.into_stream())
-    })
-    .await
-    .context(unavailable())?
-    .context(unavailable())?;
-    reply(&mut stream, b'R').await.context(unavailable())?;
-    let mut private = FileAttributes::empty();
-    private.permissions = Some(0o600);
-    let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
-    let mut file = file_request(sftp.open_with_flags_and_attributes(temp.as_str(), flags, private))
-        .await
-        .context(tr(
-            "无法创建临时文件，请检查目录写权限",
-            "Cannot create a temporary file. Check directory permissions.",
-        ))?;
-    let result = async {
-        let mut hash = Sha256::new();
-        let mut len = 0u64;
-        let mut buf = vec![0; 32 * 1024];
-        loop {
-            if let Some(c) = ctl {
-                c.check()?;
-            }
-            let n = io(source.read(&mut buf)).await?;
-            if n == 0 {
-                break;
-            }
-            io(file.write_all(&buf[..n])).await?;
-            hash.update(&buf[..n]);
-            len += n as u64;
-        }
-        finish(file).await?;
-        if let Some(c) = ctl {
-            c.check()?;
-            c.progress("building");
-        }
-        let hash: Hash = hash.finalize().into();
-        let request = json!({
-            "path":path,"stem":stem,"size":attrs.size,"mode":attrs.permissions,"uid":attrs.uid,
-            "gid":attrs.gid,"mtime":attrs.mtime,
-            "offset":edit.offset,"remove":edit.removed,"length":len,
-            "expected":digest_text(&edit.expected),"digest":digest_text(&hash)
-        });
-        io(stream.write_all(format!("{request}\n").as_bytes())).await?;
-        reply(&mut stream, b'P').await?;
-        ensure!(unchanged(attrs, &regular(sftp, path).await?), conflict());
-        if let Some(c) = ctl {
-            if c.state
-                .compare_exchange(PREPARING, COMMITTING, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                c.check()?;
-            }
-            c.progress("committing");
-        }
-        // The old path is never moved away. A lost acknowledgement after
-        // exchange leaves a complete file at path and the old inode at backup.
-        let commit = async {
-            io(stream.write_all(b"commit\n")).await?;
-            reply(&mut stream, b'X').await?;
-            let current = regular(sftp, path).await?;
-            let new_len = attrs.size.context(conflict())? - edit.removed + len;
-            ensure!(
-                same_access(&current, attrs)
-                    && current.size == Some(new_len)
-                    && unchanged(attrs, &regular(sftp, &backup).await?),
-                conflict()
-            );
-            io(stream.write_all(b"finish\n")).await?;
-            reply(&mut stream, b'S').await?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        commit
-            .with_context(|| {
-                crate::trf!(
-                    "请核对原路径和可能保留的备份 {backup}",
-                    "Check the original path and any retained backup at {backup}"
-                )
-            })
-            .context(UnconfirmedSave)?;
-        Ok(hash)
-    }
-    .await;
-    // The helper never stores the previous contents under the .part name.
-    let _ = file_request(sftp.remove_file(temp)).await;
+    ensure!(
+        attrs.permissions.unwrap_or_default() & 0o7000 == 0,
+        tr(
+            "文件有特殊权限，未替换原文件",
+            "Special file permissions. The original was left intact."
+        )
+    );
+
+    // Only probe while nothing has been sent. After an uncertain write or
+    // rename, never retry the operation using another mechanism.
+    let fast = if !path.contains(['\n', '\r'])
+        && attrs.uid.is_some()
+        && attrs.gid.is_some()
+        && attrs.mtime.is_some()
+        && attrs.permissions.is_some()
+        && size <= i64::MAX as u64
+    {
+        save.command("REEFSSH_SAFE_SAVE_V2", include_str!("publish.sh"))
+            .await
+            .ok()
+    } else {
+        None
+    };
+    save.check()?;
+    let file = save.create(&save.temp).await?;
+    let result = if let Some(stream) = fast {
+        save.via_shell(stream, file, source).await
+    } else {
+        save.via_sftp(file, source).await
+    };
+    let _ = file_request(sftp.remove_file(save.temp)).await;
     result
 }
 
