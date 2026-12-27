@@ -175,6 +175,54 @@ fn stale_background_frames_are_acknowledged() {
     assert!(a.current().is_none());
 }
 
+#[test]
+fn home_and_server_actions_hit_the_visible_controls() {
+    let (mut app, rx) = client();
+    app.size = Size::new(1440., 908.);
+    let mut renderer = iced::Renderer::new(ui_font(), iced::Pixels(14.));
+    let mut cache = Cache::new();
+    let mut click = |app: &mut App, point: Point, button: mouse::Button| {
+        let mut ui = UserInterface::build(
+            app.view(),
+            app.size,
+            std::mem::replace(&mut cache, Cache::new()),
+            &mut renderer,
+        );
+        let mut out = Vec::new();
+        let _ = ui.update(
+            &[
+                Event::Window(window::Event::RedrawRequested(Instant::now())),
+                Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                Event::Mouse(mouse::Event::ButtonPressed(button)),
+                Event::Mouse(mouse::Event::ButtonReleased(button)),
+            ],
+            mouse::Cursor::Available(point),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut out,
+        );
+        cache = ui.into_cache();
+        for msg in out {
+            step(app, msg);
+        }
+    };
+    let profiles = std::mem::take(&mut app.profiles);
+    assert!(!app.left_visible());
+    click(&mut app, Point::new(720., 538.), mouse::Button::Left);
+    assert!(matches!(app.prompt, Some(Prompt::Login)));
+    step(&mut app, Msg::Cancel);
+    app.profiles = profiles;
+    assert!(app.left_visible());
+    let server = Point::new(566., 275.);
+    click(&mut app, server, mouse::Button::Right);
+    assert!(matches!(app.panel, Some(Panel::Profile(0))));
+    // Dismissing an overlay must not also connect to the row behind it.
+    click(&mut app, server, mouse::Button::Left);
+    assert!(app.panel.is_none() && app.sessions.is_empty());
+    click(&mut app, server, mouse::Button::Left);
+    assert_eq!(rx.try_iter().filter(|m| m["op"] == "connect").count(), 1);
+}
+
 fn draw(app: &mut App, r: &mut iced::Renderer, cache: &mut Cache, tag: &str) {
     let size = app.size;
     let mut interface =

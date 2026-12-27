@@ -1,5 +1,9 @@
 use super::*;
 use crate::components::Column;
+use crate::native::{
+    icons::icon,
+    view::{input_style, primary_style, rails, secondary_style},
+};
 use iced::widget::{
     button, column, container, mouse_area, pick_list, row, scrollable, space, text, text_input,
 };
@@ -18,13 +22,14 @@ fn both() -> scrollable::Direction {
 fn line(label: impl Into<String>, msg: Event, enabled: bool) -> Element<'static, Event> {
     button(text(label.into()).size(13))
         .padding([4, 7])
-        .style(button::subtle)
+        .style(secondary_style)
         .on_press_maybe(enabled.then_some(msg))
         .into()
 }
 fn bar(label: impl Into<String>, msg: Event, enabled: bool) -> Element<'static, Event> {
     button(text(label.into()).size(13))
         .padding([5, 9])
+        .style(primary_style)
         .on_press_maybe(enabled.then_some(msg))
         .into()
 }
@@ -83,7 +88,19 @@ fn pager(index: usize, len: usize, action: fn(usize) -> Event) -> Element<'stati
 
 impl Plugins {
     pub fn picker(&self) -> Element<'_, Msg> {
-        let mut body = column![text("添加组件").size(16).color(color!(0x142e49))].spacing(8);
+        let mut body = column![
+            row![
+                icon("LayoutGrid", 16, color!(0x126cda)),
+                text("添加组件").size(15).color(color!(0x142e49))
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+            container(space())
+                .height(1)
+                .width(Fill)
+                .style(|_| container::Style::default().background(color!(0xd9e4ef)))
+        ]
+        .spacing(8);
         if self.restart {
             return container(body.push(text("重启应用后生效").size(13)))
                 .width(Fill)
@@ -119,24 +136,36 @@ impl Plugins {
                     .width(Fill)
                     .padding([4, 3]),
                     button(text(if enabled { "移除" } else { "添加" }).size(13))
-                        .style(button::subtle)
+                        .style(secondary_style)
                         .on_press(action)
                 ]
                 .align_y(Alignment::Center),
             );
         }
-        let mut tools =
-            row![button(text("选择插件目录").size(13)).on_press(Msg::Choose)].spacing(8);
+        let mut tools = row![
+            button(
+                row![
+                    icon("FolderOpen", 16, color!(0x126cda)),
+                    text("选择插件目录").size(13)
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center)
+            )
+            .style(secondary_style)
+            .on_press(Msg::Choose)
+        ]
+        .spacing(8);
         if !self.directory.is_empty() {
             tools = tools.push(
                 button(text("断开目录").size(13))
-                    .style(button::subtle)
+                    .style(secondary_style)
                     .on_press(Msg::Disconnect),
             );
         }
         container(
-            scrollable(body.push(tools).padding([8, 12]))
-                .height(100. + (self.catalog.len().min(5) as f32 * 54.)),
+            scrollable(body.push(tools).padding([11, 14]))
+                .style(rails)
+                .height(116. + (self.catalog.len().min(5) as f32 * 54.)),
         )
         .width(Fill)
         .into()
@@ -416,7 +445,13 @@ impl Board {
         if ids.is_empty() && self.pending.is_none() {
             table = table.push(text("暂无记录").size(13));
         }
-        let mut result = column![scrollable(table).direction(both()).height(Fill).width(Fill)];
+        let mut result = column![
+            scrollable(table)
+                .style(rails)
+                .direction(both())
+                .height(Fill)
+                .width(Fill)
+        ];
         if pages > 1 {
             result = result.push(
                 row![
@@ -505,6 +540,7 @@ impl Board {
                 .into()
             } else {
                 text_input(&field.hint, &editor.values[i])
+                    .style(input_style)
                     .size(13)
                     .padding(6)
                     .width(320)

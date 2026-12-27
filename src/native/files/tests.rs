@@ -9,6 +9,22 @@ fn files() -> Files {
 }
 
 #[test]
+fn address_editor_keeps_the_original_path_until_navigation_succeeds() {
+    let mut f = files();
+    let focus = f.update(Msg::EditPath);
+    assert!(f.editing_path && focus[0]["widget"] == ADDRESS);
+    f.update(Msg::Address("/etc/nginx".into()));
+    assert_eq!(f.update(Msg::Go)[0]["path"], "/etc/nginx");
+    assert_eq!(f.path(), "/srv");
+    assert!(f.cancel_path());
+    assert_eq!(f.address, "/srv");
+    f.update(Msg::EditPath);
+    f.receive(&json!({"type":"files","path":"/etc/nginx","entries":[]}));
+    assert!(!f.editing_path);
+    assert_eq!(f.path(), "/etc/nginx");
+}
+
+#[test]
 fn browser_holds_first_page_then_sorts_all_and_prunes_hidden_selection() {
     let mut f = Files::default();
     let init = f.receive(&json!({"type":"fileBatch","path":"/srv","first":true,

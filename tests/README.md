@@ -12,6 +12,8 @@ cargo test --release --locked
 
 `native::tests::native_layout_without_window` 用真实渲染器检查 13 个界面，无需打开窗口。设置 `REEFSSH_RENDER_DIR` 为已存在的空目录后再单独运行该用例，可导出未编码的 RGBA 图像。进程、网络、命令和文件小窗口为 900 × 598，其他界面为 1440 × 908。离屏测试进程的内存不能代表完整桌面应用。
 
+`native::tests::home_and_server_actions_hit_the_visible_controls` 在离屏界面模拟鼠标点击，覆盖欢迎页新建连接、右键管理、关闭菜单和单击服务器。调整首页布局时，应确认点击菜单外部不会同时连接下方的服务器。
+
 Windows 在 PowerShell 中运行 `.\build-windows.ps1`，macOS 运行 `bash ./build-macos.sh`。脚本按目标架构检查客户端依赖树，确认使用 Iced 和 Alacritty，并校验安装包文件清单。Windows 安装器仅内嵌客户端、卸载工具、许可证和第三方声明。macOS 磁盘映像包含安装与卸载应用，安装应用内嵌双架构客户端。
 
 重点回归项包括配置目录独占锁、已清除历史与主机指纹的保护、常见凭据过滤、命令记录开关、插件目录内容摘要、传输恢复信息与重试分类。Unix 文件权限测试需在相应系统上执行。SFTP 使用[项目内维护的依赖](../vendor/russh-sftp)，测试覆盖二进制句柄和目录读取。

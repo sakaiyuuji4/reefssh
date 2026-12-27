@@ -235,6 +235,13 @@ impl Files {
 
     pub(super) fn handle(&mut self, msg: Msg) -> Vec<Value> {
         match msg {
+            Msg::EditPath => {
+                if !self.editing_path {
+                    self.address = self.path.clone();
+                }
+                self.editing_path = true;
+                return vec![focus(ADDRESS)];
+            }
             Msg::Go => {
                 let address = self.address.clone();
                 return self.navigate(if address.is_empty() { "." } else { &address }, None);
@@ -297,6 +304,7 @@ impl Files {
                 self.context = Some(item);
             }
             Msg::Reset => {
+                self.editing_path = false;
                 self.selected.clear();
                 self.anchor.clear();
                 self.current.clear();
@@ -447,6 +455,9 @@ impl Files {
         };
         self.modifiers = modifiers;
         if key == Key::Named(Named::Escape) {
+            if self.cancel_path() {
+                return vec![];
+            }
             if self.dialog.is_some()
                 || self.rename.is_some()
                 || self.context.is_some()
@@ -483,7 +494,7 @@ impl Files {
             Key::Named(Named::F5) if !self.path.is_empty() => {
                 self.navigate(&self.path.clone(), None)
             }
-            Key::Character("d") if modifiers.alt() => vec![focus(ADDRESS)],
+            Key::Character("d") if modifiers.alt() => self.handle(Msg::EditPath),
             Key::Character("a") if modifiers.command() => {
                 self.selected = self
                     .order

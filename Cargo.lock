@@ -3273,6 +3273,7 @@ dependencies = [
  "getrandom 0.4.4",
  "iced",
  "iced_runtime",
+ "kurbo",
  "rfd",
  "ring",
  "russh",

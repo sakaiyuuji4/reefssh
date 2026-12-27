@@ -1,8 +1,9 @@
 use super::model::{FIELDS, Field, NETWORK, STATES, Sort, bytes};
 use super::{Monitor, Msg};
+use crate::native::{icons::icon, view::input_style};
 use iced::widget::{
     Column, Row, button, canvas, checkbox, column, container, mouse_area, pick_list, progress_bar,
-    responsive, row, rule, scrollable, space, stack, text, text_input, tooltip,
+    responsive, row, scrollable, space, stack, text, text_input, tooltip,
 };
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Point, Rectangle, Renderer, Theme, color, font,
@@ -10,13 +11,110 @@ use iced::{
 };
 
 type View<'a> = Element<'a, Msg>;
-const INK: Color = color!(0x193655);
-const DIM: Color = color!(0x607896);
-const BLUE: Color = color!(0x176adb);
-const PALE: Color = color!(0xe7f2ff);
-const GREEN: Color = color!(0x079574);
-const AMBER: Color = color!(0xda6718);
-const FAINT: Color = color!(0xf4f8fc);
+const INK: Color = color!(0x20334a);
+const DIM: Color = color!(0x677d99);
+const LINE: Color = color!(0xd5e1ed);
+const BLUE: Color = color!(0x126cda);
+const PALE: Color = color!(0xeaf3ff);
+const GREEN: Color = color!(0x07956d);
+const AMBER: Color = color!(0xd66b15);
+const FAINT: Color = color!(0xf8fafd);
+const MUTED: Color = color!(0x50657d);
+const GLYPH: Color = color!(0x2478dc);
+
+fn edge(tone: Color) -> Border {
+    Border::default().rounded(4).width(1).color(tone)
+}
+
+fn surface(top: Color, bottom: Color) -> iced::Background {
+    iced::gradient::Linear::new(std::f32::consts::PI)
+        .add_stop(0., top)
+        .add_stop(1., bottom)
+        .into()
+}
+
+fn line<'a>() -> View<'a> {
+    container(space().width(Fill).height(1))
+        .style(|_| strip(LINE))
+        .into()
+}
+
+fn divider<'a>(height: f32) -> View<'a> {
+    container(space().width(1).height(height))
+        .style(|_| strip(LINE))
+        .into()
+}
+
+fn dot<'a>(color: Color) -> View<'a> {
+    container(space().width(8).height(8))
+        .style(move |_| strip(color).border(Border::default().rounded(4)))
+        .into()
+}
+
+fn raised() -> iced::Shadow {
+    iced::Shadow {
+        color: color!(0x223e60, 0.06),
+        offset: iced::Vector::new(0., 1.),
+        blur_radius: 2.,
+    }
+}
+
+fn select_style(_: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let active = !matches!(status, pick_list::Status::Active);
+    pick_list::Style {
+        text_color: INK,
+        placeholder_color: DIM,
+        handle_color: MUTED,
+        background: surface(Color::WHITE, FAINT),
+        border: edge(if active { color!(0x8cb9ec) } else { LINE }),
+    }
+}
+
+fn control(_: &Theme, state: button::Status) -> button::Style {
+    let off = state == button::Status::Disabled;
+    let focus = matches!(state, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        border: edge(if focus { color!(0x8cb9ec) } else { LINE }),
+        text_color: if off {
+            color!(0x98acc1)
+        } else if focus {
+            BLUE
+        } else {
+            INK
+        },
+        background: Some(if focus {
+            PALE.into()
+        } else {
+            surface(Color::WHITE, FAINT)
+        }),
+        shadow: if off {
+            iced::Shadow::default()
+        } else {
+            raised()
+        },
+        ..Default::default()
+    }
+}
+
+fn glyph_button<'a>(name: &'static str, msg: Msg) -> button::Button<'a, Msg> {
+    button(icon(name, 15, MUTED))
+        .padding(5)
+        .style(|_, state| button::Style {
+            border: Border::default().rounded(3),
+            ..cell_style(state, Color::TRANSPARENT)
+        })
+        .on_press(msg)
+}
+
+fn heading<'a>(glyph: &'static str, label: &'static str) -> View<'a> {
+    row![
+        icon(glyph, 16, GLYPH),
+        text(label).font(face()).size(14).color(INK)
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center)
+    .into()
+}
 
 fn face() -> Font {
     Font {
@@ -42,14 +140,24 @@ fn cell_style(state: button::Status, normal: Color) -> button::Style {
 }
 
 fn action(label: &'static str, msg: Msg) -> button::Button<'static, Msg> {
-    button(text(label).size(13).wrapping(text::Wrapping::None))
-        .padding([5, 9])
-        .on_press(msg)
-        .style(|_, state| button::Style {
-            text_color: BLUE,
-            border: Border::default().rounded(5),
-            ..cell_style(state, FAINT)
-        })
+    let glyph = match msg {
+        Msg::Columns(_) => "SlidersHorizontal",
+        Msg::Reset => "RotateCw",
+        Msg::Manage => "Activity",
+        Msg::Close => "Check",
+        _ => "List",
+    };
+    button(
+        row![
+            icon(glyph, 14, MUTED),
+            text(label).size(13).wrapping(text::Wrapping::None)
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center),
+    )
+    .padding([5, 9])
+    .on_press(msg)
+    .style(control)
 }
 
 fn status_line<'a>(label: &'static str, value: String) -> View<'a> {
@@ -71,9 +179,17 @@ fn bar(value: f64, tone: Color, height: u16) -> View<'static> {
         .length(Fill)
         .girth(f32::from(height))
         .style(move |_| progress_bar::Style {
-            background: color!(0xecf2f8).into(),
-            bar: tone.into(),
-            border: Border::default().rounded(4),
+            background: color!(0xedf1f6).into(),
+            bar: surface(
+                tone,
+                Color {
+                    r: tone.r * 0.97,
+                    g: tone.g * 0.97,
+                    b: tone.b * 0.97,
+                    ..tone
+                },
+            ),
+            border: Border::default().rounded(3),
         })
         .into()
 }
@@ -86,37 +202,47 @@ fn meter(
     loaded: bool,
 ) -> View<'static> {
     let tag = if loaded {
-        format!("{percent:.1}%")
+        percent_text(percent)
     } else {
-        "—".to_owned()
+        "--".to_owned()
     };
     row![
-        text(label).size(13).color(INK).width(37),
+        text(label).size(13).color(INK).width(42),
         stack![
-            bar(percent, tone, 20),
+            bar(percent, tone, 16),
             container(
                 text(if loaded { detail } else { String::new() })
                     .size(12)
                     .color(INK)
             )
             .align_right(Fill)
-            .center_y(20)
+            .center_y(16)
             .padding([0, 6]),
         ]
         .width(Fill),
         text(tag)
-            .width(51)
-            .size(13)
-            .color(INK)
+            .width(49)
+            .size(12.5)
+            .font(face())
+            .color(if loaded { INK } else { DIM })
             .align_x(Alignment::End)
     ]
     .align_y(Alignment::Center)
     .into()
 }
 
+fn percent_text(value: f64) -> String {
+    if (value * 10.).round() % 10. == 0. {
+        format!("{value:.0}%")
+    } else {
+        format!("{value:.1}%")
+    }
+}
+
 struct Plot {
     series: Vec<(Color, Vec<f64>)>,
     scale: f64,
+    percent: bool,
 }
 
 impl Plot {
@@ -126,10 +252,14 @@ impl Plot {
             .flat_map(|(_, line)| line.iter().copied())
             .fold(1.0_f64, f64::max);
         let scale = if percent { 100.0 } else { peak * 1.1 };
-        canvas(Self { series, scale })
-            .width(Fill)
-            .height(f32::from(height))
-            .into()
+        canvas(Self {
+            series,
+            scale,
+            percent,
+        })
+        .width(Fill)
+        .height(f32::from(height))
+        .into()
     }
 }
 
@@ -146,15 +276,24 @@ impl canvas::Program<Msg> for Plot {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let w = (bounds.width - 4.0).max(0.0);
         let h = (bounds.height - 4.0).max(1.0);
-        let guide = canvas::Stroke::default()
-            .with_width(0.7)
-            .with_color(color!(0xd9e6f4));
-        for i in 0..=4 {
-            let y = 2.0 + h * i as f32 / 4.0;
-            frame.stroke(
-                &canvas::Path::line(Point::new(0., y), Point::new(bounds.width, y)),
-                guide,
-            );
+        if !self.percent {
+            let count = if h > 55. { 4 } else { 2 };
+            let mut guide = canvas::Stroke::default()
+                .with_width(1.)
+                .with_color(color!(0xd7e4f1));
+            if self.series.iter().any(|(_, values)| !values.is_empty()) {
+                guide.line_dash = canvas::LineDash {
+                    segments: &[2., 3.],
+                    offset: 0,
+                };
+            }
+            for i in 0..=count {
+                let y = (1. + h * i as f32 / count as f32).round() + 0.5;
+                frame.stroke(
+                    &canvas::Path::line(Point::new(0., y), Point::new(bounds.width, y)),
+                    guide,
+                );
+            }
         }
         for (color, samples) in &self.series {
             let point = |i: usize| {
@@ -181,7 +320,12 @@ impl canvas::Program<Msg> for Plot {
                         }
                     })
                 };
-                frame.fill(&shape(true), Color { a: 0.09, ..*color });
+                frame.fill(
+                    &shape(true),
+                    canvas::gradient::Linear::new(Point::new(0., 0.), Point::new(0., h + 2.))
+                        .add_stop(0., Color { a: 0.23, ..*color })
+                        .add_stop(1., Color { a: 0.035, ..*color }),
+                );
                 frame.stroke(
                     &shape(false),
                     canvas::Stroke::default().with_width(1.5).with_color(*color),
@@ -194,26 +338,68 @@ impl canvas::Program<Msg> for Plot {
 }
 
 fn head<'a>(key: Field, label: &str, width: f32, sort: Sort, msg: Msg) -> button::Button<'a, Msg> {
+    let mini = matches!(msg, Msg::MiniSort(_));
     let selected = key == sort.field;
-    let arrow = if !selected {
-        ""
-    } else if sort.descending {
-        " ↓"
-    } else {
-        " ↑"
+    let tone = match (selected, mini) {
+        (true, true) => Color::WHITE,
+        (true, false) => BLUE,
+        _ => MUTED,
     };
-    button(
-        text(format!("{label}{arrow}"))
+    let mut contents = Row::new().height(Fill).align_y(Alignment::Center);
+    if mini && key != "command" {
+        contents = contents.push(space::horizontal());
+    }
+    contents = contents.push(
+        text(label.to_owned())
             .wrapping(text::Wrapping::None)
-            .size(13)
-            .color(if selected { BLUE } else { DIM }),
-    )
-    .height(29)
-    .width(width)
-    .padding([5, 7])
-    .clip(true)
-    .style(move |_, state| cell_style(state, if selected { PALE } else { color!(0xf0f5fa) }))
-    .on_press(msg)
+            .size(12.5)
+            .color(tone),
+    );
+    if selected {
+        contents = contents.push(icon(
+            if sort.descending {
+                "ArrowDown"
+            } else {
+                "ArrowUp"
+            },
+            13,
+            tone,
+        ));
+    }
+    let cell = container(contents)
+        .padding([0, if mini { 7 } else { 9 }])
+        .width(Fill)
+        .height(Fill)
+        .clip(true);
+    let h = if mini { 25 } else { 28 };
+    let mut content = row![cell].height(Fill).width(Fill);
+    if !mini {
+        content = content.push(divider(h as f32));
+    }
+    button(content)
+        .height(h as f32)
+        .width(width)
+        .padding(0)
+        .clip(true)
+        .style(move |_, status| {
+            if mini && selected {
+                return button::Style::default()
+                    .with_background(surface(color!(0x4c95e6), color!(0x3982d5)));
+            }
+            if status == button::Status::Active {
+                let background: iced::Background = if mini {
+                    color!(0xeaf1fa).into()
+                } else if selected {
+                    surface(color!(0xedf5ff), color!(0xe3effd))
+                } else {
+                    surface(color!(0xf8fafd), color!(0xeff4f9))
+                };
+                button::Style::default().with_background(background)
+            } else {
+                cell_style(status, PALE)
+            }
+        })
+        .on_press(msg)
 }
 
 fn clip<'a>(
@@ -262,123 +448,159 @@ impl Monitor {
             "—".into()
         };
         let state = match status {
-            "已连接" => GREEN,
+            "已连接" => color!(0x11b885),
             "连接中" => AMBER,
-            _ => DIM,
+            "已断开" => color!(0xe36b54),
+            _ => color!(0xa1afc0),
         };
-        let mut body = column![
+        let header = container(
             row![
+                icon("Activity", 19, BLUE),
                 title("系统监控"),
                 space::horizontal(),
-                text(format!("●  {status}")).color(state).size(13)
+                dot(state),
+                text(status.to_owned()).color(DIM).size(12)
             ]
-            .align_y(Alignment::Center),
-            rule::horizontal(1),
+            .align_y(Alignment::Center)
+            .spacing(7),
+        )
+        .width(Fill)
+        .center_y(43)
+        .padding([0, 15])
+        .style(|_| {
+            container::Style::default().background(surface(color!(0xfbfdff), color!(0xf4f8fc)))
+        });
+        let mut facts = column![
             row![
+                icon("Server", 16, MUTED),
                 container(
                     text(if host.is_empty() {
-                        "主机地址　—".into()
+                        "主机地址　--".to_string()
                     } else {
                         host.to_owned()
                     })
-                    .size(15)
+                    .size(14)
                     .font(face())
                     .wrapping(text::Wrapping::None)
-                    .color(INK)
+                    .color(if host.is_empty() { DIM } else { INK })
                 )
-                .clip(true)
-                .width(Fill),
-                button(text("复制").size(12))
-                    .padding([3, 5])
-                    .style(button::text)
-                    .on_press_maybe((!host.is_empty()).then(|| Msg::Copy(host.to_owned()))),
+                .width(Fill)
+                .clip(true),
+                glyph_button("Copy", Msg::Copy(host.to_owned()))
+                    .on_press_maybe((!host.is_empty()).then(|| Msg::Copy(host.to_owned())))
             ]
+            .spacing(8)
             .align_y(Alignment::Center),
             status_line("运行时长", uptime),
             status_line("系统负载", load),
+            space().height(1),
             meter(
                 "CPU",
                 data.cpu,
                 format!("{} 核", data.cores),
-                color!(0x82dcc2),
+                color!(0x78d4b8),
                 loaded
             ),
             meter(
                 "内存",
                 data.memory.percent(),
                 data.memory.label(),
-                color!(0x9ac9fa),
+                color!(0x88bdf9),
                 loaded
             ),
             meter(
                 "交换",
                 data.swap.percent(),
                 data.swap.label(),
-                color!(0xffd198),
+                color!(0xf8c68a),
                 loaded
             ),
         ]
         .spacing(9)
         .width(Fill);
         if !self.error.is_empty() {
-            body = body.push(text(&self.error).color(AMBER).size(12));
+            facts = facts.push(text(&self.error).color(AMBER).size(12));
         }
         let mut top: Vec<_> = data.mini().iter().collect();
         top.sort_unstable_by(|a, b| a.compare(b, self.mini_sort));
+        let sort = if loaded {
+            self.mini_sort
+        } else {
+            Sort {
+                field: "",
+                descending: false,
+            }
+        };
         let mut mini = column![row![
-            head(
-                "command",
-                "进程名",
-                109.,
-                self.mini_sort,
-                Msg::MiniSort("command")
-            )
-            .width(Fill),
-            head("cpu", "CPU", 65., self.mini_sort, Msg::MiniSort("cpu")),
-            head("rss", "内存", 66., self.mini_sort, Msg::MiniSort("rss")),
+            head("command", "进程名", 109., sort, Msg::MiniSort("command")).width(Fill),
+            head("cpu", "CPU", 61., sort, Msg::MiniSort("cpu")),
+            head("rss", "内存", 69., sort, Msg::MiniSort("rss")),
         ]];
+        if top.is_empty() {
+            mini = mini.push(space().width(Fill).height(100));
+        }
         for (i, p) in top.into_iter().take(5).enumerate() {
             let row = row![
                 clip(&p.command, Fill, INK),
-                clip(
-                    format!("{:.1}%", p.cpu),
-                    65,
-                    if p.cpu > 75. { AMBER } else { INK }
-                ),
-                clip(bytes(p.rss as f64), 66, INK)
+                stack![
+                    progress_bar(0.0..=100.0, p.cpu.clamp(0., 100.) as f32)
+                        .length(61)
+                        .girth(20)
+                        .style(|_| progress_bar::Style {
+                            background: Color::TRANSPARENT.into(),
+                            bar: color!(0xfde5ca).into(),
+                            border: Border::default(),
+                        }),
+                    container(text(percent_text(p.cpu)).size(12.5).color(INK))
+                        .align_right(61)
+                        .center_y(20)
+                        .padding([0, 6]),
+                ],
+                container(text(bytes(p.rss as f64)).size(12.5).color(INK))
+                    .align_right(69)
+                    .padding([0, 6])
+                    .clip(true)
             ];
             mini = mini.push(line_button(
                 row,
                 stripe(i),
                 Msg::Select(p.identity(data.boot)),
-                24,
+                25,
             ));
-        }
-        if !loaded {
-            mini = mini.push(container(text("—").color(DIM)).center_x(Fill).center_y(72));
         }
         let process_count = if loaded {
             data.process_count.to_string()
         } else {
-            "—".into()
+            "--".into()
         };
-        body = body
-            .push(rule::horizontal(1))
-            .push(
-                row![
-                    title("进程"),
-                    text(process_count).size(13).color(DIM),
-                    space::horizontal(),
-                    button(text("更多 ›").size(13))
-                        .style(button::text)
-                        .padding([3, 6])
-                        .on_press_maybe(loaded.then_some(Msg::Manage))
-                ]
-                .align_y(Alignment::Center)
-                .spacing(7),
-            )
-            .push(mini)
-            .push(rule::horizontal(1));
+        let processes = column![
+            row![
+                heading("Cpu", "进程"),
+                text(process_count).size(12).color(DIM),
+                space::horizontal(),
+                button(
+                    row![
+                        text("更多").size(12),
+                        icon("ChevronRight", 13, if loaded { BLUE } else { DIM })
+                    ]
+                    .spacing(2)
+                    .align_y(Alignment::Center)
+                )
+                .style(button::text)
+                .padding([3, 1])
+                .on_press_maybe(loaded.then_some(Msg::Manage))
+            ]
+            .align_y(Alignment::Center)
+            .spacing(7),
+            container(mini)
+                .width(Fill)
+                .padding(1)
+                .clip(true)
+                .style(|_| strip(Color::WHITE)
+                    .border(edge(color!(0xe2ebf4)))
+                    .shadow(raised()))
+        ]
+        .spacing(8);
         let nic = data.nets.iter().find(|n| n.name == self.iface);
         let traffic = self.charts.traffic.get(&self.iface);
         let rx = traffic.into_iter().flatten().map(|(rx, _)| *rx).collect();
@@ -390,50 +612,82 @@ impl Monitor {
         } else {
             format!("{:.0} ms", data.latency)
         };
-        body = body
-            .push(
-                row![
-                    title("网络速率"),
-                    space::horizontal(),
-                    pick_list(
-                        data.nets.iter().map(|n| n.name.clone()).collect::<Vec<_>>(),
-                        nic.map(|n| n.name.clone()),
-                        Msg::Interface
-                    )
-                    .placeholder("—")
-                    .width(128)
-                    .padding([4, 6])
-                    .text_size(12)
-                ]
-                .align_y(Alignment::Center),
-            )
-            .push(row![
-                text(nic.map_or_else(|| "↓  —".into(), |n| format!("↓  {}/s", bytes(n.rx))))
+        let net = column![
+            row![
+                heading("Network", "网络速率"),
+                space::horizontal(),
+                pick_list(
+                    data.nets.iter().map(|n| n.name.clone()).collect::<Vec<_>>(),
+                    nic.map(|n| n.name.clone()),
+                    Msg::Interface
+                )
+                .placeholder("--")
+                .width(if loaded { 123 } else { 68 })
+                .padding([4, 6])
+                .text_size(12)
+                .style(select_style)
+            ]
+            .align_y(Alignment::Center),
+            row![
+                icon("ArrowDown", 14, GREEN),
+                text(nic.map_or_else(|| "--".into(), |n| format!("{}/s", bytes(n.rx))))
                     .color(GREEN)
                     .size(13),
                 space::horizontal(),
-                text(nic.map_or_else(|| "↑  —".into(), |n| format!("↑  {}/s", bytes(n.tx))))
+                icon("ArrowUp", 14, AMBER),
+                text(nic.map_or_else(|| "--".into(), |n| format!("{}/s", bytes(n.tx))))
                     .color(AMBER)
-                    .size(13),
-            ])
-            .push(Plot::draw_widget(vec![(GREEN, rx), (AMBER, tx)], 72, false))
-            .push(status_line("SSH 延迟", latency))
-            .push(Plot::draw_widget(
-                vec![(BLUE, self.charts.latency.iter().copied().collect())],
-                39,
-                false,
-            ))
-            .push(rule::horizontal(1))
-            .push(
-                row![
-                    title("磁盘占用"),
-                    space::horizontal(),
-                    text("已用 / 总量").size(12).color(DIM)
-                ]
-                .align_y(Alignment::Center),
-            );
+                    .size(13)
+            ]
+            .spacing(3)
+            .align_y(Alignment::Center),
+            Plot::draw_widget(
+                vec![(color!(0x0ab789), rx), (color!(0xfd8b32), tx)],
+                82,
+                false
+            ),
+            row![
+                text("SSH 延迟").size(12).color(DIM),
+                text(latency)
+                    .size(12)
+                    .color(if loaded { BLUE } else { DIM }),
+                space::horizontal(),
+                text(if loaded {
+                    format!("最近 {} 次采样", self.charts.latency.len())
+                } else {
+                    String::new()
+                })
+                .size(11.5)
+                .color(DIM)
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            Plot::draw_widget(
+                vec![(
+                    color!(0x3489f4),
+                    self.charts.latency.iter().copied().collect()
+                )],
+                46,
+                false
+            ),
+        ]
+        .spacing(8);
+        let mut disks = column![
+            row![
+                heading("HardDrive", "磁盘占用"),
+                space::horizontal(),
+                text("已用 / 总量").size(12).color(DIM)
+            ]
+            .height(24)
+            .align_y(Alignment::Center),
+            space().height(6)
+        ];
         if data.disks.is_empty() {
-            body = body.push(container(text("—").color(DIM)).center_x(Fill).center_y(36));
+            disks = disks.push(
+                container(text("--").color(DIM).size(12))
+                    .center_x(Fill)
+                    .center_y(44),
+            );
         }
         for disk in &data.disks {
             let percent = disk.percent();
@@ -447,27 +701,45 @@ impl Monitor {
             let line = row![
                 container(text(&disk.path).wrapping(text::Wrapping::None).size(12))
                     .clip(true)
-                    .width(74),
-                bar(percent, tone, 7),
+                    .width(Fill),
+                container(bar(percent, tone, 6)).width(62),
                 text(disk.label())
                     .size(12)
                     .width(100)
                     .align_x(Alignment::End),
             ]
             .spacing(6);
-            body = body.push(
+            disks = disks.push(
                 tooltip(
-                    line_button(line, Color::WHITE, Msg::Volume(disk.path.clone()), 22),
+                    line_button(line, Color::WHITE, Msg::Volume(disk.path.clone()), 30),
                     text(format!("{}   可用 {}", disk.path, bytes(disk.free as f64))).size(13),
                     tooltip::Position::Top,
                 )
                 .style(container::rounded_box),
             );
         }
-        scrollable(body.padding([14, 15]))
-            .width(Fill)
-            .height(Fill)
-            .into()
+        let body = column![
+            container(facts).width(Fill).padding([12, 15]),
+            line(),
+            container(processes).width(Fill).padding([12, 15]),
+            line(),
+            container(net).width(Fill).padding([12, 15]),
+            line(),
+            container(disks).width(Fill).padding([12, 15])
+        ]
+        .width(Fill);
+        column![
+            header,
+            line(),
+            scrollable(body)
+                .width(Fill)
+                .height(Fill)
+                .direction(scrollable::Direction::Vertical(crate::native::view::rail()))
+                .style(crate::native::view::rails)
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
     }
 
     pub fn view(&self, network: bool) -> View<'_> {
@@ -490,7 +762,8 @@ impl Monitor {
                     .align_y(Alignment::Center)
             )
             .width(Fill)
-            .padding([6, 10]),
+            .padding([6, 14])
+            .style(|_| strip(Color::WHITE)),
             self.grid(network),
         ]
         .width(Fill)
@@ -507,6 +780,7 @@ impl Monitor {
                 text_input("搜索网卡", &self.network_query)
                     .on_input(Msg::NetFilter)
                     .size(13)
+                    .style(input_style)
                     .padding([5, 8])
                     .width(Fill),
             );
@@ -515,6 +789,7 @@ impl Monitor {
                 text_input("进程、用户、PID 或备注", &table.query)
                     .on_input(Msg::Filter)
                     .size(13)
+                    .style(input_style)
                     .padding([5, 8])
                     .width(Fill),
             );
@@ -530,6 +805,7 @@ impl Monitor {
                         Msg::State,
                     )
                     .text_size(13)
+                    .style(select_style)
                     .padding([5, 7]),
                 );
             }
@@ -544,7 +820,7 @@ impl Monitor {
             } else {
                 table.order.len()
             };
-            format!("{n} 项 · {} 秒", self.interval)
+            format!("{n} 项 · {} 秒刷新", self.interval)
         };
         tools = tools.push(text(info).size(12).color(DIM));
         if !network {
@@ -556,14 +832,19 @@ impl Monitor {
         tools
             .push(
                 button(
-                    text(if self.paused() {
-                        "继续刷新"
-                    } else {
-                        "暂停刷新"
-                    })
-                    .size(13),
+                    row![
+                        icon(if self.paused() { "Play" } else { "Pause" }, 14, MUTED),
+                        text(if self.paused() {
+                            "继续刷新"
+                        } else {
+                            "暂停刷新"
+                        })
+                        .size(13)
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
                 )
-                .style(button::text)
+                .style(control)
                 .padding([5, 7])
                 .on_press_maybe(
                     ((data.cores > 0 && (network || !data.summary)) || self.paused())
@@ -636,7 +917,7 @@ impl Monitor {
                 }
                 body = body.push(space::vertical().height(tail as f32 * 28.));
             } else {
-                let height = if self.managing { 31_u16 } else { 28_u16 };
+                let height = if self.managing { 33_u16 } else { 28_u16 };
                 let n = table.order.len();
                 let range = visible_rows(table.scroll, size.height, height, n);
                 if n == 0 {
@@ -664,15 +945,52 @@ impl Monitor {
                             "note" => DIM,
                             _ => INK,
                         };
-                        let value = if key == "note" && p.note.is_empty() {
-                            "＋ 备注".into()
+                        if key == "note" && p.note.is_empty() {
+                            if self.managing && self.selected == Some(id) {
+                                line = line.push(
+                                    container(
+                                        row![
+                                            icon("Pencil", 13, DIM),
+                                            text("添加备注").size(12).color(DIM)
+                                        ]
+                                        .spacing(5)
+                                        .align_y(Alignment::Center),
+                                    )
+                                    .padding([0, 9])
+                                    .width(w),
+                                );
+                            } else {
+                                line = line.push(space().width(w));
+                            }
+                        } else if key == "state" && self.managing {
+                            let color = match p.state.as_str() {
+                                "R" => GREEN,
+                                "T" | "t" | "D" => AMBER,
+                                "Z" | "X" => color!(0xd75543),
+                                _ => color!(0xa1afc0),
+                            };
+                            line = line.push(
+                                container(
+                                    row![
+                                        dot(color),
+                                        text(p.cell(key))
+                                            .size(13)
+                                            .color(tone)
+                                            .wrapping(text::Wrapping::None)
+                                    ]
+                                    .spacing(6)
+                                    .align_y(Alignment::Center),
+                                )
+                                .padding([0, 9])
+                                .width(w)
+                                .clip(true),
+                            );
                         } else {
-                            p.cell(key)
-                        };
-                        line = line.push(clip(value, w, tone));
+                            line = line.push(clip(p.cell(key), w, tone));
+                        }
                     }
                     let bg = if self.managing && self.selected == Some(id) {
-                        PALE
+                        color!(0xdcecff)
                     } else {
                         stripe(i)
                     };
@@ -680,23 +998,30 @@ impl Monitor {
                 }
                 body = body.push(space::vertical().height(tail as f32 * height as f32));
             }
-            let vertical = scrollable(body).width(width + 10.).height(Fill);
+            let vertical = scrollable(body)
+                .width(width + 10.)
+                .height(Fill)
+                .direction(scrollable::Direction::Vertical(crate::native::view::rail()))
+                .style(crate::native::view::rails);
             let vertical = if network {
                 vertical.on_scroll(|view| Msg::NetScroll(view.absolute_offset().y))
             } else {
                 vertical.on_scroll(|view| Msg::Scroll(view.absolute_offset().y))
             };
             let table = column![
+                line(),
                 container(headers)
                     .width(Fill)
                     .style(|_| strip(color!(0xf0f5fa))),
+                line(),
                 vertical
             ]
             .width(width + 10.)
             .height(Fill);
             scrollable(table)
+                .style(crate::native::view::rails)
                 .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::default().spacing(1),
+                    crate::native::view::rail().spacing(1),
                 ))
                 .height(Fill)
                 .width(Fill)
@@ -709,12 +1034,12 @@ impl Monitor {
         let cols = &self.active().columns;
         let mut body = column![
             row![
-                title("选择显示的列"),
+                heading("SlidersHorizontal", "选择显示的列"),
                 space::horizontal(),
                 action("恢复默认", Msg::Reset)
             ]
             .align_y(Alignment::Center),
-            rule::horizontal(1),
+            line(),
         ]
         .spacing(12);
         if let Some(key) = field
@@ -723,9 +1048,16 @@ impl Monitor {
             && let Some(&(_, label, _)) = FIELDS.iter().find(|&&(name, _, _)| name == key)
         {
             body = body.push(
-                button(text(format!("隐藏此列 · {label}")).size(13))
-                    .style(button::text)
-                    .on_press(Msg::Hide(key)),
+                button(
+                    row![
+                        icon("EyeOff", 14, BLUE),
+                        text(format!("隐藏此列 · {label}")).size(13)
+                    ]
+                    .align_y(Alignment::Center)
+                    .spacing(6),
+                )
+                .style(button::text)
+                .on_press(Msg::Hide(key)),
             );
         }
         for chunk in FIELDS.chunks(3) {
@@ -797,6 +1129,7 @@ impl Monitor {
             note,
         )
         .size(13)
+        .style(input_style)
         .padding([5, 7])
         .width(Fill);
         let editor = if valid {
@@ -808,7 +1141,8 @@ impl Monitor {
         column![
             scrollable(facts).horizontal().width(Fill).height(27),
             row![
-                text("命令行").size(13).color(DIM).width(52),
+                icon("SquareTerminal", 15, MUTED),
+                text("命令行").size(13).color(DIM).width(48),
                 scrollable(
                     text(args.unwrap_or(fallback))
                         .wrapping(text::Wrapping::None)
@@ -818,22 +1152,34 @@ impl Monitor {
                 .horizontal()
                 .width(Fill)
                 .height(28),
-                button(text("复制").size(13))
-                    .padding([5, 9])
-                    .style(button::text)
-                    .on_press_maybe(args.map(|s| Msg::Copy(s.to_owned())))
+                button(
+                    row![icon("Copy", 14, MUTED), text("复制").size(13)]
+                        .align_y(Alignment::Center)
+                        .spacing(6)
+                )
+                .padding([5, 9])
+                .style(control)
+                .on_press_maybe(args.map(|s| Msg::Copy(s.to_owned())))
             ]
             .align_y(Alignment::Center)
             .spacing(5),
             row![
-                text("备注").size(13).color(DIM).width(52),
+                icon("Pencil", 15, MUTED),
+                text("备注").size(13).color(DIM).width(44),
                 editor,
                 text(format!("{} / 50", note.chars().count()))
                     .size(12)
                     .color(DIM),
-                button(text(if pending { "保存中" } else { "保存" }).size(13))
-                    .padding([5, 9])
-                    .on_press_maybe((valid && note != saved && !pending).then_some(Msg::Save))
+                button(
+                    row![
+                        icon("Save", 14, Color::WHITE),
+                        text(if pending { "保存中" } else { "保存" }).size(13)
+                    ]
+                    .align_y(Alignment::Center)
+                    .spacing(6)
+                )
+                .padding([5, 9])
+                .on_press_maybe((valid && note != saved && !pending).then_some(Msg::Save))
             ]
             .align_y(Alignment::Center)
             .spacing(7),
@@ -867,17 +1213,28 @@ impl Monitor {
             "实时"
         };
         let top = row![
+            icon("Activity", 18, BLUE),
             title("进程管理器"),
             clip(&self.key, Fill, DIM),
+            dot(if status == "实时" { GREEN } else { DIM }),
             text(status)
                 .size(13)
                 .color(if status == "实时" { GREEN } else { DIM }),
-            action(if self.expanded { "还原" } else { "最大化" }, Msg::Expand),
-            action("关闭", Msg::Close)
+            divider(16.),
+            glyph_button(
+                if self.expanded {
+                    "Minimize"
+                } else {
+                    "Maximize"
+                },
+                Msg::Expand
+            ),
+            glyph_button("X", Msg::Close)
         ]
         .spacing(10)
         .align_y(Alignment::Center);
         let summary = row![
+            icon("Cpu", 16, GREEN),
             text(format!("CPU   {:.1}%", data.cpu))
                 .size(14)
                 .color(GREEN),
@@ -886,6 +1243,8 @@ impl Monitor {
                 33,
                 true
             ),
+            divider(31.),
+            icon("MemoryStick", 16, BLUE),
             text(format!("内存   {:.1}%", data.memory.percent()))
                 .size(14)
                 .color(BLUE),
@@ -894,6 +1253,7 @@ impl Monitor {
                 33,
                 true
             ),
+            divider(31.),
             text(format!(
                 "{} 个进程　{running} 个运行中　{threads} 个线程",
                 data.process_count
@@ -904,17 +1264,25 @@ impl Monitor {
         .align_y(Alignment::Center)
         .spacing(12);
         let panel = column![
-            top,
-            rule::horizontal(1),
-            summary,
-            self.tools(false),
+            container(top)
+                .width(Fill)
+                .center_y(44)
+                .padding([0, 14])
+                .style(|_| container::Style::default()
+                    .background(surface(color!(0xfbfdff), color!(0xf1f6fa)))),
+            line(),
+            container(summary).width(Fill).padding([9, 15]),
+            line(),
+            container(self.tools(false)).width(Fill).padding([7, 15]),
             self.grid(false),
-            rule::horizontal(1),
-            self.details()
+            line(),
+            container(self.details())
+                .width(Fill)
+                .padding([9, 15])
+                .style(|_| strip(FAINT))
         ]
         .width(Fill)
-        .height(Fill)
-        .spacing(9);
+        .height(Fill);
         Some(card(
             panel,
             if self.expanded { f32::INFINITY } else { 1150. },
@@ -933,13 +1301,13 @@ fn stripe(index: usize) -> Color {
 
 fn card(body: Column<'_, Msg>, max: f32, tall: bool) -> View<'_> {
     let c = container(body)
-        .padding(15)
+        .padding(if tall { 1 } else { 12 })
         .width(Fill)
         .max_width(max)
         .style(|_| {
             strip(Color::WHITE).border(
                 Border::default()
-                    .rounded(9)
+                    .rounded(5)
                     .color(color!(0xcedcec))
                     .width(1),
             )

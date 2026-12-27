@@ -1,8 +1,11 @@
+use crate::native::{icons::icon, view::input_style};
 use crate::store::{CommandGroup, recordable};
 use iced::widget::{
-    button, column, container, row, scrollable, space, text, text_editor, text_input,
+    button, column, container, row, scrollable, space, stack, text, text_editor, text_input,
 };
-use iced::{Alignment, Element, Fill, color};
+use iced::{
+    Alignment, Border, Color, Element, Fill, Font, Length, Padding, Shadow, Vector, color, font,
+};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -118,14 +121,117 @@ fn line(s: &str, limit: usize) -> String {
     short
 }
 
-fn action(label: &str, msg: Msg) -> Element<'_, Msg> {
-    button(text(label).size(13))
-        .padding([5, 8])
-        .style(button::subtle)
-        .on_press(msg)
+const BLUE: Color = color!(0x126cda);
+const DIM: Color = color!(0x677d99);
+const INK: Color = color!(0x20334a);
+const LINE: Color = color!(0xd5e1ed);
+const PALE: Color = color!(0xe9f3ff);
+
+fn shadow(y: f32, size: f32) -> Shadow {
+    Shadow {
+        color: color!(0x254873).scale_alpha(0.13),
+        offset: Vector::new(0., y),
+        blur_radius: size,
+    }
+}
+
+fn popover(_: &iced::Theme) -> container::Style {
+    container::Style {
+        border: Border::default().rounded(7).width(1).color(LINE),
+        shadow: shadow(5., 18.),
+        ..container::background(Color::WHITE)
+    }
+}
+
+fn divider<'a>() -> Element<'a, Msg> {
+    container(space())
+        .width(Fill)
+        .height(1)
+        .style(|_| container::background(color!(0xe5edf6)))
         .into()
 }
 
+fn plain(_: &iced::Theme, status: button::Status) -> button::Style {
+    let active = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        text_color: if active { BLUE } else { INK },
+        border: Border::default().rounded(4),
+        ..button::Style::default().with_background(if active {
+            color!(0xf0f6ff)
+        } else {
+            Color::TRANSPARENT
+        })
+    }
+}
+
+fn action(glyph: &'static str, label: &'static str, msg: Msg) -> button::Button<'static, Msg> {
+    let run = matches!(msg, Msg::Run(_));
+    let primary = matches!(msg, Msg::New | Msg::Save);
+    let remove = matches!(msg, Msg::Remove(_) | Msg::Confirm);
+    let outline = matches!(msg, Msg::Cancel | Msg::Back | Msg::UsePath | Msg::Clear(_));
+    let ink = if primary {
+        Color::WHITE
+    } else if run {
+        BLUE
+    } else if remove {
+        color!(0xb43836)
+    } else {
+        color!(0x506780)
+    };
+    let mut body = row![].spacing(4).align_y(Alignment::Center);
+    if !glyph.is_empty() {
+        body = body.push(icon(glyph, 14, ink));
+    }
+    if !label.is_empty() {
+        body = body.push(text(label).size(13).wrapping(text::Wrapping::None));
+    }
+    button(body)
+        .padding([5, if run || primary { 10 } else { 7 }])
+        .on_press(msg)
+        .style(move |_, s| {
+            let hover = matches!(s, button::Status::Hovered | button::Status::Pressed);
+            let bg = match (primary, run, remove, hover) {
+                (true, _, _, true) => color!(0x075abc),
+                (true, _, _, _) => BLUE,
+                (_, true, _, true) => color!(0xd6eaff),
+                (_, true, _, _) => PALE,
+                (_, _, true, true) => color!(0xffebea),
+                (_, _, _, true) => color!(0xedf5ff),
+                _ if outline => Color::WHITE,
+                _ => Color::TRANSPARENT,
+            };
+            button::Style {
+                text_color: if s == button::Status::Disabled {
+                    DIM
+                } else if hover && !primary && !remove {
+                    BLUE
+                } else {
+                    ink
+                },
+                border: Border::default()
+                    .rounded(4)
+                    .color(if hover { color!(0x97bce7) } else { LINE })
+                    .width(if outline { 1 } else { 0 }),
+                shadow: if (primary || outline) && s != button::Status::Pressed {
+                    shadow(1., 2.)
+                } else {
+                    Shadow::default()
+                },
+                ..button::Style::default().with_background(bg)
+            }
+        })
+}
+
+fn filter_input<'a>(field: iced::widget::TextInput<'a, Msg>) -> Element<'a, Msg> {
+    stack![
+        field
+            .style(input_style)
+            .padding(Padding::new(6.).left(28))
+            .size(13),
+        container(icon("Search", 14, DIM)).padding([7, 8])
+    ]
+    .into()
+}
 impl Commands {
     pub fn configure(&mut self, key: &str, init: &Value) {
         *self = Self {
@@ -419,12 +525,10 @@ impl Commands {
             Confirm::Discard => ("放弃未保存的修改？".into(), "放弃"),
         };
         row![
-            text(label).size(14).width(Fill),
-            action("取消", Msg::Back),
-            button(text(yes).size(13))
-                .padding([5, 10])
-                .style(button::danger)
-                .on_press(Msg::Confirm)
+            icon("CircleAlert", 17, color!(0xc97113)),
+            text(label).size(14).width(Fill).color(INK),
+            action("", "取消", Msg::Back),
+            action("Trash2", yes, Msg::Confirm)
         ]
         .align_y(Alignment::Center)
         .spacing(8)
@@ -446,18 +550,19 @@ impl Commands {
             "保存"
         };
         let head = row![
-            text(name).size(14),
+            icon("SquareTerminal", 17, BLUE),
+            text(name).size(14).color(INK),
             text_input("名称", &draft.name)
+                .style(input_style)
                 .size(14)
                 .padding(6)
                 .on_input(Msg::Name),
             text_input("执行目录（可选）", &draft.dir)
+                .style(input_style)
                 .size(14)
                 .padding(6)
                 .on_input(Msg::Dir),
-            button(text("文件面板目录").size(13))
-                .style(button::subtle)
-                .padding([6, 8])
+            action("FolderOpen", "文件面板目录", Msg::UsePath)
                 .on_press_maybe(self.path.starts_with('/').then_some(Msg::UsePath)),
         ]
         .align_y(Alignment::Center)
@@ -468,11 +573,12 @@ impl Commands {
             format!("{} 行", draft.script.line_count())
         };
         let foot = row![
-            text(status).size(12).color(color!(0x62758a)),
+            text(status)
+                .size(12)
+                .color(if draft.stale { color!(0xbc413c) } else { DIM }),
             space::horizontal(),
-            action("取消", Msg::Cancel),
-            button(text(save).size(13))
-                .padding([5, 13])
+            action("", "取消", Msg::Cancel),
+            action("Save", save, Msg::Save)
                 .on_press_maybe(self.pending.is_none().then_some(Msg::Save))
         ]
         .align_y(Alignment::Center)
@@ -480,6 +586,20 @@ impl Commands {
         column![
             head,
             text_editor(&draft.script)
+                .font(Font::MONOSPACE)
+                .style(|_, s| text_editor::Style {
+                    background: color!(0xf9fbfd).into(),
+                    value: INK,
+                    placeholder: DIM,
+                    selection: color!(0xc7ddf8),
+                    border: Border::default().rounded(4).width(1).color(
+                        if matches!(s, text_editor::Status::Focused { .. }) {
+                            BLUE
+                        } else {
+                            LINE
+                        }
+                    )
+                })
                 .size(14)
                 .height(Fill)
                 .padding(8)
@@ -503,88 +623,133 @@ impl Commands {
         if let Some(draft) = &self.draft {
             return self.editor(draft);
         }
-        let mut bar = row![].spacing(6).align_y(Alignment::Center);
-        for (grouped, name) in [(false, "历史命令"), (true, "保存的命令组")] {
-            let tab = button(text(name).size(13))
-                .padding([6, 12])
-                .on_press(Msg::Tab(grouped));
-            bar = bar.push(if grouped == self.grouped {
-                tab
-            } else {
-                tab.style(button::subtle)
+        let mut tabs = row![].spacing(2).align_y(Alignment::Center);
+        for (grouped, glyph, name) in [
+            (false, "History", "历史命令"),
+            (true, "Layers", "保存的命令组"),
+        ] {
+            let active = grouped == self.grouped;
+            let ink = if active { BLUE } else { color!(0x536882) };
+            let tab = button(
+                row![
+                    icon(glyph, 15, ink),
+                    text(name).size(13).wrapping(text::Wrapping::None)
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 9])
+            .height(26)
+            .on_press(Msg::Tab(grouped))
+            .style(move |theme, s| {
+                if !active {
+                    return button::Style {
+                        text_color: ink,
+                        ..plain(theme, s)
+                    };
+                }
+                button::Style {
+                    border: Border::default().color(LINE).width(1).rounded(4),
+                    text_color: BLUE,
+                    shadow: shadow(1., 3.),
+                    ..button::Style::default().with_background(Color::WHITE)
+                }
             });
+            tabs = tabs.push(tab);
         }
+        let switch = container(tabs).padding(2).style(|_| container::Style {
+            border: Border::default().rounded(5),
+            ..container::background(color!(0xedf2f8))
+        });
         let hint = if self.grouped {
             "名称、目录或命令"
         } else {
             "搜索历史命令"
         };
-        bar = bar.push(
-            text_input(hint, &self.query)
-                .size(13)
-                .padding(6)
-                .on_input(Msg::Filter),
-        );
+        let filter_field = filter_input(text_input(hint, &self.query).on_input(Msg::Filter));
+        let mut bar = row![
+            switch,
+            container(container(filter_field).max_width(225)).width(Fill)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
         if !self.grouped {
             bar = bar.push(
-                button(text("清空").size(13))
-                    .style(button::subtle)
+                action("Trash2", "清空", Msg::Clear(false))
                     .on_press_maybe((!self.history.is_empty()).then_some(Msg::Clear(false))),
             );
         }
-        bar = bar.push(
-            button(text("＋ 新建命令组").size(13))
-                .padding([6, 10])
-                .on_press(Msg::New),
-        );
+        bar = bar.push(action("Plus", "新建命令组", Msg::New));
         let filter = self.query.trim().to_lowercase();
-        let mut list = column![].spacing(3).padding([0, 8]);
+        let mut list = column![].width(Fill);
         let mut count = 0;
         if self.grouped {
-            for (i, group) in self.groups.iter().enumerate() {
+            for (i, g) in self.groups.iter().enumerate() {
                 if !filter.is_empty()
-                    && ![&group.name, &group.dir, &group.commands]
+                    && ![&g.name, &g.dir, &g.commands]
                         .iter()
                         .any(|s| s.to_lowercase().contains(&filter))
                 {
                     continue;
                 }
                 count += 1;
-                let dir = if group.dir.is_empty() {
+                let dir = if g.dir.is_empty() {
                     "终端当前目录"
                 } else {
-                    &group.dir
+                    &g.dir
                 };
-                let entry = column![
-                    text(&group.name)
-                        .wrapping(text::Wrapping::None)
+                let summary = column![
+                    text(&g.name)
                         .size(14)
-                        .color(color!(0x1267c5)),
-                    text(format!(
-                        "{}   ·   {}",
-                        line(dir, 48),
-                        line(group.commands.trim(), 100)
-                    ))
-                    .wrapping(text::Wrapping::None)
-                    .size(12)
-                    .color(color!(0x62758a)),
+                        .wrapping(text::Wrapping::None)
+                        .font(Font {
+                            weight: font::Weight::Semibold,
+                            ..super::ui_font()
+                        }),
+                    row![
+                        icon("Folder", 13, DIM),
+                        text(line(dir, 48))
+                            .wrapping(text::Wrapping::None)
+                            .size(12)
+                            .color(DIM)
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
                 ]
                 .spacing(3);
-                list = list.push(
-                    row![
-                        button(entry)
-                            .padding([5, 7])
-                            .width(Fill)
-                            .clip(true)
-                            .style(button::background)
-                            .on_press(Msg::Edit(i)),
-                        action("编辑", Msg::Edit(i)),
-                        action("删除", Msg::Remove(i)),
-                        action("执行", Msg::Run(i)),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(5),
-                );
+                let entry = row![
+                    icon("Layers", 16, BLUE),
+                    container(summary).width(Length::FillPortion(2)).clip(true),
+                    container(
+                        text(line(g.commands.trim(), 140))
+                            .font(Font::MONOSPACE)
+                            .size(13)
+                            .wrapping(text::Wrapping::None)
+                            .color(color!(0x52687f))
+                    )
+                    .width(Length::FillPortion(3))
+                    .clip(true),
+                    text(format!("{} 行", g.commands.split('\n').count()))
+                        .size(12)
+                        .color(DIM)
+                ]
+                .spacing(9)
+                .align_y(Alignment::Center);
+                let tools = row![
+                    button(entry)
+                        .padding([5, 4])
+                        .width(Fill)
+                        .clip(true)
+                        .style(plain)
+                        .on_press(Msg::Edit(i)),
+                    action("Pencil", "编辑", Msg::Edit(i)),
+                    action("Trash2", "删除", Msg::Remove(i)),
+                    action("Play", "执行", Msg::Run(i)),
+                ]
+                .align_y(Alignment::Center)
+                .spacing(6)
+                .padding([3, 12]);
+                list = list.push(tools).push(divider());
             }
         } else {
             for (i, cmd) in self.history.iter().enumerate() {
@@ -592,21 +757,30 @@ impl Commands {
                     continue;
                 }
                 count += 1;
-                list = list.push(
-                    row![
-                        button(text(line(cmd, 175)).size(14).wrapping(text::Wrapping::None))
-                            .width(Fill)
-                            .clip(true)
-                            .padding([6, 7])
-                            .style(button::background)
-                            .on_press(Msg::Fill(i)),
-                        action("填入", Msg::Fill(i)),
-                        action("保存为组", Msg::SaveHistory(i)),
-                        action("执行", Msg::Run(i)),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(5),
-                );
+                let entry = row![
+                    icon("Terminal", 16, BLUE),
+                    text(line(cmd, 175))
+                        .size(13)
+                        .font(Font::MONOSPACE)
+                        .wrapping(text::Wrapping::None)
+                ]
+                .align_y(Alignment::Center)
+                .spacing(9);
+                let tools = row![
+                    button(entry)
+                        .padding([5, 4])
+                        .width(Fill)
+                        .clip(true)
+                        .style(plain)
+                        .on_press(Msg::Fill(i)),
+                    action("CornerDownLeft", "填入", Msg::Fill(i)),
+                    action("Save", "保存为组", Msg::SaveHistory(i)),
+                    action("Play", "执行", Msg::Run(i)),
+                ]
+                .align_y(Alignment::Center)
+                .spacing(6)
+                .padding([3, 12]);
+                list = list.push(tools).push(divider());
             }
         }
         let rows: Element<'_, Msg> = if count == 0 {
@@ -617,74 +791,108 @@ impl Commands {
             } else {
                 "暂无历史命令"
             };
-            container(text(empty).size(14).color(color!(0x75889f)))
-                .center(Fill)
-                .into()
+            container(
+                row![
+                    icon(
+                        if self.grouped { "Layers" } else { "History" },
+                        21,
+                        color!(0x90aac7)
+                    ),
+                    text(empty).size(14).color(DIM)
+                ]
+                .align_y(Alignment::Center)
+                .spacing(8),
+            )
+            .center(Fill)
+            .into()
         } else {
             scrollable(list).height(Fill).width(Fill).into()
         };
-        column![bar, rows].spacing(7).padding(8).height(Fill).into()
+        column![container(bar).padding([5, 10]), divider(), rows]
+            .height(Fill)
+            .into()
     }
-
     pub fn history(&self) -> Element<'_, Msg> {
         let head = row![
-            text("历史命令").size(15),
+            icon("History", 16, BLUE),
+            text("历史命令").size(14).color(INK).font(Font {
+                weight: font::Weight::Semibold,
+                ..super::ui_font()
+            }),
             space::horizontal(),
-            button(text("清空").size(13))
-                .padding([5, 10])
-                .style(button::subtle)
+            action("Trash2", "清空", Msg::Clear(true))
                 .on_press_maybe((!self.history.is_empty()).then_some(Msg::Clear(true))),
-            action("收起", Msg::Hide)
+            action("ChevronDown", "收起", Msg::Hide)
         ]
         .align_y(Alignment::Center)
-        .spacing(6);
-        let mut panel = column![head].spacing(7).padding(9);
+        .spacing(7);
+        let mut panel = column![
+            container(head)
+                .padding([5, 10])
+                .style(|_| container::background(color!(0xf5f8fc))),
+            divider()
+        ];
         if let Some(ask @ Confirm::Clear { quick: true }) = self.confirm {
             panel = panel.push(self.confirmation(ask));
         } else {
             let matches = self.quick_matches();
-            let mut list = column![].spacing(2).padding([0, 5]);
             let selected = matches.get(self.quick_index).copied();
+            let mut list = column![].spacing(2).padding([0, 6]);
             for i in matches {
-                let item = button(
+                let active = Some(i) == selected;
+                let body = row![
+                    icon("Terminal", 14, if active { BLUE } else { DIM }),
                     text(line(&self.history[i], 86))
+                        .font(Font::MONOSPACE)
                         .wrapping(text::Wrapping::None)
-                        .size(13),
-                )
-                .clip(true)
-                .height(27)
-                .width(Fill)
-                .padding([5, 6])
-                .on_press(Msg::Fill(i));
-                list = list.push(if Some(i) == selected {
-                    item
-                } else {
-                    item.style(button::background)
-                });
+                        .size(13)
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                let item = button(body)
+                    .clip(true)
+                    .height(27)
+                    .width(Fill)
+                    .padding([5, 7])
+                    .on_press(Msg::Fill(i))
+                    .style(move |theme, s| {
+                        if active {
+                            button::Style {
+                                text_color: BLUE,
+                                border: Border::default().rounded(4),
+                                ..button::Style::default().with_background(PALE)
+                            }
+                        } else {
+                            plain(theme, s)
+                        }
+                    });
+                list = list.push(item);
             }
-            panel = panel.push(
-                text_input("搜索历史命令", &self.quick)
-                    .id("history-search")
-                    .padding(6)
-                    .size(13)
-                    .on_input(Msg::QuickFilter)
-                    .on_submit_maybe(selected.map(Msg::Fill)),
-            );
+            let quick = text_input("搜索历史命令", &self.quick)
+                .id("history-search")
+                .on_input(Msg::QuickFilter)
+                .on_submit_maybe(selected.map(Msg::Fill));
+            panel = panel.push(container(filter_input(quick)).padding([6, 9]));
             if selected.is_none() {
                 list = list.push(
-                    text(if self.quick.is_empty() {
-                        "暂无历史命令"
-                    } else {
-                        "没有匹配的命令"
-                    })
-                    .color(color!(0x75889f))
-                    .size(13),
+                    container(
+                        text(if self.quick.is_empty() {
+                            "暂无历史命令"
+                        } else {
+                            "没有匹配的命令"
+                        })
+                        .color(DIM)
+                        .size(13),
+                    )
+                    .center_x(Fill)
+                    .padding(10),
                 );
             }
             panel = panel.push(scrollable(list).id("quick-history-scroll").width(Fill));
         }
         container(panel)
-            .style(container::bordered_box)
+            .padding(1)
+            .style(popover)
             .width(460)
             .max_height(300)
             .into()

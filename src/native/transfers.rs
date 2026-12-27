@@ -1,7 +1,8 @@
+use crate::native::{icons::icon, view::input_style};
 use iced::widget::{
     button, column, container, progress_bar, row, scrollable, space, text, text_input,
 };
-use iced::{Alignment, Element, Fill, color};
+use iced::{Alignment, Border, Color, Element, Fill, Font, Shadow, Vector, color, font};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -161,14 +162,76 @@ fn bytes(count: u64) -> String {
     count.to_string()
 }
 
-fn action(label: &str, msg: Msg) -> Element<'_, Msg> {
-    button(text(label).size(12))
-        .padding([4, 7])
-        .style(button::subtle)
-        .on_press(msg)
+const INK: Color = color!(0x20334a);
+const BLUE: Color = color!(0x126cda);
+const DIM: Color = color!(0x677d99);
+const LINE: Color = color!(0xd5e1ed);
+
+fn divider<'a>() -> Element<'a, Msg> {
+    container(space())
+        .width(Fill)
+        .height(1)
+        .style(|_| container::background(color!(0xe4ecf4)))
         .into()
 }
 
+fn action(glyph: &'static str, label: &'static str, msg: Msg) -> Element<'static, Msg> {
+    let danger = matches!(msg, Msg::ConfirmForget(_) | Msg::Forget(_));
+    let outlined = matches!(msg, Msg::ConfirmForget(_) | Msg::Apply(_) | Msg::Unit);
+    let accent = matches!(
+        msg,
+        Msg::Resume(_) | Msg::Downloads | Msg::Limit(_) | Msg::Apply(_)
+    );
+    let ink = if danger {
+        color!(0xb03232)
+    } else if accent {
+        BLUE
+    } else {
+        color!(0x506780)
+    };
+    let size = if matches!(msg, Msg::Hide | Msg::Downloads) {
+        16
+    } else {
+        14
+    };
+    let mut body = row![].align_y(Alignment::Center).spacing(4);
+    if !glyph.is_empty() {
+        body = body.push(icon(glyph, size, ink));
+    }
+    if !label.is_empty() {
+        body = body.push(text(label).size(12).wrapping(text::Wrapping::None));
+    }
+    button(body)
+        .on_press(msg)
+        .padding([4, 6])
+        .style(move |_, status| {
+            let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let bg = match (danger, hover, outlined) {
+                (true, true, _) => color!(0xffedec),
+                (_, true, _) => color!(0xe2efff),
+                (_, _, true) => Color::WHITE,
+                _ => Color::TRANSPARENT,
+            };
+            button::Style {
+                border: Border::default()
+                    .rounded(4)
+                    .width(if outlined { 1 } else { 0 })
+                    .color(if danger { color!(0xefd0ca) } else { LINE }),
+                text_color: if hover && !danger { BLUE } else { ink },
+                shadow: if outlined {
+                    Shadow {
+                        color: color!(0x274976).scale_alpha(0.10),
+                        offset: Vector::new(0., 1.),
+                        blur_radius: 2.,
+                    }
+                } else {
+                    Shadow::default()
+                },
+                ..button::Style::default().with_background(bg)
+            }
+        })
+        .into()
+}
 impl Transfers {
     pub fn pending(&self) -> Option<String> {
         let mut up = false;
@@ -387,93 +450,145 @@ impl Transfers {
     fn task<'a>(&'a self, t: &'a Transfer) -> Element<'a, Msg> {
         let key = &t.key;
         let done = t.state == State::Complete;
-        let muted = color!(0x61788f);
         let status = match t.state {
-            State::Failed => color!(0xc64a34),
-            State::Complete => color!(0x138257),
-            State::Working => color!(0x176cc4),
-            _ => muted,
+            State::Failed => color!(0xba3b3b),
+            State::Complete => color!(0x088367),
+            State::Working => BLUE,
+            State::Retrying => color!(0xad640c),
+            _ => DIM,
         };
         let title = if t.label.is_empty() {
             &t.name
         } else {
             &t.label
         };
+        let (kind, symbol, ink, fill) = if t.download() {
+            ("下载", "Download", color!(0x0b67cb), color!(0xe9f3ff))
+        } else {
+            ("上传", "Upload", color!(0x007c66), color!(0xe5f7f1))
+        };
+        let badge = container(
+            row![icon(symbol, 14, ink), text(kind).size(12).color(ink)]
+                .align_y(Alignment::Center)
+                .spacing(4),
+        )
+        .padding([3, 6])
+        .style(move |_| container::Style {
+            border: Border::default().rounded(4),
+            ..container::background(fill)
+        });
         let mut head = row![
-            text(if t.download() {
-                "↓ 下载"
-            } else {
-                "↑ 上传"
-            })
-            .size(13)
-            .color(color!(0x176cc4)),
-            container(text(title).size(14).wrapping(text::Wrapping::None))
-                .width(Fill)
-                .clip(true),
-            text(t.state.label()).size(12).color(status),
+            badge,
+            container(
+                text(title)
+                    .size(13)
+                    .color(INK)
+                    .wrapping(text::Wrapping::None)
+                    .font(Font {
+                        weight: font::Weight::Medium,
+                        ..super::ui_font()
+                    })
+            )
+            .width(Fill)
+            .clip(true),
+            text(t.state.label()).size(12).color(status)
         ]
         .align_y(Alignment::Center)
         .spacing(6);
         if done {
-            head = head.push(action("清除", Msg::Clear(key.clone())));
+            head = head.push(action("X", "清除", Msg::Clear(key.clone())));
         } else if self.connected {
             if t.state.active() {
-                head = head.push(action("暂停", Msg::Pause(key.clone())));
+                head = head.push(action("Pause", "暂停", Msg::Pause(key.clone())));
             } else {
-                let resume = if t.state == State::Failed {
-                    "重试"
+                let (glyph, label) = if t.state == State::Failed {
+                    ("RotateCw", "重试")
                 } else {
-                    "继续"
+                    ("Play", "继续")
                 };
                 head = head
-                    .push(action(resume, Msg::Resume(key.clone())))
-                    .push(action("移除", Msg::Forget(key.clone())));
+                    .push(action(glyph, label, Msg::Resume(key.clone())))
+                    .push(action("Trash2", "移除", Msg::Forget(key.clone())));
             }
         }
         let mut body = column![head].spacing(5);
         if !t.destination.is_empty() {
-            let target = if t.download() { "本地" } else { "远端" };
+            let target = if t.download() {
+                "本地目录"
+            } else {
+                "远程目录"
+            };
             body = body.push(
                 text(format!("{target}　{}", t.destination))
                     .size(12)
-                    .color(muted)
+                    .color(DIM)
                     .wrapping(text::Wrapping::WordOrGlyph),
             );
         }
         let percent = t.percent();
-        let progress = progress_bar(0.0..=100.0, percent as f32)
-            .girth(5)
-            .style(move |theme| progress_bar::Style {
+        let progress = progress_bar(0.0..=100., percent as f32)
+            .girth(4)
+            .style(move |_| progress_bar::Style {
                 bar: status.into(),
-                ..progress_bar::primary(theme)
+                border: Border::default().rounded(3),
+                background: color!(0xe9eff6).into(),
             });
         let mut stats = row![
             text(format!("{percent}%")).size(13).color(status),
-            text(format!("{} / {}", bytes(t.done), bytes(t.total))).size(12),
-            space::horizontal(),
+            text(format!("{} / {}", bytes(t.done), bytes(t.total)))
+                .size(12)
+                .color(color!(0x435973)),
+            space::horizontal()
         ]
         .align_y(Alignment::Center)
         .spacing(7);
         if t.speed > 0 {
-            stats = stats.push(text(format!("{}/s", bytes(t.speed))).size(12).color(muted));
-        }
-        if t.download() && self.connected && !done {
-            stats = stats.push(action("限速", Msg::Limit(key.clone())));
+            stats = stats.push(text(format!("{}/s", bytes(t.speed))).size(12).color(status));
         }
         body = body.push(progress).push(stats);
-        if t.finished + t.remaining > 1 || (!t.name.is_empty() && &t.name != title) {
-            let mut files = format!("已完成 {} 项", t.finished);
-            if !done {
-                files.push_str(&format!(" · 剩余 {} 项", t.remaining));
-            }
-            if !t.name.is_empty() && &t.name != title {
-                files.push_str(&format!("　{}", t.name));
-            }
-            body = body.push(
+        let mut files = format!("已完成 {} 项", t.finished);
+        if !done {
+            files.push_str(&format!(" · 剩余 {} 项", t.remaining));
+        }
+        if !t.name.is_empty() && &t.name != title {
+            files.push_str(&format!("　{}", t.name));
+        }
+        let mut detail = row![
+            container(
                 text(files)
                     .size(12)
-                    .color(muted)
-                    .wrapping(text::Wrapping::WordOrGlyph),
+                    .color(DIM)
+                    .wrapping(text::Wrapping::None)
+            )
+            .clip(true)
+            .width(Fill)
+        ]
+        .align_y(Alignment::Center);
+        if t.download() && self.connected && !done {
+            detail = detail.push(action("Gauge", "限速", Msg::Limit(key.clone())));
+        }
+        body = body.push(detail);
+        if let Some(l) = self.limit.as_ref().filter(|l| &l.key == key) {
+            body = body.push(
+                row![
+                    space::horizontal(),
+                    text_input("0 不限速", &l.amount)
+                        .size(12)
+                        .padding([5, 7])
+                        .width(102)
+                        .style(input_style)
+                        .on_input(Msg::Amount)
+                        .on_submit(Msg::Apply(key.clone())),
+                    action(
+                        "ChevronDown",
+                        if l.mib { "MiB/s" } else { "KiB/s" },
+                        Msg::Unit
+                    ),
+                    action("Check", "应用", Msg::Apply(key.clone())),
+                    action("", "取消", Msg::Cancel)
+                ]
+                .align_y(Alignment::Center)
+                .spacing(5),
             );
         }
         if matches!(
@@ -488,98 +603,138 @@ impl Transfers {
                     .wrapping(text::Wrapping::WordOrGlyph),
             );
         }
-        if let Some(limit) = self.limit.as_ref().filter(|l| &l.key == key) {
-            body = body.push(
-                row![
-                    text_input("0 不限速", &limit.amount)
-                        .size(13)
-                        .padding(5)
-                        .on_input(Msg::Amount)
-                        .on_submit(Msg::Apply(key.clone())),
-                    action(if limit.mib { "MiB/s ▾" } else { "KiB/s ▾" }, Msg::Unit),
-                    button(text("应用").size(12))
-                        .padding([5, 9])
-                        .on_press(Msg::Apply(key.clone())),
-                    action("取消", Msg::Cancel)
-                ]
-                .align_y(Alignment::Center)
-                .spacing(5),
-            );
-        }
         if self.forgetting.as_ref() == Some(key) {
             body = body.push(
-                row![
-                    text("移除续传记录并保留文件？").size(13).width(Fill),
-                    action("取消", Msg::Cancel),
-                    button(text("确认移除").size(12))
-                        .padding([5, 8])
-                        .style(button::danger)
-                        .on_press(Msg::ConfirmForget(key.clone()))
-                ]
-                .align_y(Alignment::Center)
-                .spacing(5),
+                container(
+                    row![
+                        icon("CircleAlert", 15, color!(0xb67723)),
+                        text("移除续传记录并保留文件？")
+                            .size(12)
+                            .color(color!(0x81521a))
+                            .width(Fill),
+                        action("", "取消", Msg::Cancel),
+                        action("", "确认移除", Msg::ConfirmForget(key.clone()))
+                    ]
+                    .align_y(Alignment::Center)
+                    .spacing(5),
+                )
+                .padding([5, 7])
+                .style(|_| container::Style {
+                    border: Border::default().rounded(5),
+                    ..container::background(color!(0xfff6e8))
+                }),
             );
         }
-        container(body)
-            .padding(7)
-            .width(Fill)
-            .style(container::bordered_box)
-            .into()
+        container(body).padding([8, 12]).width(Fill).into()
     }
 
-    pub fn view(&self) -> Element<'_, Msg> {
+    pub fn view<'a>(&'a self, host: &'a str) -> Element<'a, Msg> {
         let head = row![
-            text("文件传输").size(15),
-            space::horizontal(),
-            action("打开下载目录", Msg::Downloads),
-            action("收起", Msg::Hide)
+            icon("ArrowRightLeft", 16, BLUE),
+            text("传输").size(14).color(INK).font(Font {
+                weight: font::Weight::Semibold,
+                ..super::ui_font()
+            }),
+            container(space())
+                .width(1)
+                .height(15)
+                .style(|_| container::background(LINE)),
+            container(
+                text(host)
+                    .size(12)
+                    .color(DIM)
+                    .wrapping(text::Wrapping::None)
+            )
+            .width(Fill)
+            .clip(true),
+            action("FolderOpen", "打开下载目录", Msg::Downloads),
+            action("ChevronDown", "收起", Msg::Hide)
         ]
         .align_y(Alignment::Center)
-        .spacing(7);
-        let mut panel = column![head].padding(9).spacing(8);
+        .spacing(6);
+        let mut panel = column![
+            container(head)
+                .padding([6, 10])
+                .style(|_| container::background(color!(0xf5f8fc))),
+            divider()
+        ];
         if self.tasks.is_empty() {
             panel = panel.push(
-                container(text("暂无传输任务").size(13).color(color!(0x7289a4)))
-                    .height(56)
-                    .center_x(Fill)
-                    .align_y(Alignment::Center),
+                container(
+                    row![
+                        icon("Files", 21, color!(0x90aac7)),
+                        text("暂无传输任务").size(14).color(DIM)
+                    ]
+                    .align_y(Alignment::Center)
+                    .spacing(8),
+                )
+                .center(Fill),
             );
         } else {
-            let mut list = column![].spacing(5).padding([0, 5]);
+            let mut list = column![].width(Fill);
             let (mut running, mut done) = (0, 0);
-            for t in &self.tasks {
+            for (i, t) in self.tasks.iter().enumerate() {
                 if t.state.active() {
                     running += 1;
                 }
                 if t.state == State::Complete {
                     done += 1;
                 }
+                if i > 0 {
+                    list = list.push(divider());
+                }
                 list = list.push(self.task(t));
             }
             let pending = self.tasks.len() - running - done;
+            let mut counts = Vec::new();
+            for (label, n) in [("传输中", running), ("待处理", pending), ("已完成", done)]
+            {
+                if n > 0 {
+                    counts.push(format!("{label} {n}"));
+                }
+            }
             let mut foot = row![
-                text(format!("传输中 {running}　待处理 {pending}　已完成 {done}"))
-                    .size(12)
-                    .color(color!(0x62758a)),
-                space::horizontal(),
+                text(counts.join(" · ")).size(12).color(BLUE),
+                space::horizontal()
             ]
             .align_y(Alignment::Center);
             if done > 0 {
-                foot = foot.push(action("清除已完成", Msg::ClearDone));
+                foot = foot.push(action("Eraser", "清除已完成", Msg::ClearDone));
             }
             panel = panel
                 .push(scrollable(list).height(Fill).width(Fill))
-                .push(foot);
+                .push(divider())
+                .push(
+                    container(foot)
+                        .padding([0, 10])
+                        .height(32)
+                        .align_y(Alignment::Center),
+                );
         }
         let height = match self.tasks.len() {
-            0 => 108,
-            1 if self.limit.is_none() && self.forgetting.is_none() => 224,
+            0 => 114,
+            1 if self.limit.is_none()
+                && self.forgetting.is_none()
+                && matches!(self.tasks[0].state, State::Working | State::Complete) =>
+            {
+                204
+            }
+            1 => 258,
             _ => 294,
         };
         container(panel)
-            .style(container::bordered_box)
+            .padding(1)
             .width(410)
             .height(height)
+            .style(|_| container::Style {
+                border: Border::default().rounded(7).width(1).color(LINE),
+                shadow: Shadow {
+                    color: color!(0x254873).scale_alpha(0.15),
+                    offset: Vector::new(0., 5.),
+                    blur_radius: 18.,
+                },
+                ..container::background(Color::WHITE)
+            })
             .into()
     }
 }

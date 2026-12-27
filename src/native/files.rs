@@ -29,6 +29,7 @@ const PREVIEW: &str = "sftp-preview";
 
 #[derive(Debug, Clone)]
 pub enum Msg {
+    EditPath,
     Address(String),
     Go,
     Navigate(String),
@@ -83,6 +84,7 @@ impl Msg {
 pub struct Files {
     path: String,
     address: String,
+    editing_path: bool,
     history: VecDeque<String>,
     pos: usize,
     pending_pos: Option<usize>,
@@ -136,6 +138,23 @@ fn scroll(widget: &str, y: f32) -> Value {
 }
 
 impl Files {
+    pub fn item_count(&self) -> usize {
+        self.order.len()
+    }
+    pub fn cancel_path(&mut self) -> bool {
+        if self.editing_path
+            && !self.overlay_open()
+            && self.rename.is_none()
+            && self.context.is_none()
+        {
+            self.editing_path = false;
+            self.address.clone_from(&self.path);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn path(&self) -> &str {
         &self.path
     }

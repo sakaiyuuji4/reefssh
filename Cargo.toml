@@ -23,6 +23,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "canvas", "advanced", "tokio", "crisp"] }
 alacritty_terminal = "0.26"
+kurbo = "0.10.4"
 rfd = "0.15"
 arboard = { version = "3", default-features = false }
 zeroize = "1"

@@ -1,4 +1,5 @@
 use super::*;
+use crate::native::{icons::icon, view::input_style};
 use iced::{
     Alignment, Color, Fill, Font, Pixels,
     widget::{
@@ -240,6 +241,22 @@ impl Preview {
     }
 }
 
+fn title_line(symbol: &str, title: impl Into<String>) -> Element<'static, Msg> {
+    let title: String = title.into();
+    column![
+        row![
+            icon(symbol, 18, iced::color!(0x126cda)),
+            text(title).size(16).width(Fill)
+        ]
+        .align_y(Alignment::Center)
+        .spacing(9),
+        container(space().height(1).width(Fill))
+            .style(|_| container::Style::default().background(iced::color!(0xd5e1ed)))
+    ]
+    .spacing(12)
+    .into()
+}
+
 fn preview_content(p: &Preview) -> Element<'_, Msg> {
     let mut tabs = row![].spacing(6);
     for (mode, title) in [
@@ -322,7 +339,17 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
             .style(button::text)
             .on_press(Msg::CopyDraft),
     );
-    column![tabs, body, footer].spacing(8).into()
+    let framed = container(body).width(Fill).padding(7).style(|_| {
+        container::Style::default()
+            .background(iced::color!(0xf9fbfd))
+            .border(
+                iced::Border::default()
+                    .width(1)
+                    .rounded(4)
+                    .color(iced::color!(0xd5e1ed)),
+            )
+    });
+    column![tabs, framed, footer].spacing(8).into()
 }
 
 impl Files {
@@ -341,12 +368,22 @@ impl Files {
                     "createFile" => "新建文件",
                     _ => "重命名",
                 };
-                let mut input = text_input("名称", name).id(NAME);
+                let mut input = text_input("名称", name)
+                    .id(NAME)
+                    .style(input_style)
+                    .padding(7);
                 if !pending {
                     input = input.on_input(Msg::EditName).on_submit(Msg::ApplyName);
                 }
                 panel = panel
-                    .push(text(title).size(18))
+                    .push(title_line(
+                        match *op {
+                            "mkdir" => "FolderPlus",
+                            "createFile" => "File",
+                            _ => "Pencil",
+                        },
+                        title,
+                    ))
                     .push(text(display(if *op == "rename" { parent(path) } else { path })).size(13))
                     .push(input);
                 submit = Some(("确定", (!pending).then_some(Msg::ApplyName)));
@@ -354,7 +391,7 @@ impl Files {
             Dialog::Move(work) => {
                 let n = work.paths.len();
                 let target = display(&work.target);
-                panel = panel.push(text(format!("移动到 {target}？")).size(17));
+                panel = panel.push(title_line("FolderOpen", format!("移动到 {target}？")));
                 let mut items = column![].spacing(3);
                 for path in work.paths.iter().take(100) {
                     items = items.push(text(display(basename(path))).size(14));
@@ -372,7 +409,7 @@ impl Files {
             }
             Dialog::Mode(perms) => {
                 panel = panel
-                    .push(text("文件权限").size(18))
+                    .push(title_line("LockKeyhole", "文件权限"))
                     .push(text(display(&perms.path)).size(13));
                 if let Some(original) = perms.attrs["mode"].as_u64() {
                     let mode = perms.parsed();
@@ -399,7 +436,7 @@ impl Files {
                         }
                         grid = grid.push(line);
                     }
-                    let mut input = text_input("644", &perms.mode).width(100);
+                    let mut input = text_input("644", &perms.mode).style(input_style).width(100);
                     if !pending {
                         input = input.on_input(Msg::Mode);
                     }
@@ -444,7 +481,9 @@ impl Files {
                         Key::Named(Named::Tab) => Some(text_editor::Binding::Insert('\t')),
                         _ => text_editor::Binding::from_key_press(key),
                     });
-                panel = panel.push(text(display(&ed.path)).size(16)).push(editor);
+                panel = panel
+                    .push(title_line("SquarePen", display(&ed.path)))
+                    .push(editor);
                 let label = if ed.pending {
                     "正在保存…"
                 } else if ed.changed {
@@ -480,7 +519,7 @@ impl Files {
                 width = 840.;
                 close_label = "关闭";
                 panel = panel
-                    .push(text(display(&p.path)).size(15))
+                    .push(title_line("Eye", display(&p.path)))
                     .push(preview_content(p));
             }
         }
@@ -506,13 +545,17 @@ impl Files {
             container(body)
                 .padding(18)
                 .width(width)
-                .style(|_| {
-                    container::Style::default().background(Color::WHITE).border(
-                        iced::Border::default()
-                            .rounded(8)
-                            .width(1)
-                            .color(iced::color!(0xd8e4f1)),
-                    )
+                .style(|_| container::Style {
+                    border: iced::Border::default()
+                        .rounded(8)
+                        .width(1)
+                        .color(iced::color!(0xd5e1ed)),
+                    shadow: iced::Shadow {
+                        color: iced::color!(0x20334a).scale_alpha(0.16),
+                        offset: iced::Vector::new(0., 6.),
+                        blur_radius: 22.,
+                    },
+                    ..container::Style::default().background(Color::WHITE)
                 })
                 .into(),
         )

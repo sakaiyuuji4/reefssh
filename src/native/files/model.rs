@@ -357,6 +357,7 @@ impl Files {
             effects.push(scroll(LIST, 0.));
         }
         self.address = path.into();
+        self.editing_path = false;
         self.pending_pos = None;
         self.click = None;
         self.rename = None;

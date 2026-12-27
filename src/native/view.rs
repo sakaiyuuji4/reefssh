@@ -1,19 +1,21 @@
+use super::icons::icon;
 use super::*;
 use iced::widget::{
     button, checkbox, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
     text_input, tooltip,
 };
 use iced::{Alignment, Border, Color, Element, Fill, Length, Padding, Shadow, Vector, color, font};
+use iced::{Degrees, gradient};
 
-const INK: Color = color!(0x173451);
-const DIM: Color = color!(0x607997);
-const LINE: Color = color!(0xd8e4f1);
-const BLUE: Color = color!(0x106cde);
-const PALE: Color = color!(0xe6f2ff);
-const BAR: Color = color!(0xeff4fa);
+const INK: Color = color!(0x20334a);
+const DIM: Color = color!(0x617894);
+const LINE: Color = color!(0xd5e1ed);
+const BLUE: Color = color!(0x126cda);
+const PALE: Color = color!(0xeaf3ff);
+const BAR: Color = color!(0xf3f7fb);
 const WHITE: Color = Color::WHITE;
-const NAVY: Color = color!(0x102a40);
-const GREEN: Color = color!(0x08a27c);
+const NAVY: Color = color!(0x112a40);
+const GREEN: Color = color!(0x0ab582);
 const ERROR: Color = color!(0xbc4035);
 
 type El<'a> = Element<'a, Msg>;
@@ -126,17 +128,179 @@ fn bold() -> Font {
 fn bg(c: Color) -> container::Style {
     container::Style::default().background(c)
 }
+
+pub(super) fn rail() -> scrollable::Scrollbar {
+    scrollable::Scrollbar::new().width(9).scroller_width(6)
+}
+pub(super) fn rails(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let mut style = scrollable::default(theme, status);
+    let (x, y) = match status {
+        scrollable::Status::Dragged {
+            is_horizontal_scrollbar_dragged: x,
+            is_vertical_scrollbar_dragged: y,
+            ..
+        }
+        | scrollable::Status::Hovered {
+            is_horizontal_scrollbar_hovered: x,
+            is_vertical_scrollbar_hovered: y,
+            ..
+        } => (x, y),
+        _ => (false, false),
+    };
+    for (bar, active) in [
+        (&mut style.horizontal_rail, x),
+        (&mut style.vertical_rail, y),
+    ] {
+        bar.background = Some(color!(0xf2f6fb).into());
+        bar.border = Border::default();
+        bar.scroller.background = if active {
+            color!(0x7e9dc1)
+        } else {
+            color!(0xb9c9dc)
+        }
+        .into();
+        bar.scroller.border = Border::default().rounded(4);
+    }
+    style.gap = Some(BAR.into());
+    style
+}
+
+pub(super) fn secondary_style(_: &Theme, s: button::Status) -> button::Style {
+    let (a, b, c, fg) = match s {
+        button::Status::Hovered => (color!(0xf5faff), color!(0xe5f1ff), color!(0x94bdf0), BLUE),
+        button::Status::Pressed => (color!(0xd9eaff), color!(0xe7f2ff), color!(0x85afe6), BLUE),
+        button::Status::Disabled => (BAR, BAR, LINE, color!(0x9aacbf)),
+        _ => (WHITE, color!(0xf8fafd), color!(0xcad9eb), INK),
+    };
+    button::Style {
+        border: edge(c, 4.),
+        text_color: fg,
+        shadow: lift(1., 2., 0.065),
+        ..button::Style::default().with_background(wash(a, b))
+    }
+}
+
+fn wash(top: Color, bottom: Color) -> gradient::Linear {
+    gradient::Linear::new(Degrees(180.))
+        .add_stop(0., top)
+        .add_stop(1., bottom)
+}
+fn lift(y: f32, blur: f32, strength: f32) -> Shadow {
+    Shadow {
+        color: color!(0x18365d).scale_alpha(strength),
+        offset: Vector::new(0., y),
+        blur_radius: blur,
+    }
+}
+fn edge(color: Color, r: f32) -> Border {
+    Border::default().width(1).color(color).rounded(r)
+}
+fn rule<'a>(tone: Color) -> El<'a> {
+    container(space())
+        .width(Fill)
+        .height(1)
+        .style(move |_| bg(tone))
+        .into()
+}
+fn divider<'a>(height: f32, tone: Color) -> El<'a> {
+    container(space())
+        .width(1)
+        .height(height)
+        .style(move |_| bg(tone))
+        .into()
+}
 fn card(_: &Theme) -> container::Style {
     container::Style {
-        border: Border::default().rounded(8).width(1).color(LINE),
-        shadow: Shadow {
-            color: color!(0x183354).scale_alpha(0.14),
-            offset: Vector::new(0., 6.),
-            blur_radius: 22.,
-        },
+        border: edge(color!(0xc3d4e9), 8.),
+        shadow: lift(7., 22., 0.20),
         ..bg(WHITE)
     }
 }
+pub(super) fn input_style(_: &Theme, status: text_input::Status) -> text_input::Style {
+    let focused = matches!(status, text_input::Status::Focused { .. });
+    let hover = matches!(status, text_input::Status::Hovered);
+    let disabled = matches!(status, text_input::Status::Disabled);
+    text_input::Style {
+        background: if disabled {
+            BAR.into()
+        } else {
+            wash(color!(0xfcfdff), WHITE).into()
+        },
+        border: edge(
+            if focused {
+                color!(0x3689ee)
+            } else if hover {
+                color!(0x91b3dd)
+            } else {
+                color!(0xc7d7eb)
+            },
+            4.,
+        ),
+        icon: DIM,
+        placeholder: color!(0x8ca0b8),
+        value: INK,
+        selection: color!(0xb8d9ff),
+    }
+}
+fn tool<'a>(
+    glyph: &'static str,
+    size: u16,
+    tone: Color,
+    msg: Msg,
+    tip: &'static str,
+    up: bool,
+) -> El<'a> {
+    let content = button(container(icon(glyph, size, tone)).center(28))
+        .on_press(msg)
+        .padding(0)
+        .style(|_, s| button::Style {
+            border: edge(
+                if matches!(s, button::Status::Hovered) {
+                    color!(0xc9ddf8)
+                } else {
+                    Color::TRANSPARENT
+                },
+                4.,
+            ),
+            ..panel_style(s, Color::TRANSPARENT, DIM)
+        });
+    tooltip(
+        content,
+        text(tip).size(12).color(WHITE),
+        if up {
+            tooltip::Position::Top
+        } else {
+            tooltip::Position::Bottom
+        },
+    )
+    .delay(Duration::from_millis(460))
+    .gap(5)
+    .padding(6)
+    .snap_within_viewport(true)
+    .style(|_| bg(INK).border(Border::default().rounded(4)))
+    .into()
+}
+fn terminal_tool<'a>(glyph: &'static str, tip: &'static str, msg: Msg) -> El<'a> {
+    let item = button(container(icon(glyph, 16, color!(0xd5e6f7))).center(29))
+        .padding(0)
+        .on_press(msg)
+        .style(|_, s| button::Style {
+            border: Border::default().rounded(4),
+            ..button::Style::default().with_background(match s {
+                button::Status::Hovered => color!(0x294d6b),
+                button::Status::Pressed => color!(0x37618a),
+                _ => Color::TRANSPARENT,
+            })
+        });
+    tooltip(item, text(tip).size(12), tooltip::Position::Top)
+        .delay(Duration::from_millis(410))
+        .gap(5)
+        .snap_within_viewport(true)
+        .style(card)
+        .padding(7)
+        .into()
+}
+
 fn label_text(name: &str, n: usize) -> String {
     if name.chars().count() > n {
         format!("{}…", name.chars().take(n).collect::<String>())
@@ -166,27 +330,60 @@ fn flat<'a>(title: impl Into<String>, msg: Msg) -> button::Button<'a, Msg> {
         .padding([6, 9])
         .style(|_, s| panel_style(s, Color::TRANSPARENT, INK))
 }
+
+pub(super) fn primary_style(theme: &Theme, s: button::Status) -> button::Style {
+    if matches!(s, button::Status::Disabled) {
+        return secondary_style(theme, s);
+    }
+    let (top, bottom) = match s {
+        button::Status::Hovered => (color!(0x2a8afe), color!(0x116cdf)),
+        button::Status::Pressed => (color!(0x0c58b3), color!(0x1467c9)),
+        _ => (color!(0x1b7aeb), color!(0x1067d2)),
+    };
+    button::Style {
+        text_color: WHITE,
+        border: edge(color!(0x0e68d6), 5.),
+        shadow: if matches!(s, button::Status::Pressed) {
+            Shadow::default()
+        } else {
+            lift(2., 4., 0.17)
+        },
+        ..button::Style::default().with_background(wash(top, bottom))
+    }
+}
 fn primary(title: &str, msg: Msg) -> button::Button<'static, Msg> {
     button(
-        text(title.to_owned())
-            .size(14)
-            .wrapping(text::Wrapping::None),
+        container(
+            text(title.to_owned())
+                .size(13)
+                .wrapping(text::Wrapping::None),
+        )
+        .center_x(58),
     )
     .on_press(msg)
-    .padding([7, 14])
-    .style(|_, s| {
-        let c = match s {
-            button::Status::Hovered => color!(0x087bfc),
-            button::Status::Pressed => color!(0x075abe),
-            _ => BLUE,
-        };
-        button::Style {
-            text_color: WHITE,
-            border: Border::default().rounded(5),
-            ..button::Style::default().with_background(c)
-        }
-    })
+    .padding([8, 11])
+    .style(primary_style)
 }
+fn new_button<'a>(large: bool) -> El<'a> {
+    let title = if large {
+        "新建 SSH 连接"
+    } else {
+        "新建连接"
+    };
+    button(
+        row![
+            icon("Plus", if large { 18 } else { 16 }, WHITE),
+            text(title).size(if large { 15 } else { 13 })
+        ]
+        .align_y(Alignment::Center)
+        .spacing(4),
+    )
+    .on_press(Msg::New)
+    .padding(if large { [10, 22] } else { [6, 12] })
+    .style(primary_style)
+    .into()
+}
+
 fn terminal_button(name: &str, msg: Msg) -> button::Button<'static, Msg> {
     flat(name, msg).padding([5, 7]).style(|_, s| button::Style {
         text_color: color!(0xd4e8fc),
@@ -202,6 +399,7 @@ fn field<'a>(title: &'static str, value: &'a str, f: Field) -> El<'a> {
     column![
         text(title).size(13).color(DIM),
         text_input("", value)
+            .style(input_style)
             .padding(8)
             .on_input(move |v| Msg::Field(f, v))
             .on_submit(Msg::Submit)
@@ -254,9 +452,19 @@ impl App {
                         .clip(true),
                 )
                 .push(
-                    mouse_area(container(space()).width(4).height(Fill).style(|_| bg(LINE)))
-                        .interaction(mouse::Interaction::ResizingHorizontally)
-                        .on_press(Msg::StartDrag(true)),
+                    mouse_area(
+                        container(
+                            container(space())
+                                .width(1)
+                                .height(Fill)
+                                .style(|_| bg(color!(0xcad8e8))),
+                        )
+                        .width(4)
+                        .height(Fill)
+                        .style(|_| bg(color!(0xf2f6fb))),
+                    )
+                    .interaction(mouse::Interaction::ResizingHorizontally)
+                    .on_press(Msg::StartDrag(true)),
                 );
         }
         let mut main = column![self.toolbar()];
@@ -293,17 +501,33 @@ impl App {
             term_body = term_body.push(self.command_bar(s));
             main = main.push(
                 container(term_body.spacing(7))
-                    .padding([10, 14])
+                    .padding(Padding::new(13.).top(11.).bottom(12.))
                     .width(Fill)
                     .height(Fill)
-                    .style(|_| bg(NAVY)),
+                    .style(|_| {
+                        container::Style::default().background(
+                            gradient::Linear::new(Degrees(154.))
+                                .add_stop(0., color!(0x17374f))
+                                .add_stop(0.34, color!(0x214864))
+                                .add_stop(0.72, color!(0x1a3951))
+                                .add_stop(1., NAVY),
+                        )
+                    }),
             );
             if self.bottom_visible() {
-                main = main.push(
-                    mouse_area(container(space()).width(Fill).height(5).style(|_| bg(LINE)))
+                main =
+                    main.push(
+                        mouse_area(
+                            container(container(space()).width(32).height(3).style(|_| {
+                                bg(color!(0xa1b2c7)).border(Border::default().rounded(2))
+                            }))
+                            .center_x(Fill)
+                            .center_y(5)
+                            .style(|_| container::Style::default().background(wash(BAR, LINE))),
+                        )
                         .interaction(mouse::Interaction::ResizingVertically)
                         .on_press(Msg::StartDrag(false)),
-                );
+                    );
                 main = main.push(self.desk(s));
             }
             main = main.push(self.status_bar(s));
@@ -350,121 +574,224 @@ impl App {
     }
 
     fn toolbar(&self) -> El<'_> {
-        let mut tabs = row![].spacing(2).align_y(Alignment::Center);
+        let mut tabs = row![].spacing(1).align_y(Alignment::Center);
         for &id in &self.pages {
-            let current = id == self.active;
-            let mut name = row![].align_y(Alignment::Center).spacing(6);
+            let active = id == self.active;
+            let mut name = row![].align_y(Alignment::Center).spacing(9);
             if let Some(s) = self.sessions.get(&id) {
+                let dot = match s.phase {
+                    Phase::Ready => GREEN,
+                    Phase::Connecting => color!(0xe79522),
+                    Phase::Closed => color!(0x9baec4),
+                };
                 name = name
-                    .push(text("●").size(11).color(match s.phase {
-                        Phase::Ready => GREEN,
-                        Phase::Connecting => color!(0xe68d19),
-                        Phase::Closed => DIM,
-                    }))
                     .push(
-                        text(label_text(label(&s.profile), 18))
-                            .font(if current { bold() } else { ui_font() })
-                            .size(14),
+                        container(space())
+                            .width(8)
+                            .height(8)
+                            .style(move |_| bg(dot).border(Border::default().rounded(4))),
+                    )
+                    .push(
+                        text(label_text(label(&s.profile), 17))
+                            .wrapping(text::Wrapping::None)
+                            .size(14)
+                            .font(if active { bold() } else { ui_font() }),
                     );
             } else {
-                name = name.push(text("快速连接").font(bold()).size(14));
+                name = name.push(icon("Unplug", 17, BLUE)).push(
+                    text("快速连接")
+                        .size(14)
+                        .font(bold())
+                        .wrapping(text::Wrapping::None),
+                );
             }
-            let tab = button(name)
+            let tab = button(container(name).center_y(34).padding([0, 13]))
+                .padding(0)
                 .on_press(Msg::Tab(id))
-                .padding([6, 10])
                 .style(move |_, s| {
-                    panel_style(s, Color::TRANSPARENT, if current { BLUE } else { DIM })
+                    panel_style(s, Color::TRANSPARENT, if active { INK } else { DIM })
                 });
             let mut wrap = row![tab].align_y(Alignment::Center);
             if self.pages.len() > 1 || self.sessions.contains_key(&id) {
-                wrap = wrap.push(flat("×", Msg::Close(id)).padding([4, 7]));
+                wrap = wrap
+                    .push(
+                        button(container(icon("X", 13, DIM)).center(22))
+                            .padding(0)
+                            .on_press(Msg::Close(id))
+                            .style(|_, s| panel_style(s, Color::TRANSPARENT, DIM)),
+                    )
+                    .push(space().width(5));
+            } else {
+                wrap = wrap.push(space().width(14));
             }
-            tabs = tabs.push(container(wrap).style(move |_| {
-                bg(if current { WHITE } else { Color::TRANSPARENT }).border(
-                    Border::default().rounded(5).width(1).color(if current {
-                        LINE
-                    } else {
-                        Color::TRANSPARENT
-                    }),
-                )
-            }));
-        }
-        tabs = tabs.push(tooltip(
-            flat("＋", Msg::Plus),
-            text("新标签页"),
-            tooltip::Position::Bottom,
-        ));
-        let mut bar = row![
-            flat("服务器", Msg::Panel(Panel::Servers)).style(|_, s| panel_style(
-                s,
-                Color::TRANSPARENT,
-                BLUE
-            )),
-            scrollable(tabs)
-                .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::new().width(3).scroller_width(3)
-                ))
-                .width(Fill)
-                .id("tabs"),
-            primary("＋ 新建连接", Msg::New),
-            check("低负载", self.low(), Toggle::Low)
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        if !self.low() && !self.full {
-            bar = bar.push(tooltip(
-                flat(
-                    if self.left { "◧" } else { "◨" },
-                    Msg::Switch(Toggle::Sidebar, !self.left),
+            let accent = container(space()).width(Fill).height(3).style(move |_| {
+                bg(if active { BLUE } else { Color::TRANSPARENT })
+                    .border(Border::default().rounded(iced::border::top(4)))
+            });
+            tabs = tabs.push(
+                container(column![accent, wrap].width(Length::Shrink).height(38)).style(
+                    move |_| container::Style {
+                        border: edge(
+                            if active {
+                                color!(0xcad9e9)
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                            4.,
+                        )
+                        .rounded(iced::border::top(5)),
+                        shadow: if active {
+                            lift(1., 3., 0.06)
+                        } else {
+                            Shadow::default()
+                        },
+                        ..bg(if active { WHITE } else { Color::TRANSPARENT })
+                    },
                 ),
-                text("系统监控"),
-                tooltip::Position::Bottom,
+            );
+            if !active {
+                tabs = tabs.push(divider(23., LINE));
+            }
+        }
+        tabs = tabs
+            .push(container(tool("Plus", 19, DIM, Msg::Plus, "新标签页", false)).padding([0, 4]));
+        let low = self.low();
+        let toggle = iced::widget::toggler(low)
+            .size(15)
+            .on_toggle(|v| Msg::Switch(Toggle::Low, v))
+            .style(move |theme, s| {
+                let mut style = iced::widget::toggler::default(theme, s);
+                style.background = if low { BLUE } else { color!(0x92a6bd) }.into();
+                style.foreground = WHITE.into();
+                style.padding_ratio = 0.115;
+                style
+            });
+        let mut bar = row![
+            container(tool(
+                "FolderOpen",
+                21,
+                BLUE,
+                Msg::Panel(Panel::Servers),
+                "服务器列表",
+                false
+            ))
+            .padding([0, 5]),
+            container(
+                scrollable(tabs)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::new().width(2).scroller_width(2)
+                    ))
+                    .width(Fill)
+                    .height(39)
+                    .id("tabs")
+            )
+            .width(Fill)
+            .padding(Padding::new(0.).top(5)),
+            new_button(false),
+            container(divider(17., color!(0xcedcea))).padding([0, 5]),
+            button(text("低负载").size(13))
+                .on_press(Msg::Switch(Toggle::Low, !low))
+                .padding([4, 1])
+                .style(|_, s| panel_style(s, Color::TRANSPARENT, DIM)),
+            toggle
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+        if !low && !self.full && (self.current().is_some() || !self.profiles.is_empty()) {
+            bar = bar.push(space().width(2)).push(tool(
+                "PanelLeft",
+                16,
+                DIM,
+                Msg::Switch(Toggle::Sidebar, !self.left),
+                "切换系统监控",
+                false,
             ));
             if self.current().is_some() && !self.dock {
-                bar = bar.push(flat("底栏", Msg::Switch(Toggle::Bottom, true)));
+                bar = bar.push(tool(
+                    "PanelBottom",
+                    16,
+                    DIM,
+                    Msg::Switch(Toggle::Bottom, true),
+                    "显示底栏",
+                    false,
+                ));
             }
         }
         if self.current().is_some() && !self.bottom_visible() {
-            bar = bar.push(flat("传输", Msg::Panel(Panel::Transfers)));
+            bar = bar.push(tool(
+                "ArrowRightLeft",
+                16,
+                DIM,
+                Msg::Panel(Panel::Transfers),
+                "传输",
+                false,
+            ));
         }
-        bar = bar.push(flat("设置", Msg::Prefs));
-        container(bar)
-            .padding([5, 9])
-            .height(47)
-            .width(Fill)
-            .center_y(47)
-            .style(|_| bg(BAR))
-            .into()
+        bar = bar.push(tool("Settings", 17, DIM, Msg::Prefs, "设置", false));
+        column![
+            container(bar)
+                .padding([0, 9])
+                .height(43)
+                .width(Fill)
+                .style(|_| container::Style::default()
+                    .background(wash(color!(0xf3f7fb), color!(0xe9f0f7)))),
+            rule(color!(0xcad8e7))
+        ]
+        .height(44)
+        .into()
     }
 
     fn home(&self) -> El<'_> {
         if self.profiles.is_empty() {
-            let mark = container(text(">_").font(Font::MONOSPACE).size(32).color(WHITE))
-                .center(68)
-                .style(|_| bg(BLUE).border(Border::default().rounded(15)));
-            return container(
-                column![
-                    mark,
-                    text("欢迎来到 ReefSSH").size(26).font(bold()).color(INK),
-                    primary("＋ 新建连接", Msg::New)
-                ]
-                .spacing(22)
-                .align_x(Alignment::Center),
-            )
-            .center(Fill)
-            .into();
+            let art = column![
+                super::icons::mark(),
+                text("欢迎来到 ReefSSH")
+                    .size(29)
+                    .font(bold())
+                    .color(color!(0x15315a)),
+                space().height(2),
+                new_button(true)
+            ]
+            .spacing(14)
+            .align_x(Alignment::Center);
+            return container(art)
+                .center(Fill)
+                .padding(Padding::new(0.).bottom(self.size.height * 0.06))
+                .style(|_| {
+                    container::Style::default().background(
+                        wash(WHITE, WHITE)
+                            .add_stop(0.45, color!(0xeaf5ff))
+                            .add_stop(0.76, color!(0xf8fbff)),
+                    )
+                })
+                .into();
         }
-        let heading = row![
-            text("　服务器名称").width(Length::FillPortion(4)),
-            text("IP 地址或域名").width(Length::FillPortion(4)),
-            text("使用账号").width(Length::FillPortion(3)),
-            space().width(22)
-        ];
-        let mut table = column![
-            container(heading)
-                .padding([11, 13])
-                .width(Fill)
-                .style(|_| bg(BAR).color(DIM))
+        let body_width = self.size.width
+            - if self.left_visible() {
+                self.side_width() + 4.
+            } else {
+                0.
+            };
+        let narrow = body_width < 843.;
+        let gutter = if narrow { 12. } else { 18. };
+        let title = |s: &'static str, ratio| {
+            container(
+                text(s)
+                    .size(13)
+                    .color(color!(0x536981))
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(Length::FillPortion(ratio))
+            .padding([0., gutter])
+            .center_y(36)
+            .clip(true)
+        };
+        let head = row![
+            title("服务器名称", 38),
+            divider(36., LINE),
+            title("IP 地址或域名", 36),
+            divider(36., LINE),
+            title("使用账号", 26)
         ];
         let mut list = column![];
         for (i, p) in self.profiles.iter().enumerate() {
@@ -473,50 +800,113 @@ impl App {
             } else {
                 format!("{}:{}", p.host, p.port)
             };
-            let content = row![
-                text(format!("▤   {}", label(p)))
-                    .width(Length::FillPortion(4))
+            let user = container(
+                text(p.user.as_str())
+                    .size(14)
                     .wrapping(text::Wrapping::None),
-                text(ip)
-                    .font(Font::MONOSPACE)
-                    .width(Length::FillPortion(4))
-                    .wrapping(text::Wrapping::None),
-                text(&p.user)
-                    .width(Length::FillPortion(3))
-                    .wrapping(text::Wrapping::None),
-                text("›").width(22).color(BLUE).size(20)
-            ]
-            .align_y(Alignment::Center)
+            )
+            .width(Fill)
             .clip(true);
+            let name = container(text(label(p)).size(14).wrapping(text::Wrapping::None))
+                .width(Fill)
+                .clip(true);
+            let line = row![
+                container(
+                    row![icon("Server", 17, color!(0x397acc)), name]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                )
+                .width(Length::FillPortion(38))
+                .padding([0., gutter]),
+                space().width(1),
+                container(
+                    text(ip)
+                        .font(Font::MONOSPACE)
+                        .size(13)
+                        .wrapping(text::Wrapping::None)
+                )
+                .width(Length::FillPortion(36))
+                .padding([0., gutter])
+                .clip(true),
+                space().width(1),
+                container(
+                    row![user, icon("ChevronRight", 15, color!(0x7b94b0))]
+                        .align_y(Alignment::Center)
+                        .spacing(5)
+                )
+                .width(Length::FillPortion(26))
+                .padding([0., gutter])
+            ]
+            .align_y(Alignment::Center);
+            if i > 0 {
+                list = list.push(rule(color!(0xe8eef5)));
+            }
             list = list.push(
                 mouse_area(
-                    button(content)
+                    button(container(line).width(Fill).center_y(45))
                         .width(Fill)
+                        .padding(0)
                         .on_press(Msg::Quick(i))
-                        .padding([11, 13])
                         .style(move |_, s| {
-                            panel_style(s, if i % 2 == 0 { WHITE } else { color!(0xf9fbfe) }, INK)
+                            let mut style = panel_style(
+                                s,
+                                if i % 2 == 0 { WHITE } else { color!(0xfbfdff) },
+                                INK,
+                            );
+                            style.border = Border::default();
+                            style
                         }),
                 )
                 .on_right_press(Msg::Panel(Panel::Profile(i))),
             );
         }
-        table = table.push(scrollable(list).height(Length::Shrink));
+        let table = column![
+            container(head)
+                .width(Fill)
+                .style(|_| container::Style::default()
+                    .background(wash(color!(0xf7faff), color!(0xeef4fa)))
+                    .border(Border::default().rounded(iced::border::top(5)))),
+            rule(LINE),
+            scrollable(list).height(Length::Shrink)
+        ];
         let body = column![
-            text("Linux 服务器").size(21).font(bold()),
+            row![
+                icon("Server", 22, BLUE),
+                text("Linux 服务器").size(19).font(bold()).color(INK)
+            ]
+            .align_y(Alignment::Center)
+            .spacing(9),
             container(table)
+                .padding(1)
                 .width(Fill)
                 .clip(true)
-                .style(|_| bg(WHITE).border(Border::default().rounded(6).width(1).color(LINE)))
+                .style(|_| container::Style {
+                    border: edge(LINE, 6.),
+                    shadow: lift(2., 7., 0.064),
+                    ..bg(WHITE)
+                })
         ]
-        .spacing(16);
-        container(container(body).max_width(940).width(Fill))
+        .spacing(15);
+        let width = (body_width * if narrow { 0.90 } else { 0.80 }).min(960.);
+        container(container(body).width(width))
             .width(Fill)
             .height(Fill)
             .align_x(Alignment::Center)
-            .padding(Padding::new(32.).top((self.size.height * 0.13).clamp(30., 165.)))
+            .padding(
+                Padding::new(0.)
+                    .top(
+                        (self.size.height - 44.)
+                            * if self.size.height < 690. { 0.10 } else { 0.15 },
+                    )
+                    .bottom(30),
+            )
+            .style(|_| {
+                container::Style::default()
+                    .background(wash(color!(0xf7faff), WHITE).add_stop(0.12, WHITE))
+            })
             .into()
     }
+
     fn command_bar<'a>(&'a self, s: &'a Session) -> El<'a> {
         let mut input = text_input("输入命令，回车执行", &s.line)
             .padding([6, 10])
@@ -540,41 +930,65 @@ impl App {
             input = input.on_input(Msg::Line).on_submit(Msg::Execute);
         }
         let controls = row![
-            text(">_").font(Font::MONOSPACE).color(color!(0x6ad7f3)),
+            icon("Terminal", 17, color!(0x6bd5ff)),
             mouse_area(input).on_press(Msg::FocusLine),
-            terminal_button("↵", Msg::Execute),
-            terminal_button("历史", Msg::Panel(Panel::History)),
-            terminal_button("复制", Msg::Copy),
-            terminal_button("粘贴", Msg::Paste),
-            terminal_button("查找", Msg::Panel(Panel::Search)),
-            terminal_button("↓", Msg::Bottom),
-            terminal_button(
-                if self.full { "退出" } else { "专注" },
+            terminal_tool("CornerDownLeft", "执行命令", Msg::Execute),
+            container(divider(16., color!(0x3d5468))).padding([0, 5]),
+            button(
+                row![icon("History", 16, color!(0xd9eafa)), text("历史").size(13)]
+                    .spacing(5)
+                    .align_y(Alignment::Center)
+            )
+            .padding([5, 6])
+            .on_press(Msg::Panel(Panel::History))
+            .style(|_, s| button::Style {
+                text_color: color!(0xe1edfa),
+                border: Border::default().rounded(4),
+                ..button::Style::default().with_background(
+                    if matches!(s, button::Status::Hovered | button::Status::Pressed) {
+                        color!(0x294d6b)
+                    } else {
+                        Color::TRANSPARENT
+                    }
+                )
+            }),
+            terminal_tool("Copy", "复制选中内容", Msg::Copy),
+            terminal_tool("ClipboardPaste", "粘贴", Msg::Paste),
+            terminal_tool("Search", "查找", Msg::Panel(Panel::Search)),
+            terminal_tool("ArrowDownToLine", "滚动到底部", Msg::Bottom),
+            terminal_tool(
+                if self.full { "Minimize" } else { "Maximize" },
+                "专注模式  F11",
                 Msg::Switch(Toggle::Full, !self.full)
             )
         ]
         .align_y(Alignment::Center)
         .spacing(2);
+        let w = self.size.width
+            - if self.left_visible() {
+                self.side_width() + 4.
+            } else {
+                0.
+            };
         container(
             container(controls)
-                .padding([4, 10])
+                .padding(Padding::new(4.).left(12.).right(7.))
                 .width(Fill)
-                .max_width(1140)
-                .style(|_| {
-                    bg(color!(0x081c2d)).border(
-                        Border::default()
-                            .rounded(7)
-                            .width(1)
-                            .color(color!(0x304f64)),
-                    )
+                .max_width((w * 0.84).clamp(560., 1130.))
+                .style(|_| container::Style {
+                    border: edge(color!(0x36526b), 7.),
+                    shadow: lift(3., 9., 0.26),
+                    ..container::Style::default()
+                        .background(wash(color!(0x0e2539), color!(0x0a1d2e)))
                 }),
         )
         .center_x(Fill)
         .into()
     }
+
     fn desk<'a>(&'a self, s: &'a Session) -> El<'a> {
         let id = self.active;
-        let mut tabs = row![].spacing(2);
+        let mut tabs = row![];
         let base = [
             ("files", "文件"),
             ("commands", "命令"),
@@ -587,38 +1001,87 @@ impl App {
             .chain(self.plugins.tabs())
         {
             let active = key == s.pane;
-            tabs = tabs.push(
-                flat(name, Msg::Pane(key))
-                    .padding([7, 14])
-                    .style(move |_, state| {
-                        panel_style(
-                            state,
-                            if active { WHITE } else { Color::TRANSPARENT },
-                            if active { BLUE } else { DIM },
-                        )
-                    }),
-            );
+            let glyph = match key.as_str() {
+                "files" => "Folder",
+                "commands" => "SquareTerminal",
+                "processes" => "Activity",
+                "network" => "Network",
+                _ => "LayoutGrid",
+            };
+            let tone = if active { BLUE } else { color!(0x516985) };
+            let label = row![
+                icon(glyph, 16, tone),
+                text(name)
+                    .size(13)
+                    .font(if active { bold() } else { ui_font() })
+                    .wrapping(text::Wrapping::None)
+            ]
+            .align_y(Alignment::Center)
+            .spacing(7);
+            let cap = container(space())
+                .width(Fill)
+                .height(2)
+                .style(move |_| bg(if active { BLUE } else { Color::TRANSPARENT }));
+            let body =
+                column![cap, container(label).center_y(33).padding([0, 17])].width(Length::Shrink);
+            tabs =
+                tabs.push(button(body).padding(0).on_press(Msg::Pane(key)).style(
+                    move |_, state| button::Style {
+                        text_color: tone,
+                        ..button::Style::default().with_background(match state {
+                            _ if active => WHITE,
+                            button::Status::Hovered => color!(0xe2efff),
+                            button::Status::Pressed => color!(0xd1e5ff),
+                            _ => Color::TRANSPARENT,
+                        })
+                    },
+                ))
+                .push(divider(35., LINE));
         }
         let top = row![
             scrollable(tabs)
+                .height(35)
                 .width(Fill)
                 .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::new().width(3).scroller_width(3)
+                    scrollable::Scrollbar::new().width(2).scroller_width(2)
                 )),
-            flat("传输", Msg::Panel(Panel::Transfers)),
-            tooltip(
-                flat("＋", Msg::Panel(Panel::Plugins)),
-                text("添加组件"),
-                tooltip::Position::Top
+            tool(
+                "ArrowRightLeft",
+                16,
+                DIM,
+                Msg::Panel(Panel::Transfers),
+                "传输",
+                true
             ),
-            flat(
+            tool(
+                "Plus",
+                17,
+                BLUE,
+                Msg::Panel(Panel::Plugins),
+                "添加组件",
+                true
+            ),
+            tool(
+                "ChevronsUpDown",
+                15,
+                DIM,
+                Msg::Switch(Toggle::Expand, !self.expanded),
                 if self.expanded { "还原" } else { "展开" },
-                Msg::Switch(Toggle::Expand, !self.expanded)
+                true
             ),
-            flat("收起", Msg::Switch(Toggle::Bottom, false))
+            tool(
+                "ChevronDown",
+                15,
+                DIM,
+                Msg::Switch(Toggle::Bottom, false),
+                "收起底栏",
+                true
+            ),
+            space().width(4)
         ]
         .align_y(Alignment::Center)
-        .spacing(3);
+        .spacing(1);
+
         let content = match s.pane.as_str() {
             "commands" => s.commands.view().map(move |m| Msg::Commands(id, m)),
             "processes" | "network" => s
@@ -632,9 +1095,11 @@ impl App {
         };
         column![
             container(top)
-                .padding([3, 7])
                 .width(Fill)
-                .style(|_| bg(BAR)),
+                .height(35)
+                .style(|_| container::Style::default()
+                    .background(wash(color!(0xf6f9fc), color!(0xeef3f9)))),
+            rule(LINE),
             container(content).width(Fill).height(Fill).clip(true)
         ]
         .width(Fill)
@@ -643,19 +1108,30 @@ impl App {
     }
     fn status_bar<'a>(&'a self, s: &'a Session) -> El<'a> {
         let (cols, rows) = s.term.size();
+        let connected = s.phase == Phase::Ready;
+        let tone = if connected { BLUE } else { DIM };
         let mut status = row![
-            text(format!(
-                "{}@{}   ·   {}",
-                s.profile.user,
-                s.profile.host,
-                s.status()
-            ))
+            icon(if connected { "LockKeyhole" } else { "Unplug" }, 13, tone),
+            container(
+                text(format!("{}@{}", s.profile.user, s.profile.host))
+                    .wrapping(text::Wrapping::None)
+                    .size(12)
+                    .color(tone)
+            )
+            .max_width((self.size.width * 0.235).clamp(120., 380.))
+            .clip(true),
+            divider(12., color!(0xc8d6e6)),
+            text(if connected && s.pane == "files" && self.bottom_visible() {
+                format!("{} 个项目", s.files.item_count())
+            } else {
+                s.status().to_string()
+            })
             .size(12)
-            .color(BLUE),
+            .color(DIM),
             space::horizontal()
         ]
-        .spacing(12)
-        .align_y(Alignment::Center);
+        .align_y(Alignment::Center)
+        .spacing(8);
         if self.low() {
             status = status.push(text(&s.light).size(12));
         }
@@ -663,17 +1139,23 @@ impl App {
         if !progress.is_empty() {
             status = status.push(flat(progress, Msg::Panel(Panel::Transfers)).padding(1))
         }
-        status = status.push(
-            text(format!("{cols} × {rows}     UTF-8     SSH 2"))
-                .size(12)
-                .color(DIM),
-        );
-        container(status)
-            .padding([1, 12])
-            .center_y(24)
-            .width(Fill)
-            .style(|_| bg(BAR))
-            .into()
+        status = status
+            .push(text(format!("{cols} × {rows}")).size(12).color(DIM))
+            .push(divider(12., LINE))
+            .push(text("UTF-8").size(12).color(DIM))
+            .push(divider(12., LINE))
+            .push(text("SSH 2").size(12).color(DIM));
+        column![
+            rule(color!(0xcbd9e9)),
+            container(status)
+                .padding([0, 12])
+                .center_y(23)
+                .width(Fill)
+                .style(|_| container::Style::default()
+                    .background(wash(color!(0xf8fbfe), color!(0xf1f6fb))))
+        ]
+        .height(24)
+        .into()
     }
 
     fn panel_view(&self, panel: Panel) -> Option<El<'_>> {
@@ -694,6 +1176,7 @@ impl App {
                         .contains(&q)
             }) {
                 let line = row![
+                    icon("Server", 16, BLUE),
                     column![
                         text(label_text(label(p), 22)).font(bold()),
                         text(label_text(&p.host, 31)).size(12).color(DIM)
@@ -718,14 +1201,15 @@ impl App {
                 row![
                     text("服务器列表").font(bold()).size(16),
                     space::horizontal(),
-                    flat("＋", Msg::New)
+                    tool("Plus", 17, BLUE, Msg::New, "新建连接", false)
                 ]
                 .align_y(Alignment::Center),
                 text_input("搜索名称、地址或账号", &self.filter)
+                    .style(input_style)
                     .id("filter")
                     .on_input(Msg::Filter)
                     .padding(7),
-                scrollable(hosts).height(Length::Shrink)
+                scrollable(hosts).height(Length::Shrink).style(rails)
             ]
             .spacing(7);
             return Some(
@@ -780,7 +1264,12 @@ impl App {
         };
         let free = (self.size.height - y - 56.).max(114.);
         let (inner, width) = match panel {
-            Panel::Transfers => (s.transfers.view().map(move |m| Msg::Transfers(id, m)), 410.),
+            Panel::Transfers => (
+                s.transfers
+                    .view(label(&s.profile))
+                    .map(move |m| Msg::Transfers(id, m)),
+                410.,
+            ),
             Panel::Plugins => (
                 container(self.plugins.picker().map(move |m| Msg::Plugin(id, m)))
                     .style(card)
@@ -795,12 +1284,13 @@ impl App {
                 container(
                     row![
                         text_input("查找终端内容", &s.search)
+                            .style(input_style)
                             .id("find")
                             .on_input(Msg::Search)
                             .on_submit(Msg::Find(false)),
                         flat("上一个", Msg::Find(true)),
                         flat("下一个", Msg::Find(false)),
-                        flat("×", Msg::HidePanel)
+                        tool("X", 15, DIM, Msg::HidePanel, "关闭", true)
                     ]
                     .align_y(Alignment::Center)
                     .spacing(3),
@@ -833,6 +1323,7 @@ impl App {
             column![
                 text(label).size(13).color(DIM),
                 text_input("", &l.secret)
+                    .style(input_style)
                     .id("secret")
                     .secure(true)
                     .on_input(|s| Msg::Field(Field::Secret, s))
@@ -850,6 +1341,7 @@ impl App {
                         column![
                             text("主机地址").size(13).color(DIM),
                             text_input("IP 地址或域名", &l.host)
+                                .style(input_style)
                                 .id("host")
                                 .padding(8)
                                 .on_input(|s| Msg::Field(Field::Host, s))
@@ -914,11 +1406,21 @@ impl App {
                         .spacing(11),
                         text("下载目录").size(13).color(DIM),
                         row![
-                            text(self.init["downloadPath"].as_str().unwrap_or("默认目录"))
-                                .size(13)
-                                .width(Fill),
-                            flat("选择目录", Msg::Browse("chooseDownloads")),
-                            flat("恢复默认", Msg::Browse("resetDownloads"))
+                            container(
+                                row![
+                                    icon("Folder", 15, DIM),
+                                    text(self.init["downloadPath"].as_str().unwrap_or("默认目录"))
+                                        .size(13)
+                                        .color(INK)
+                                ]
+                                .align_y(Alignment::Center)
+                                .spacing(6)
+                            )
+                            .width(Fill)
+                            .padding(7)
+                            .style(|_| bg(BAR).border(edge(LINE, 4.))),
+                            flat("选择目录", Msg::Browse("chooseDownloads")).style(secondary_style),
+                            flat("恢复默认", Msg::Browse("resetDownloads")).style(secondary_style)
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
@@ -1038,32 +1540,69 @@ impl App {
             }
             Prompt::Flush(e) => ("无法确认保存结果", "仍然退出", text(e).into()),
         };
-        let mut form = column![
-            row![
-                text(title.to_owned()).font(bold()).size(19),
-                space::horizontal(),
-                flat("×", Msg::Cancel)
-            ]
-            .align_y(Alignment::Center),
-            content
+        let glyph = match p {
+            Prompt::Prefs => "Settings",
+            Prompt::Login => {
+                if l.previous.is_some() {
+                    "SquarePen"
+                } else {
+                    "PlugZap"
+                }
+            }
+            Prompt::Trust(..) => "ShieldCheck",
+            Prompt::Password(..) => "KeyRound",
+            Prompt::Paste(..) => "ClipboardPaste",
+            _ => "CircleAlert",
+        };
+        let heading = row![
+            icon(glyph, 18, BLUE),
+            text(title.to_owned()).font(bold()).size(16).color(INK),
+            space::horizontal(),
+            tool("X", 16, DIM, Msg::Cancel, "关闭", false)
         ]
-        .spacing(17);
+        .align_y(Alignment::Center)
+        .spacing(8);
+        let cancel = button(container(text("取消").size(13)).center_x(58))
+            .padding([8, 11])
+            .on_press(Msg::Cancel)
+            .style(|_, s| button::Style {
+                border: edge(color!(0xcad9eb), 5.),
+                shadow: lift(1., 2., 0.055),
+                ..panel_style(s, WHITE, DIM)
+            });
+        let footer = row![space::horizontal(), cancel, primary(action, Msg::Submit)]
+            .spacing(10)
+            .align_y(Alignment::Center);
+        let mut main = column![content].spacing(12);
         if !self.error.is_empty() {
-            form = form.push(text(&self.error).color(ERROR).size(13));
+            main = main.push(
+                row![
+                    icon("CircleAlert", 15, ERROR),
+                    text(&self.error).color(ERROR).size(13)
+                ]
+                .spacing(6),
+            );
         }
-        form = form.push(
-            row![
-                space::horizontal(),
-                flat("取消", Msg::Cancel),
-                primary(action, Msg::Submit)
-            ]
-            .spacing(14)
-            .align_y(Alignment::Center),
-        );
+        let form = column![
+            container(heading)
+                .padding(Padding::new(9.).left(20.).right(12.))
+                .width(Fill)
+                .style(|_| container::Style::default()
+                    .background(wash(color!(0xf9fbff), color!(0xf2f7fc)))
+                    .border(Border::default().rounded(iced::border::top(7)))),
+            rule(LINE),
+            container(main).padding([19, 21]).width(Fill),
+            rule(color!(0xe0e9f3)),
+            container(footer)
+                .width(Fill)
+                .padding([13, 21])
+                .style(|_| bg(color!(0xfbfdff))
+                    .border(Border::default().rounded(iced::border::bottom(7))))
+        ];
         container(scrollable(form).height(Length::Shrink))
-            .width(504)
+            .width(496)
             .max_height((self.size.height - 36.).max(180.))
-            .padding(22)
+            .padding(1)
             .style(card)
             .into()
     }

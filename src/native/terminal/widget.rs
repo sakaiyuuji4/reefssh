@@ -15,8 +15,8 @@ use iced::{
 };
 use std::time::{Duration, Instant};
 
-const LEFT: f32 = 14.0;
-const TOP: f32 = 10.0;
+const LEFT: f32 = 4.0;
+const TOP: f32 = 3.0;
 const BAR: f32 = 9.0;
 const BLINK: Duration = Duration::from_millis(600);
 const MENU_WIDTH: f32 = 126.0;
@@ -588,7 +588,11 @@ impl Screen<'_> {
         let content = t.renderable_content();
         let colors = content.colors;
         let base = resolve(colors, ansi::Color::Named(ansi::NamedColor::Background));
-        quad(r, grid.area, base);
+        // The shared terminal backdrop extends through the margins and command bar.
+        // Honour explicit ANSI background overrides from the remote application.
+        if colors[ansi::NamedColor::Background as usize].is_some() {
+            quad(r, grid.area, base);
+        }
         let selection = content.selection;
         let cursor_color = resolve(colors, ansi::Color::Named(ansi::NamedColor::Cursor));
         let mut cursor_shape = content.cursor.shape;

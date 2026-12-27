@@ -1,18 +1,24 @@
 use super::*;
+use crate::native::{
+    icons::icon,
+    view::{input_style, rail, rails},
+};
 use iced::{
     Alignment, Border, Color, Fill, Font, Rectangle, Renderer, Size, Theme, color, mouse,
     widget::{
-        button, canvas, column, container, mouse_area, opaque, pin, responsive, row, scrollable,
-        space, stack, text, text_input, tooltip,
+        button, canvas, column, container, hover, mouse_area, opaque, pin, responsive, row,
+        scrollable, space, stack, text, text_input, tooltip,
     },
 };
 
-const INK: Color = color!(0x274563);
-const DIM: Color = color!(0x869bb3);
-const BLUE: Color = color!(0x0867cc);
-const BG: Color = color!(0xf4f8fc);
-const EDGE: Color = color!(0xd8e3ee);
-const ACTIVE: Color = color!(0xe3f0ff);
+const INK: Color = color!(0x20334a);
+const DIM: Color = color!(0x677d99);
+const BLUE: Color = color!(0x126cda);
+const TOOL: Color = color!(0x445b73);
+const TREE: Color = color!(0xfbfcfe);
+const EDGE: Color = color!(0xd5e1ed);
+const ACTIVE: Color = color!(0xdeedff);
+const PAD: f32 = 10.;
 
 // Capture the menu anchor only on right press. Motion over a large directory
 // should not result in a stream of application updates.
@@ -74,38 +80,70 @@ fn flat(_: &Theme, status: button::Status) -> button::Style {
     style
 }
 
-fn tile(label: &'static str, msg: Option<Msg>) -> Element<'static, Msg> {
-    button(text(label).size(14))
-        .padding([5, 7])
+fn tool(
+    symbol: &'static str,
+    title: &'static str,
+    color: Color,
+    show_label: bool,
+    msg: Option<Msg>,
+) -> Element<'static, Msg> {
+    let tint = if msg.is_some() {
+        color
+    } else {
+        color!(0xa5b4c4)
+    };
+    let mut content = row![icon(symbol, 16, tint)]
+        .spacing(5)
+        .align_y(Alignment::Center);
+    if show_label {
+        content = content.push(text(title).size(13).wrapping(text::Wrapping::None));
+    }
+    let control = button(content)
+        .padding([5, 6])
         .style(flat)
-        .on_press_maybe(msg)
+        .on_press_maybe(msg);
+    if show_label {
+        return control.into();
+    }
+    tooltip(control, text(title).size(12), tooltip::Position::Top)
+        .gap(4)
+        .style(container::rounded_box)
         .into()
 }
 
-fn glyph(folder: bool, link: bool) -> Element<'static, Msg> {
-    if folder {
-        let lip = container(space().width(7).height(3)).style(|_| {
+fn folder() -> Element<'static, Msg> {
+    let part = |w: u32, h: u32, fill: Color, radius: u8| {
+        container(space().width(w).height(h)).style(move |_| {
             container::Style::default()
-                .background(color!(0xeaa229))
-                .border(Border::default().rounded(1))
-        });
-        let base = container(space().width(16).height(10)).style(|_| {
-            container::Style::default()
-                .background(color!(0xfabd45))
-                .border(Border::default().rounded(2))
-        });
-        column![lip, base].width(18).into()
-    } else {
-        text(if link { "↗" } else { "▤" })
-            .size(15)
-            .width(18)
-            .color(if link {
-                color!(0x009779)
-            } else {
-                color!(0x4786bd)
-            })
-            .into()
+                .background(fill)
+                .border(Border::default().rounded(radius))
+        })
+    };
+    stack![
+        column![
+            part(8, 3, color!(0xe99c24), 1),
+            part(17, 10, color!(0xe99c24), 2)
+        ],
+        pin(part(17, 10, color!(0xffc451), 2)).y(4.)
+    ]
+    .width(18)
+    .height(14)
+    .into()
+}
+
+fn glyph(item: &Entry) -> Element<'static, Msg> {
+    if item.dir {
+        return folder();
     }
+    let (symbol, tint) = match item.kind() {
+        "符号链接" => ("FileSymlink", color!(0x009779)),
+        "压缩文件" => ("FileArchive", color!(0x9763c7)),
+        "配置文件" => ("FileCog", color!(0x607fa3)),
+        "脚本文件" => ("FileTerminal", color!(0x008777)),
+        "文本文件" => ("FileText", color!(0x4786bd)),
+        _ => ("File", color!(0x8195ac)),
+    };
+    icon(symbol, 17, tint)
 }
 
 fn clip(value: String, w: f32, mono: bool) -> Element<'static, Msg> {
@@ -113,7 +151,44 @@ fn clip(value: String, w: f32, mono: bool) -> Element<'static, Msg> {
     if mono {
         label = label.font(Font::MONOSPACE);
     }
-    container(label).width(w).clip(true).padding([0, 6]).into()
+    container(label)
+        .width(w)
+        .clip(true)
+        .padding([0., PAD])
+        .into()
+}
+
+fn horizontal_rule() -> Element<'static, Msg> {
+    container(space().width(Fill).height(1))
+        .style(|_| container::Style::default().background(EDGE))
+        .into()
+}
+
+fn field_frame(_: &Theme) -> container::Style {
+    container::Style {
+        border: Border::default()
+            .rounded(4)
+            .width(1)
+            .color(color!(0xcfd9e4)),
+        shadow: iced::Shadow {
+            color: INK.scale_alpha(0.04),
+            offset: iced::Vector::new(0., 1.),
+            blur_radius: 2.,
+        },
+        ..container::Style::default().background(Color::WHITE)
+    }
+}
+
+fn inside_field(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        border: Border::default(),
+        background: if matches!(status, text_input::Status::Focused { .. }) {
+            color!(0xf3f8ff).into()
+        } else {
+            Color::WHITE.into()
+        },
+        ..input_style(theme, status)
+    }
 }
 
 // Keep a path component once per row. A deep path may prefix thousands of
@@ -225,33 +300,47 @@ impl Files {
         alternate: bool,
     ) -> Element<'a, Msg> {
         let target = self.press.is_some() && item.dir && self.hover.as_ref() == Some(&item.path);
+        let tree = item.tree;
         let style = move |_: &Theme| {
-            container::Style::default()
+            let mut style = container::Style::default()
                 .background(if target {
-                    color!(0xcceadf)
+                    color!(0xddecff)
                 } else if chosen {
                     ACTIVE
+                } else if tree {
+                    TREE
                 } else if alternate {
-                    color!(0xf8fafc)
+                    color!(0xf8fafd)
                 } else {
                     Color::WHITE
                 })
-                .color(if chosen { BLUE } else { INK })
+                .color(if chosen { BLUE } else { INK });
+            if target || (chosen && !tree) {
+                style.border = Border::default().width(1).color(if target {
+                    color!(0x458cef)
+                } else {
+                    color!(0xb3d6fa)
+                });
+            }
+            style
         };
-        let mut area = mouse_area(
+        let surface = hover(
             container(content)
                 .width(Fill)
                 .center_y(ROW)
                 .clip(true)
                 .style(style),
-        )
-        .on_press(Msg::Press(item.clone()))
-        .on_release(Msg::Release(item.clone()))
-        .interaction(if self.press.is_some() {
-            mouse::Interaction::Grabbing
-        } else {
-            mouse::Interaction::Pointer
-        });
+            container(space().width(Fill).height(Fill))
+                .style(|_| container::Style::default().background(BLUE.scale_alpha(0.055))),
+        );
+        let mut area = mouse_area(surface)
+            .on_press(Msg::Press(item.clone()))
+            .on_release(Msg::Release(item.clone()))
+            .interaction(if self.press.is_some() {
+                mouse::Interaction::Grabbing
+            } else {
+                mouse::Interaction::Pointer
+            });
         if self.press.is_some() && item.dir {
             area = area
                 .on_enter(Msg::Hover(Some(item.path.clone())))
@@ -279,7 +368,7 @@ impl Files {
             .min(count.saturating_sub(1));
         let end = (first + (h / ROW).ceil() as usize + 24).min(count);
         let width = tree.width.max(w - 1.);
-        let mut rows = column![space().height(first as f32 * ROW)].width(width);
+        let mut rows = column![space().height(4. + first as f32 * ROW)].width(width);
         for i in first..end {
             let node = &tree.rows[i];
             let dir = tree.path(i);
@@ -294,42 +383,57 @@ impl Files {
             } else if node.loaded {
                 INK
             } else {
-                DIM
+                color!(0x8996a8)
             };
             let name = row![
-                glyph(true, false),
+                if dir == "/" {
+                    icon("HardDrive", 17, tint)
+                } else {
+                    folder()
+                },
                 text(label)
                     .size(13)
                     .wrapping(text::Wrapping::None)
                     .color(tint)
             ]
             .align_y(Alignment::Center)
-            .spacing(3);
+            .spacing(6);
             let arrow: Element<'_, Msg> = if node.arrow {
-                button(text(if node.open { "⌄" } else { "›" }).size(16))
-                    .padding([1, 4])
-                    .style(flat)
-                    .width(19)
-                    .on_press(Msg::Toggle(dir.clone()))
-                    .into()
+                button(icon(
+                    if node.open {
+                        "ChevronDown"
+                    } else {
+                        "ChevronRight"
+                    },
+                    13,
+                    color!(0x8292a6),
+                ))
+                .padding([5, 3])
+                .style(flat)
+                .width(19)
+                .on_press(Msg::Toggle(dir.clone()))
+                .into()
             } else {
                 space().width(19).into()
             };
             rows = rows.push(
-                row![
-                    space().width(2. + node.depth as f32 * 13.),
-                    arrow,
-                    self.row_area(Target::folder(dir), name.into(), current, false)
-                ]
-                .height(ROW)
-                .align_y(Alignment::Center),
+                self.row_area(
+                    Target::folder(dir),
+                    row![space().width(2. + node.depth as f32 * 13.), arrow, name,]
+                        .height(ROW)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    current,
+                    false,
+                ),
             );
         }
         rows = rows.push(space().height((count - end) as f32 * ROW));
         scrollable(rows)
+            .style(rails)
             .direction(scrollable::Direction::Both {
-                horizontal: Default::default(),
-                vertical: Default::default(),
+                horizontal: rail(),
+                vertical: rail(),
             })
             .on_scroll(|v| Msg::TreeScroll(v.absolute_offset().y))
             .width(w)
@@ -338,8 +442,12 @@ impl Files {
     }
 
     fn list_view(&self, width: f32, h: f32) -> Element<'_, Msg> {
-        let width = width.max(745.);
-        let sizes = [width - 563., 89., 83., 164., 116., 111.];
+        let width = width.max(704.);
+        let sizes = if width < 835. {
+            [width - 551., 85., 79., 164., 108., 115.]
+        } else {
+            [width - 592., 96., 96., 164., 116., 120.]
+        };
         let mut header = row![].align_y(Alignment::Center).height(ROW);
         for (i, title) in [
             "文件名",
@@ -353,24 +461,47 @@ impl Files {
         .enumerate()
         {
             let active = self.sort == i;
-            let arrow = if !active {
-                ""
-            } else if self.desc {
-                " ↓"
-            } else {
-                " ↑"
-            };
-            header = header.push(
-                button(text(format!("{title}{arrow}")).size(13).color(if active {
-                    BLUE
-                } else {
-                    INK
-                }))
-                .width(sizes[i])
-                .style(flat)
-                .padding([4, 6])
-                .on_press(Msg::Sort(i)),
-            );
+            let mut title = row![text(*title).size(13).wrapping(text::Wrapping::None)]
+                .align_y(Alignment::Center)
+                .spacing(4);
+            if active {
+                title = title.push(icon(
+                    if self.desc { "ArrowDown" } else { "ArrowUp" },
+                    13,
+                    BLUE,
+                ));
+            }
+            header = header
+                .push(
+                    button(container(title).center_y(ROW))
+                        .width(sizes[i] - 1.)
+                        .style(move |_, state| {
+                            let over =
+                                matches!(state, button::Status::Hovered | button::Status::Pressed);
+                            let fill = if over {
+                                ACTIVE
+                            } else if active {
+                                color!(0xeaf3ff)
+                            } else {
+                                color!(0xf4f7fa)
+                            };
+                            button::Style {
+                                background: Some(fill.into()),
+                                text_color: if active || over {
+                                    BLUE
+                                } else {
+                                    color!(0x50657d)
+                                },
+                                ..Default::default()
+                            }
+                        })
+                        .padding([0., PAD])
+                        .on_press(Msg::Sort(i)),
+                )
+                .push(
+                    container(space().width(1).height(ROW))
+                        .style(|_| container::Style::default().background(color!(0xdde4ee))),
+                );
         }
         let count = self.order.len();
         let first = ((self.offset / ROW) as usize)
@@ -390,6 +521,7 @@ impl Files {
                 cells = cells.push(
                     text_input("文件名", name)
                         .id(NAME)
+                        .style(input_style)
                         .padding([2, 5])
                         .size(13)
                         .width(sizes[0])
@@ -400,11 +532,11 @@ impl Files {
                 let name = display(&item.name);
                 let label = container(
                     row![
-                        glyph(item.dir, item.link),
+                        glyph(item),
                         text(name.clone()).wrapping(text::Wrapping::None).size(13)
                     ]
-                    .spacing(4)
-                    .padding([0, 6])
+                    .spacing(6)
+                    .padding([0., PAD])
                     .align_y(Alignment::Center),
                 )
                 .width(sizes[0])
@@ -452,6 +584,8 @@ impl Files {
         let list = mouse_area(
             container(
                 scrollable(rows)
+                    .style(rails)
+                    .direction(scrollable::Direction::Vertical(rail()))
                     .height(Fill)
                     .width(width)
                     .id(LIST)
@@ -463,14 +597,12 @@ impl Files {
         .on_press(Msg::Reset)
         .on_release(Msg::Release(blank))
         .on_right_press(Msg::BlankContext);
-        let grid = column![
-            container(header).style(|_| container::Style::default().background(color!(0xeaf1f9))),
-            list
-        ]
-        .height(Fill)
-        .width(width);
+        let grid = column![header, horizontal_rule(), list]
+            .height(Fill)
+            .width(width);
         scrollable(grid)
-            .horizontal()
+            .style(rails)
+            .direction(scrollable::Direction::Horizontal(rail()))
             .width(Fill)
             .height(Fill)
             .into()
@@ -481,46 +613,61 @@ impl Files {
         let single = count <= 1 && !self.blank_context;
         let mut menu = column![].spacing(1);
         let mut lines = 0;
-        for (label, action, visible) in [
-            ("打开", "open", single),
-            ("预览", "preview", single && !ctx.dir && !ctx.link),
-            ("刷新", "refresh", true),
-            ("复制路径", "copy", true),
+        for (label, symbol, action, visible) in [
+            (
+                "打开",
+                if ctx.dir { "FolderOpen" } else { "FileText" },
+                "open",
+                single,
+            ),
+            ("预览", "Eye", "preview", single && !ctx.dir && !ctx.link),
+            ("刷新", "RefreshCw", "refresh", true),
+            ("复制路径", "Copy", "copy", true),
             (
                 "下载到本机",
+                "Download",
                 "download",
                 !self.blank_context && ctx.path != "/",
             ),
-            ("新建文件夹", "mkdir", true),
-            ("新建文件", "createFile", true),
-            ("重命名", "rename", single && ctx.path != "/"),
-            ("文件权限", "permissions", single && ctx.path != "/"),
+            ("新建文件夹", "FolderPlus", "mkdir", true),
+            ("新建文件", "File", "createFile", true),
+            ("重命名", "Pencil", "rename", single && ctx.path != "/"),
+            (
+                "文件权限",
+                "LockKeyhole",
+                "permissions",
+                single && ctx.path != "/",
+            ),
         ] {
             if visible {
                 menu = menu.push(
-                    button(text(label).size(13))
-                        .padding([3, 10])
-                        .height(24)
-                        .width(Fill)
-                        .style(flat)
-                        .on_press(Msg::Action(action)),
+                    button(
+                        row![icon(symbol, 15, DIM), text(label).size(13)]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                    )
+                    .padding([3, 10])
+                    .height(26)
+                    .width(Fill)
+                    .style(flat)
+                    .on_press(Msg::Action(action)),
                 );
                 lines += 1;
             }
         }
-        let h = (lines as f32 * 25. + 10.).min(height);
+        let h = (lines as f32 * 27. + 10.).min(height);
         let card = container(scrollable(menu).height(Fill))
             .padding(5)
             .width(158)
             .height(h)
-            .style(|_| {
-                container::Style::default()
-                    .background(Color::WHITE)
-                    .border(Border {
-                        width: 1.,
-                        color: EDGE,
-                        radius: 6.into(),
-                    })
+            .style(|_| container::Style {
+                border: Border::default().rounded(6).width(1).color(EDGE),
+                shadow: iced::Shadow {
+                    color: INK.scale_alpha(0.15),
+                    offset: iced::Vector::new(0., 3.),
+                    blur_radius: 11.,
+                },
+                ..container::Style::default().background(Color::WHITE)
             });
         let x = self.pointer.x.min((width - 160.).max(0.));
         let y = self.pointer.y.min((height - h).max(0.));
@@ -530,77 +677,247 @@ impl Files {
         stack![backdrop, pin(opaque(card)).x(x).y(y)].into()
     }
 
-    fn layout(&self, size: Size) -> Element<'_, Msg> {
-        let live = !self.disconnected && !self.path.is_empty();
-        let active = live && self.pending.is_none();
-        let mut toolbar = row![
-            tile("←", (live && self.pos > 0).then_some(Msg::History(-1))),
-            tile(
-                "→",
-                (live && self.pos + 1 < self.history.len()).then_some(Msg::History(1))
-            ),
-            tile(
-                "↑",
-                (live && self.path != "/").then(|| Msg::Navigate(parent(&self.path).into()))
-            ),
-            tile("主页", live.then(|| Msg::Navigate(".".into()))),
-            text_input("绝对路径", &self.address)
+    fn address_bar(&self, width: f32) -> Element<'_, Msg> {
+        if self.editing_path || self.path.is_empty() {
+            return text_input("绝对路径", &self.address)
                 .id(ADDRESS)
                 .on_input(Msg::Address)
                 .on_submit(Msg::Go)
+                .style(inside_field)
                 .size(13)
-                .padding([5, 7])
-                .width(Fill),
-            tile(
-                "刷新",
-                (!self.disconnected).then(|| Msg::Navigate(if live {
-                    self.path.clone()
+                .padding([4, 5])
+                .width(Fill)
+                .into();
+        }
+        let mut parts = Vec::new();
+        let mut end = self.path.trim_end_matches('/');
+        let mut budget = (width - 53.).max(28.);
+        // Fit complete trailing segments. Keep the actual path for navigation
+        // even when the displayed folder name has to be shortened.
+        while let Some((parent, segment)) = end.rsplit_once('/') {
+            let span = segment
+                .chars()
+                .map(|c| if c.is_ascii() { 7.5 } else { 14. })
+                .sum::<f32>()
+                + 15.;
+            if !parts.is_empty() && span + 14. > budget {
+                break;
+            }
+            let w = span.min(budget);
+            parts.push((end, segment, w));
+            budget -= w + 14.;
+            end = parent;
+            if budget < 28. || parts.len() == 12 {
+                break;
+            }
+        }
+        let mut crumbs = row![
+            button(text("/").size(13))
+                .padding([3, 7])
+                .style(flat)
+                .on_press(if self.path == "/" {
+                    Msg::EditPath
                 } else {
-                    ".".into()
-                }))
-            ),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(3)
-        .padding([4, 5]);
-        if active {
-            toolbar = toolbar.push(
-                iced::widget::pick_list(["文件夹", "文件"], None::<&'static str>, |label| {
-                    Msg::Create(if label == "文件夹" {
-                        "mkdir"
-                    } else {
-                        "createFile"
-                    })
+                    Msg::Navigate("/".into())
                 })
-                .placeholder("新建")
-                .width(75)
-                .padding([5, 6])
-                .text_size(13),
+        ]
+        .align_y(Alignment::Center);
+        if !end.is_empty() {
+            crumbs = crumbs.push(
+                button(text("…").size(12).color(DIM))
+                    .style(flat)
+                    .padding([2, 1])
+                    .on_press(Msg::EditPath),
             );
         }
-        toolbar = toolbar
-            .push(tile("上传", live.then_some(Msg::Action("upload"))))
-            .push(tile(
-                "传文件夹",
-                live.then_some(Msg::Action("uploadFolder")),
-            ))
-            .push(tile(
-                "下载",
-                (live && !self.selected.is_empty()).then_some(Msg::Action("download")),
-            ));
-        if size.width > 720. {
-            toolbar = toolbar.push(tile("下载目录", Some(Msg::Action("openDownloads"))));
+        for (target, name, w) in parts.into_iter().rev() {
+            let item = container(text(name).size(13).wrapping(text::Wrapping::None))
+                .width(w)
+                .clip(true)
+                .padding([0, 6])
+                .center_y(23);
+            let action = if target == self.path {
+                Msg::EditPath
+            } else {
+                Msg::Navigate(target.into())
+            };
+            crumbs = crumbs
+                .push(icon("ChevronRight", 12, color!(0x8aa1bb)))
+                .push(button(item).style(flat).padding(0).on_press(action));
         }
-        toolbar = toolbar.push(
-            text_input("筛选文件", &self.filter)
-                .on_input(Msg::Filter)
-                .size(13)
-                .padding([5, 7])
-                .width(if size.width < 780. { 90 } else { 141 }),
-        );
-        let tree_width = (size.width * 0.2).clamp(118., 218.);
+        crumbs
+            .push(
+                mouse_area(space().width(Fill).height(24))
+                    .on_press(Msg::EditPath)
+                    .interaction(mouse::Interaction::Text),
+            )
+            .width(Fill)
+            .clip(true)
+            .into()
+    }
+
+    fn layout(&self, size: Size) -> Element<'_, Msg> {
+        let live = !self.disconnected && !self.path.is_empty();
+        let active = live && self.pending.is_none();
+        let narrow = size.width < 510.;
+        let labels = size.width >= 680.;
+        let gap = if size.width < 680. { 1 } else { 3 };
+        let address = container(responsive(|sz| self.address_bar(sz.width)))
+            .width(Fill)
+            .height(26);
+        let reload = (!self.disconnected)
+            .then(|| Msg::Navigate(if live { self.path.clone() } else { ".".into() }));
+        let path_box = container(
+            row![
+                space().width(5),
+                icon("HardDrive", 16, DIM),
+                address,
+                tool(
+                    if self.editing_path {
+                        "Check"
+                    } else {
+                        "ChevronDown"
+                    },
+                    if self.editing_path {
+                        "前往"
+                    } else {
+                        "编辑路径  Alt+D"
+                    },
+                    DIM,
+                    false,
+                    live.then_some(if self.editing_path {
+                        Msg::Go
+                    } else {
+                        Msg::EditPath
+                    })
+                ),
+                tool("RefreshCw", "刷新  F5", TOOL, false, reload),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .center_y(28)
+        .padding([0, 2])
+        .width(Fill)
+        .style(field_frame);
+        let nav = row![
+            tool(
+                "ArrowLeft",
+                "后退",
+                TOOL,
+                false,
+                (live && self.pos > 0).then_some(Msg::History(-1))
+            ),
+            tool(
+                "ArrowRight",
+                "前进",
+                TOOL,
+                false,
+                (live && self.pos + 1 < self.history.len()).then_some(Msg::History(1))
+            ),
+            tool(
+                "ArrowUp",
+                "上一级",
+                TOOL,
+                false,
+                (live && self.path != "/").then(|| Msg::Navigate(parent(&self.path).into()))
+            ),
+            tool(
+                "House",
+                "主目录",
+                TOOL,
+                false,
+                live.then(|| Msg::Navigate(".".into()))
+            ),
+            path_box,
+        ]
+        .align_y(Alignment::Center)
+        .spacing(gap)
+        .width(Fill);
+        let filter = container(
+            row![
+                icon("Search", 14, color!(0x869ab1)),
+                text_input("筛选文件", &self.filter)
+                    .on_input(Msg::Filter)
+                    .style(inside_field)
+                    .size(13)
+                    .padding([4, 5])
+                    .width(Fill)
+            ]
+            .align_y(Alignment::Center),
+        )
+        .center_y(28)
+        .padding([0, 7])
+        .width(if narrow {
+            iced::Length::Fill
+        } else {
+            iced::Length::Fixed((size.width * 0.16).clamp(98., 182.))
+        })
+        .style(field_frame);
+        let tools = row![
+            tool(
+                "FolderPlus",
+                "新建文件夹",
+                BLUE,
+                false,
+                active.then_some(Msg::Create("mkdir"))
+            ),
+            tool(
+                "File",
+                "新建文件",
+                BLUE,
+                false,
+                active.then_some(Msg::Create("createFile"))
+            ),
+            container(space().width(1).height(16))
+                .style(|_| container::Style::default().background(EDGE)),
+            tool(
+                "Upload",
+                "上传",
+                BLUE,
+                labels,
+                live.then_some(Msg::Action("upload"))
+            ),
+            tool(
+                "HardDriveUpload",
+                "上传文件夹",
+                BLUE,
+                false,
+                live.then_some(Msg::Action("uploadFolder"))
+            ),
+            tool(
+                "Download",
+                "下载",
+                BLUE,
+                labels,
+                (live && !self.selected.is_empty()).then_some(Msg::Action("download"))
+            ),
+            tool(
+                "FolderOpen",
+                "打开下载目录",
+                TOOL,
+                false,
+                Some(Msg::Action("openDownloads"))
+            ),
+            filter
+        ]
+        .align_y(Alignment::Center)
+        .spacing(gap);
+        let toolbar: Element<'_, Msg> = if narrow {
+            column![nav, tools.width(Fill)]
+                .spacing(4)
+                .padding([5, 6])
+                .into()
+        } else {
+            row![nav, tools]
+                .align_y(Alignment::Center)
+                .spacing(5)
+                .padding([6, 8])
+                .into()
+        };
+        let tree_width = (size.width * 0.2).clamp(if narrow { 106. } else { 136. }, 215.);
         let body = row![
-            self.tree_view(tree_width, size.height),
+            container(self.tree_view(tree_width, size.height))
+                .style(|_| container::Style::default().background(TREE)),
             container(space().width(1).height(Fill))
                 .style(|_| container::Style::default().background(EDGE)),
             self.list_view(size.width - tree_width - 1., size.height)
@@ -609,7 +926,8 @@ impl Files {
         let mut explorer = column![
             container(toolbar)
                 .width(Fill)
-                .style(|_| container::Style::default().background(BG)),
+                .style(|_| container::Style::default().background(color!(0xf9fbfd))),
+            horizontal_rule(),
             body
         ]
         .height(Fill);

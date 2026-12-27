@@ -1,5 +1,6 @@
 mod commands;
 mod files;
+mod icons;
 mod monitor;
 mod plugins;
 mod terminal;
@@ -450,7 +451,10 @@ impl App {
         self.dock && !self.low() && !self.full
     }
     fn left_visible(&self) -> bool {
-        self.left && !self.low() && !self.full
+        self.left
+            && !self.low()
+            && !self.full
+            && (self.current().is_some() || !self.profiles.is_empty())
     }
     fn side_width(&self) -> f32 {
         self.sidebar.min((self.size.width - 620.).max(224.))
@@ -495,6 +499,7 @@ impl App {
         let id = self.next();
         self.pages.push(id);
         self.activate(id);
+        self.tasks.push(operation::snap_to_end("tabs"));
     }
     fn open(&mut self, p: Profile, secret: String, quick: bool, remember: bool) {
         self.checking = None;
@@ -512,6 +517,9 @@ impl App {
         let (cols, rows) = s.term.size();
         self.sessions.insert(id, s);
         self.activate(id);
+        if self.pages.last() == Some(&id) {
+            self.tasks.push(operation::snap_to_end("tabs"));
+        }
         let mut cmd = json!({"op":"connect","profile":p,"quick":quick,"rememberPassword":remember,"cols":cols,"rows":rows,
             "monitor":if self.left_visible(){"summary"}else{"background"},"interval":number(&self.init["options"],"interval",2,1,30)});
         cmd["password"] = Value::String(secret);
@@ -1206,6 +1214,20 @@ impl App {
                 }
                 if modifiers.alt() && c == "d" && !self.low() {
                     self.pane("files".into());
+                    if let Some(s) = self.sessions.get_mut(&id) {
+                        let out = s.files.update(files::Msg::EditPath);
+                        self.dispatch(id, out);
+                    }
+                    return;
+                }
+                if k == Key::Named(Named::Escape)
+                    && !self.term_focus
+                    && self.bottom_visible()
+                    && let Some(s) = self.sessions.get_mut(&id)
+                    && s.pane == "files"
+                    && s.files.cancel_path()
+                {
+                    return;
                 }
                 if chord && c == "f" {
                     return self.toggle_panel(Panel::Search);
