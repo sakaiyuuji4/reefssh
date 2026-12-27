@@ -55,6 +55,20 @@ impl Request {
         }
         false
     }
+
+    fn stop_pending(&self, rx: &mut mpsc::Receiver<Value>, emit: &Emit) -> bool {
+        loop {
+            match rx.try_recv() {
+                Ok(cmd) => {
+                    if self.stop(Some(cmd), emit) {
+                        return true;
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => return false,
+                Err(mpsc::error::TryRecvError::Disconnected) => return true,
+            }
+        }
+    }
 }
 
 fn check_size(size: u64) -> Result<()> {
@@ -398,13 +412,10 @@ async fn watch(
     let mut misses = 0;
     loop {
         tokio::select! {
+            biased;
             cmd = rx.recv() => {
                 if req.stop(cmd, emit) {
-                    draft.keep = true;
-                    if let Some(clean) = draft.clean {
-                        draft.keep = !draft.matches(clean,remote_hash).await.unwrap_or(false);
-                    }
-                    return Ok(());
+                    break;
                 }
                 continue;
             }
@@ -439,6 +450,11 @@ async fn watch(
             continue;
         };
         if hash != remote_hash {
+            // A stop may have arrived while snapshotting up to 256 MiB.
+            // Once an upload starts, wait for its commit outcome as usual.
+            if req.stop_pending(rx, emit) {
+                break;
+            }
             draft.keep = true;
             if !syncing {
                 emit(req.message("saving"));
@@ -475,6 +491,11 @@ async fn watch(
         draft.keep = false;
         previous = None;
     }
+    draft.keep = true;
+    if let Some(clean) = draft.clean {
+        draft.keep = !draft.matches(clean, remote_hash).await.unwrap_or(false);
+    }
+    Ok(())
 }
 
 async fn edit<F: Future<Output = Result<SftpSession>>>(
@@ -567,6 +588,24 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_queued_during_snapshot_only_applies_to_the_matching_edit() {
+        let req = Request {
+            path: "/file".into(),
+            token: 2,
+        };
+        let emit: Emit = std::sync::Arc::new(|_| {});
+        let (tx, mut rx) = mpsc::channel(4);
+        let stop = |token| json!({"op":"externalStop","path":"/file","token":token});
+        tx.try_send(stop(1)).unwrap();
+        assert!(!req.stop_pending(&mut rx, &emit));
+        tx.try_send(stop(1)).unwrap();
+        tx.try_send(stop(2)).unwrap();
+        assert!(req.stop_pending(&mut rx, &emit));
+        drop(tx);
+        assert!(req.stop_pending(&mut rx, &emit));
+    }
 
     #[tokio::test]
     async fn preserves_split_utf8_bom_and_original_line_endings() -> Result<()> {

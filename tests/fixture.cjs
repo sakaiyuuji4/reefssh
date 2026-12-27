@@ -602,9 +602,9 @@ function editServer(ch) {
       if (old.data.length !== spec.size || hash(old.data.subarray(spec.offset, end)) !== spec.expected) return finish('C');
       const data = Buffer.concat([old.data.subarray(0,spec.offset), delta.data, old.data.subarray(end)]);
       proposed = { ...old, data, mtime: now() };
-      if (saveFault === 'heartbeat') {
+      if (saveFault === 'heartbeat' || saveFault === 'hold-prepare') {
         const timer = setInterval(() => ch.write('.'), 250);
-        setTimeout(() => { clearInterval(timer); ch.write('P'); }, 2100);
+        if (saveFault === 'heartbeat') setTimeout(() => { clearInterval(timer); ch.write('P'); }, 2100);
         ch.once('close', () => clearInterval(timer));
       } else if (saveFault === 'slow') setTimeout(() => ch.write('P'), 220);
       else ch.write('P');

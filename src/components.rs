@@ -698,14 +698,11 @@ pub fn response(buf: &[u8]) -> Result<Vec<Value>> {
                 .collect::<String>()
         );
     }
-    let items = response["items"].take();
-    ensure!(
-        items
-            .as_array()
-            .is_some_and(|list| list.iter().all(Value::is_object)),
-        tr("插件返回格式错误", "Invalid plugin response format")
-    );
-    Ok(serde_json::from_value(items)?)
+    // Move the parsed rows out without deserializing the entire payload again.
+    match response["items"].take() {
+        Value::Array(items) if items.iter().all(Value::is_object) => Ok(items),
+        _ => bail!(tr("插件返回格式错误", "Invalid plugin response format")),
+    }
 }
 
 #[cfg(test)]
@@ -924,6 +921,8 @@ mod tests {
             assert!(!identifier(invalid));
         }
         assert!(response(b"banner\n{\"ok\":true,\"items\":[{\"a\":1}]}\n").is_ok());
+        assert!(response(br#"{"ok":true,"items":[{},null]}"#).is_err());
+        assert!(response(br#"{"ok":true,"items":{}}"#).is_err());
         assert!(response(b"{\"ok\":false,\"text\":\"no\"}").is_err());
     }
 }

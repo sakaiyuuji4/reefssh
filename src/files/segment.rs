@@ -223,12 +223,34 @@ const COMMITTING: u8 = 2;
 const DONE: u8 = 3;
 struct Control {
     state: AtomicU8,
+    canceled: tokio::sync::Notify,
     path: String,
     token: u64,
     report: bool,
     emit: Emit,
 }
 impl Control {
+    fn cancel(&self) {
+        if self
+            .state
+            .compare_exchange(PREPARING, CANCELED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            // One waiter. Keep a permit if it has not started waiting yet.
+            self.canceled.notify_one();
+        }
+    }
+
+    async fn wait_prepared(&self, stream: &mut (impl AsyncRead + Unpin)) -> Result<()> {
+        // Heartbeats can keep a remote build alive for minutes. Only the
+        // preparation wait is interruptible, never the commit acknowledgement.
+        tokio::select! {
+            biased;
+            _ = self.canceled.notified() => self.check(),
+            result = reply(stream, b"P") => result.map(|_| ()),
+        }
+    }
+
     fn check(&self) -> Result<()> {
         ensure!(
             self.state.load(Ordering::Acquire) != CANCELED,
@@ -261,12 +283,7 @@ impl Edits {
                 && active.token == token
                 && active.path == path
             {
-                let _ = active.state.compare_exchange(
-                    PREPARING,
-                    CANCELED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
+                active.cancel();
             }
             return;
         }
@@ -282,6 +299,7 @@ impl Edits {
         }
         let ctl = Arc::new(Control {
             state: AtomicU8::new(PREPARING),
+            canceled: tokio::sync::Notify::new(),
             path: path.to_owned(),
             token,
             emit: emit.clone(),
@@ -459,15 +477,6 @@ async fn reply(stream: &mut (impl AsyncRead + Unpin), expected: &[u8]) -> Result
     bail!(tr("保存超时", "Save timed out."))
 }
 
-fn digest_text(hash: &Hash) -> String {
-    use std::fmt::Write;
-    let mut text = String::with_capacity(64);
-    for byte in hash {
-        write!(text, "{byte:02x}").unwrap();
-    }
-    text
-}
-
 struct Save<'a> {
     session: &'a Session,
     sftp: &'a SftpSession,
@@ -602,7 +611,7 @@ impl Save<'_> {
         let attrs = self.attrs;
         let size = attrs.size.context(conflict())?;
         let request = format!(
-            "{}\n{} {size} {} {} {:o} {} {} {} {len} {} {}\n",
+            "{}\n{} {size} {} {} {:o} {} {} {} {len} {:x} {:x}\n",
             self.path,
             self.stem,
             attrs.uid.context(conflict())?,
@@ -611,11 +620,15 @@ impl Save<'_> {
             attrs.mtime.context(conflict())?,
             self.edit.offset,
             self.edit.removed,
-            digest_text(&self.edit.expected),
-            digest_text(&hash)
+            sha2::digest::Output::<Sha256>::from(self.edit.expected),
+            sha2::digest::Output::<Sha256>::from(hash)
         );
         io(stream.write_all(request.as_bytes())).await?;
-        reply(&mut stream, b"P").await?;
+        if let Some(ctl) = self.ctl {
+            ctl.wait_prepared(&mut stream).await?;
+        } else {
+            reply(&mut stream, b"P").await?;
+        }
         ensure!(
             unchanged(attrs, &regular(self.sftp, self.path).await?),
             conflict()
@@ -728,6 +741,32 @@ async fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancel_interrupts_a_live_build_but_never_a_commit() {
+        let ctl = Control {
+            state: AtomicU8::new(PREPARING),
+            canceled: tokio::sync::Notify::new(),
+            path: "/file".into(),
+            token: 1,
+            report: false,
+            emit: Arc::new(|_| {}),
+        };
+        let (mut client, mut server) = tokio::io::duplex(8);
+        server.write_all(b".").await.unwrap();
+        let waiting = ctl.wait_prepared(&mut client);
+        tokio::pin!(waiting);
+        assert!(iced::futures::poll!(&mut waiting).is_pending());
+        ctl.cancel();
+        assert!(matches!(
+            iced::futures::poll!(&mut waiting),
+            std::task::Poll::Ready(Err(_))
+        ));
+
+        ctl.state.store(COMMITTING, Ordering::Release);
+        ctl.cancel();
+        assert_eq!(ctl.state.load(Ordering::Acquire), COMMITTING);
+    }
 
     #[test]
     fn edited_lines_have_to_match_the_loaded_bytes_and_exact_offsets() {

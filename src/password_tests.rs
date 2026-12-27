@@ -102,6 +102,7 @@ enum Observation {
 struct LoginServer {
     current: Arc<AtomicUsize>,
     requires_factor: Arc<AtomicBool>,
+    disconnect_once: Arc<AtomicBool>,
     passwords: Arc<[String; 2]>,
     events: mpsc::UnboundedSender<Observation>,
 }
@@ -118,6 +119,9 @@ impl server::Handler for LoginServer {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if self.disconnect_once.swap(false, Ordering::SeqCst) {
+            return Err(russh::Error::Disconnect);
+        }
         let supplied = self.passwords.iter().position(|p| p == password);
         let accepted = user == "tester" && supplied == Some(self.current.load(Ordering::SeqCst));
         // Never include a password in test messages, including failures.
@@ -191,9 +195,11 @@ async fn remembered_password_reconnects_recovers_and_can_be_forgotten() {
     };
     let current = Arc::new(AtomicUsize::new(0));
     let requires_factor = Arc::new(AtomicBool::new(false));
+    let disconnect_once = Arc::new(AtomicBool::new(false));
     let mut listener_handler = LoginServer {
         current: current.clone(),
         requires_factor: requires_factor.clone(),
+        disconnect_once: disconnect_once.clone(),
         passwords: secrets.clone(),
         events: tx.clone(),
     };
@@ -252,6 +258,16 @@ async fn remembered_password_reconnects_recovers_and_can_be_forgotten() {
     assert_eq!(events.attempts, [(Some(0), true)]);
 
     let quick = |id| json!({"op":"connect","id":id,"profile":profile,"quick":true});
+    // Losing the connection before the authentication reply must not clear a
+    // good password or request another one on a dead connection.
+    let before = saved();
+    disconnect_once.store(true, Ordering::SeqCst);
+    send(quick(10));
+    events.expect("closed").await;
+    assert!(!disconnect_once.load(Ordering::SeqCst));
+    assert!(saved() == before);
+    check_disk();
+
     send(quick(2));
     events.expect("closed").await;
     assert_eq!(events.attempts, [(Some(0), true), (Some(0), true)]);

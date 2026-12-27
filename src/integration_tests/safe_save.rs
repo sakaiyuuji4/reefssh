@@ -3,7 +3,9 @@ use super::*;
 #[tokio::test]
 #[ignore = "requires Node and ssh2 in .build"]
 async fn cancel_before_publish_keeps_the_file_and_browser_available() {
-    let mut h = with_fault("slow").await;
+    // The server keeps the channel alive but never signals that it is
+    // ready to commit. Cancellation must wake the client independently.
+    let mut h = with_fault("hold-prepare").await;
     h.event("files").await;
     let original = h.fixture("edit-snapshot").await;
     let page = h
@@ -106,6 +108,62 @@ async fn unsupported_replacement_offers_an_explicit_private_copy_without_overwri
         assert_eq!(disk["writes"], json!([]));
         assert_eq!(disk["names"].as_array().unwrap().len(), 2);
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build"]
+async fn block_saves_preserve_exact_source_and_reject_stale_or_invalid_changes() {
+    let mut h = with_fault("").await;
+    let before = h.fixture("edit-snapshot").await;
+    let original = before["text"].as_str().unwrap();
+    let source = original.replacen("行 2\r\n", "改动\n", 1);
+    let token = crate::files::version(EDIT_FILE, original.as_bytes());
+    let mut cmd = json!({"op":"save","path":EDIT_FILE,"blockEdit":41,
+        "token":token,"text":source});
+    let saved = h.request(cmd.clone(), "saved").await;
+    assert_eq!(saved["blockEdit"], 41);
+    assert_eq!(
+        saved["token"],
+        crate::files::version(EDIT_FILE, source.as_bytes())
+    );
+    assert_eq!(h.fixture("edit-snapshot").await["text"], source);
+
+    cmd["blockEdit"] = json!(42);
+    cmd["text"] = json!(original);
+    let conflict = h.request(cmd.clone(), "fileError").await;
+    assert_eq!(conflict["blockEdit"], 42);
+    assert_eq!(conflict["token"], token);
+    cmd["token"] = saved["token"].clone();
+    cmd["text"] = json!("bad\0text");
+    let invalid = h.request(cmd, "fileError").await;
+    assert_eq!(invalid["blockEdit"], 42);
+    assert_eq!(invalid["binary"], true);
+    assert_eq!(h.fixture("edit-snapshot").await["text"], source);
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build"]
+async fn block_copy_uses_the_link_path_for_its_version_only() {
+    let mut h = with_fault("sftp-only").await;
+    let path = "/tmp/editor-link";
+    let text = "server {\r\n    listen 80;\n}\r\n";
+    let token = crate::files::version(path, b"base\n");
+    let mut cmd = json!({"op":"save","path":path,"token":token,"text":text,
+        "asCopy":true,"blockEdit":u64::MAX});
+    let copy = h.request(cmd.clone(), "savedCopy").await;
+    assert_eq!(copy["blockEdit"], u64::MAX);
+    assert_eq!(copy["token"], token);
+    assert_eq!(copy["path"], path);
+    let disk = h.fixture("edit-copy").await;
+    assert_eq!(disk["path"], copy["copyPath"]);
+    assert_eq!(disk["text"], text);
+    assert_eq!(disk["mode"], 0o100600);
+
+    // The standard whole-document editor still binds to the real path.
+    cmd.as_object_mut().unwrap().remove("blockEdit");
+    let error = h.request(cmd, "fileError").await;
+    assert!(error.get("blockEdit").is_none());
+    assert_eq!(error["token"], token);
 }
 
 #[tokio::test]

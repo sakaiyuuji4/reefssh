@@ -348,11 +348,115 @@ impl SftpSession {
 mod tests {
     use super::*;
     use crate::{
-        protocol::{Packet, Version},
+        protocol::{Data, ExtendedReply, Handle, Packet, Version},
         utils::read_packet,
     };
     use bytes::Bytes;
     use tokio::io::{duplex, DuplexStream};
+
+    async fn receive(server: &mut DuplexStream) -> Packet {
+        let mut frame = read_packet(server, 1024).await.unwrap();
+        Packet::try_from(&mut frame).unwrap()
+    }
+
+    async fn respond(server: &mut DuplexStream, packet: Packet) {
+        server
+            .write_all(&Bytes::try_from(packet).unwrap())
+            .await
+            .unwrap();
+    }
+
+    async fn limited_file(packet: u64, write: u64) -> (File, DuplexStream) {
+        let (client, mut server) = duplex(1024);
+        let (_, file) = tokio::join!(
+            async {
+                assert!(matches!(receive(&mut server).await, Packet::Init(_)));
+                let mut version = Version::new();
+                version
+                    .extensions
+                    .insert(extensions::LIMITS.into(), "1".into());
+                respond(&mut server, Packet::Version(version)).await;
+                let Packet::Extended(request) = receive(&mut server).await else {
+                    panic!("expected limits request");
+                };
+                assert_eq!(request.request, extensions::LIMITS);
+                let reply = ExtendedReply {
+                    id: request.id,
+                    data: [packet, 3, write, 0]
+                        .into_iter()
+                        .flat_map(u64::to_be_bytes)
+                        .collect(),
+                };
+                respond(&mut server, Packet::ExtendedReply(reply)).await;
+                let Packet::Open(open) = receive(&mut server).await else {
+                    panic!("expected open");
+                };
+                let handle = Handle {
+                    id: open.id,
+                    handle: vec![0, 255, 0, 1],
+                };
+                respond(&mut server, Packet::Handle(handle)).await;
+            },
+            async {
+                let session = SftpSession::new(client).await.unwrap();
+                session
+                    .open_with_flags("f", OpenFlags::READ | OpenFlags::WRITE)
+                    .await
+                    .unwrap()
+            }
+        );
+        (file, server)
+    }
+
+    #[tokio::test]
+    async fn sequential_writes_fit_the_entire_frame_and_server_write_limit() {
+        // 64 bytes minus frame length, WRITE fields and a four-byte handle.
+        for (advertised, payload) in [(0, 35), (128, 35), (17, 17)] {
+            let (mut file, mut server) = limited_file(64, advertised).await;
+            assert_eq!(file.write_limit(), payload);
+            let data = [1; 70];
+            file.write_all(&data).await.unwrap();
+            for (index, chunk) in data.chunks(payload).enumerate() {
+                let Packet::Write(write) = receive(&mut server).await else {
+                    panic!("expected write");
+                };
+                assert_eq!(write.offset, (index * payload) as u64);
+                assert_eq!(write.data, chunk);
+                respond(
+                    &mut server,
+                    Packet::status(write.id, StatusCode::Ok, "", ""),
+                )
+                .await;
+            }
+            file.flush().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn sequential_write_rejects_a_packet_with_no_room_for_data() {
+        let (mut file, _server) = limited_file(29, 0).await;
+        assert_eq!(file.write(&[]).await.unwrap(), 0);
+        assert!(file.write(&[1]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sequential_read_checks_the_requested_length_even_with_a_larger_buffer() {
+        let (mut file, mut server) = limited_file(64, 0).await;
+        let mut buf = [0; 16];
+        let (result, ()) = tokio::join!(file.read(&mut buf), async {
+            let Packet::Read(read) = receive(&mut server).await else {
+                panic!("expected read");
+            };
+            assert_eq!(read.len, 3);
+            let reply = Data {
+                id: read.id,
+                data: vec![1; 4],
+            };
+            respond(&mut server, Packet::Data(reply)).await;
+        });
+        assert!(result.is_err());
+        assert_eq!(buf, [0; 16]);
+    }
 
     async fn negotiate(version: Option<&str>) -> (SftpSession, DuplexStream) {
         let (client, mut server) = duplex(1024);

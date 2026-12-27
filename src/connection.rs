@@ -583,17 +583,27 @@ impl Worker {
                         }
                         break;
                     }
-                    if matches!(
-                        auth,
-                        client::AuthResult::Failure {
-                            partial_success: true,
-                            ..
-                        }
-                    ) {
-                        bail!(tr(
-                            "密码已通过，服务器还要求其他认证方式",
-                            "Password accepted. The server requires another authentication method."
-                        ));
+                    if let client::AuthResult::Failure {
+                        partial_success,
+                        remaining_methods,
+                    } = auth
+                    {
+                        ensure!(
+                            !partial_success,
+                            tr(
+                                "密码已通过，服务器还要求其他认证方式",
+                                "Password accepted. The server requires another authentication method."
+                            )
+                        );
+                        // russh also returns an empty method list on transport loss.
+                        // A retry is impossible and the password may still be valid.
+                        ensure!(
+                            !remaining_methods.is_empty(),
+                            tr(
+                                "登录连接已中断或服务器未提供后续认证方式，请重新连接",
+                                "Disconnected or no authentication methods remain. Reconnect to try again."
+                            )
+                        );
                     }
                     if !from_store {
                         bail!(tr(

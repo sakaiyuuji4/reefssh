@@ -121,21 +121,23 @@ where
     }
 
     runtime::spawn(async move {
-        loop {
-            select! {
-                packet = rx.recv() => {
-                    let Some(data) = packet else { break; };
-                    if data.is_empty() {
-                        let _ = wr.shutdown().await;
-                        break;
-                    }
-
-                    if wr.write_all(&data[..]).await.is_err() {
-                        break;
-                    }
-                },
-                _ = wc.cancelled() => break,
+        // Reader failure must also interrupt a blocked write or shutdown.
+        // An ordinary queued close still drains all packets before it.
+        let write = async {
+            while let Some(data) = rx.recv().await {
+                if data.is_empty() {
+                    let _ = wr.shutdown().await;
+                    break;
+                }
+                if wr.write_all(&data).await.is_err() {
+                    break;
+                }
             }
+        };
+        select! {
+            biased;
+            _ = wc.cancelled() => {}
+            _ = write => {}
         }
 
         wc.cancel();
@@ -143,4 +145,45 @@ where
     });
 
     tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::{io::AsyncReadExt, time::timeout};
+
+    struct IgnoreReplies;
+
+    impl Handler for IgnoreReplies {
+        type Error = error::Error;
+    }
+
+    #[tokio::test]
+    async fn reader_eof_cancels_a_blocked_write() {
+        let (client, mut peer) = io::duplex(1);
+        let tx = run(client, IgnoreReplies);
+        tx.send(Bytes::from_static(b"abc")).unwrap();
+        // With only one byte of capacity, consuming 'a' proves the write
+        // started but cannot finish. Leave the peer's read half open.
+        assert_eq!(peer.read_u8().await.unwrap(), b'a');
+        peer.shutdown().await.unwrap();
+        timeout(Duration::from_secs(2), tx.closed())
+            .await
+            .expect("writer stayed blocked after the reader reached EOF");
+    }
+
+    #[tokio::test]
+    async fn queued_close_drains_prior_writes() {
+        let (client, mut peer) = io::duplex(1);
+        let tx = run(client, IgnoreReplies);
+        tx.send(Bytes::from_static(b"abc")).unwrap();
+        tx.send(Bytes::new()).unwrap();
+        let mut data = Vec::new();
+        timeout(Duration::from_secs(2), peer.read_to_end(&mut data))
+            .await
+            .expect("queued close did not shut down the stream")
+            .unwrap();
+        assert_eq!(data, b"abc");
+    }
 }

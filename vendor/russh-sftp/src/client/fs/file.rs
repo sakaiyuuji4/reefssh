@@ -26,7 +26,7 @@ const READ_OVERHEAD_LENGTH: u32 = 9;
 const WRITE_OVERHEAD_LENGTH: u32 = 21;
 
 struct FileState {
-    f_read: StateFn<Option<Vec<u8>>>,
+    f_read: StateFn<Vec<u8>>,
     f_seek: StateFn<u64>,
     f_flush: StateFn<()>,
     f_shutdown: StateFn<()>,
@@ -91,15 +91,30 @@ impl File {
     /// Read one bounded region without changing the sequential cursor.
     /// Short replies are valid. A zero-length reply indicates EOF.
     pub async fn read_at(&self, offset: u64, len: usize) -> SftpResult<Vec<u8>> {
-        let len = len.min(self.read_limit());
         if len == 0 {
             return Ok(Vec::new());
         }
-        match self
-            .session
-            .read(self.handle.as_slice(), offset, len as u32)
-            .await
-        {
+        Self::read_chunk(
+            &self.session,
+            self.handle.clone(),
+            offset,
+            len.min(self.read_limit()),
+        )
+        .await
+    }
+
+    async fn read_chunk(
+        session: &RawSftpSession,
+        handle: Vec<u8>,
+        offset: u64,
+        len: usize,
+    ) -> SftpResult<Vec<u8>> {
+        if len == 0 {
+            return Err(Error::Limited(
+                "packet limit leaves no room for data".into(),
+            ));
+        }
+        match session.read(handle, offset, len as u32).await {
             Ok(reply) if reply.data.len() <= len => Ok(reply.data),
             Ok(_) => Err(Error::UnexpectedBehavior(
                 "SFTP reply exceeds read request".into(),
@@ -216,6 +231,9 @@ impl AsyncRead for File {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let poll = Pin::new(match self.state.f_read.as_mut() {
             Some(f) => f,
             None => {
@@ -228,14 +246,9 @@ impl AsyncRead for File {
                 let len = usize::min(buf.remaining(), max_read_len);
 
                 self.state.f_read.get_or_insert(Box::pin(async move {
-                    let result = session.read(file_handle, offset, len as u32).await;
-                    match result {
-                        Ok(data) => Ok(Some(data.data)),
-                        Err(Error::Status(status)) if status.status_code == StatusCode::Eof => {
-                            Ok(None)
-                        }
-                        Err(e) => Err(io::Error::other(e.to_string())),
-                    }
+                    Self::read_chunk(&session, file_handle, offset, len)
+                        .await
+                        .map_err(io::Error::other)
                 }))
             }
         })
@@ -248,8 +261,7 @@ impl AsyncRead for File {
         match poll {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Ready(Ok(None)) => Poll::Ready(Ok(())),
-            Poll::Ready(Ok(Some(data))) => {
+            Poll::Ready(Ok(data)) => {
                 if data.len() > buf.remaining() {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -335,16 +347,15 @@ impl AsyncWrite for File {
             }
         }
 
-        let max_write_len = self
-            .features
-            .limits
-            .and_then(|l| l.write_len)
-            .unwrap_or_else(|| {
-                let overhead = WRITE_OVERHEAD_LENGTH + self.handle.len() as u32;
-                self.features.max_packet_len.saturating_sub(overhead) as u64
-            }) as usize;
-
-        let len = usize::min(buf.len(), max_write_len);
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let len = buf.len().min(self.write_limit());
+        if len == 0 {
+            return Poll::Ready(Err(io::Error::other(Error::Limited(
+                "packet limit leaves no room for data".into(),
+            ))));
+        }
         let data = buf[..len].to_vec();
         let handle = self.handle.clone();
         let offset = self.pos;

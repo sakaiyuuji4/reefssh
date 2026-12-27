@@ -153,7 +153,9 @@ fn validate_connection_key(key: &str) -> Result<()> {
     ))?;
     let number: u16 = port.parse().context(tr("端口无效", "Invalid port"))?;
     ensure!(
-        !user.contains(char::is_whitespace) && number.to_string() == port,
+        user.trim() == user
+            && !user.contains(['\u{2028}', '\u{2029}'])
+            && number.to_string() == port,
         tr("连接标识无效", "Invalid connection identifier")
     );
     Profile::validate_account(user, host, number)?;
@@ -679,6 +681,7 @@ mod tests {
     fn process_note_keys_only_identify_a_single_process() {
         for good in [
             json!(["dev@[host]:22", 1, 1, 0]),
+            json!(["Alice Smith@[host]:22", 1, 1, 0]),
             json!(["root@[2001:db8::1]:2222", 1700000000, 25, 0]),
         ] {
             validate_note_key(&good.to_string()).unwrap();
@@ -689,6 +692,9 @@ mod tests {
             json!(["dev@[host]:22", 1.25, 7, 3]),
             json!(["dev@[host]:22", 1, 7, 3, "cmd --arg"]),
             json!(["user@[host]:22 --arg", 1, 7, 3]),
+            json!(["dev @[host]:22", 1, 7, 3]),
+            json!(["Alice\nSmith@[host]:22", 1, 7, 3]),
+            json!(["Alice\u{2028}Smith@[host]:22", 1, 7, 3]),
             json!(["user@[host]:0", 1, 7, 3]),
             json!(["unrelated", 1, 7, 3]),
         ] {

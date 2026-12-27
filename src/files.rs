@@ -132,7 +132,7 @@ pub(crate) fn download_name(path: &str) -> String {
     }
 }
 
-fn version(path: &str, bytes: &[u8]) -> String {
+pub(crate) fn version(path: &str, bytes: &[u8]) -> String {
     let hash = Sha256::new()
         .chain_update(path.as_bytes())
         .chain_update([0])
@@ -325,10 +325,16 @@ async fn save(
     session: &crate::connection::Session,
     sftp: &SftpSession,
     path: &str,
-    text: &str,
-    token: &str,
-    as_copy: bool,
-) -> Result<String> {
+    cmd: &Value,
+) -> Result<Value> {
+    let text = field(cmd, "text")?;
+    let token = field(cmd, "token")?;
+    let as_copy = cmd["asCopy"] == true;
+    let block_edit = cmd.get("blockEdit");
+    ensure!(
+        block_edit.is_none_or(Value::is_u64),
+        tr("无效的分块编辑编号", "Invalid block edit ID.")
+    );
     ensure!(
         text.len() <= MAX_TEXT,
         tr(
@@ -347,14 +353,26 @@ async fn save(
     );
     let original = segment::read_document(&mut file, attrs.size).await?;
     timeout(SAVE_IDLE, file.close()).await??;
+    // A card was loaded by its configured path (possibly a sites-enabled
+    // symlink). Only the version key differs; publish to the verified target.
+    let version_path = if block_edit.is_some() { path } else { &real };
     ensure!(
-        version(&real, &original) == token && attrs.size == Some(original.len() as u64),
+        version(version_path, &original) == token && attrs.size == Some(original.len() as u64),
         tr(
             "远程文件已改变，未覆盖。请先复制编辑内容，重新打开文件后再合并",
             "The remote file changed and was not overwritten. Copy your edits, then reopen the file and merge your changes."
         )
     );
-    let data = edited_bytes(&original, text)?;
+    let normalized;
+    let data = if block_edit.is_some() {
+        // The card editor already spliced the complete source. Normalizing
+        // the entire file here would change unrelated lines and the BOM.
+        as_text(text.as_bytes())?;
+        text.as_bytes()
+    } else {
+        normalized = edited_bytes(&original, text)?;
+        normalized.as_slice()
+    };
     if as_copy || data != original {
         let expected = Sha256::digest(&original).into();
         ensure!(
@@ -364,17 +382,13 @@ async fn save(
                 "Save conflict. The file path changed."
             )
         );
-        if let segment::Published::Copy(copy) = segment::save_document(
-            session,
-            sftp,
-            &real,
-            &expected,
-            &mut data.as_slice(),
-            as_copy,
-        )
-        .await?
+        let mut source = data;
+        if let segment::Published::Copy(copy) =
+            segment::save_document(session, sftp, &real, &expected, &mut source, as_copy).await?
         {
-            return Ok(copy);
+            return Ok(
+                json!({"type":"savedCopy","op":"save","path":path,"token":token,"copyPath":copy}),
+            );
         }
     }
     let confirmed: Result<()> = async {
@@ -394,7 +408,7 @@ async fn save(
     }
     .await;
     confirmed.context(UnconfirmedSave)?;
-    Ok(version(&real, &data))
+    Ok(json!({"type":"saved","path":path,"token":version(version_path, data)}))
 }
 
 // Jobs carry a source path and a destination *directory*. Local upload
@@ -845,13 +859,18 @@ fn local_link(attrs: &std::fs::Metadata) -> bool {
 
 // A fresh directory is reserved before descending. Never merge with an
 // existing directory, even if it looks empty: it may be a junction or link.
-async fn create_download_dir(parent: &Path, name: &str) -> Result<PathBuf> {
+async fn create_download_dir(
+    parent: &Path,
+    name: &str,
+    paused: impl Fn() -> bool,
+) -> Result<PathBuf> {
     let clean = download_name(name);
     let mut builder = fs::DirBuilder::new();
     builder.recursive(false);
     #[cfg(unix)]
     builder.mode(0o700);
     for index in 0..=10_000 {
+        ensure!(!paused(), tr("已暂停", "Paused"));
         let target = if index == 0 {
             parent.join(&clean)
         } else {
@@ -1314,7 +1333,10 @@ impl Queue {
                     );
                     drop(names);
                     before_create().await?;
-                    let target = create_download_dir(dir, path).await?;
+                    // A large remote listing and its checkpoint can take a
+                    // while. Recheck the local parent before creating anything.
+                    job.validate_parent().await?;
+                    let target = create_download_dir(dir, path, &paused).await?;
                     bytes = 0;
                     for (index, child_job) in children.iter_mut().enumerate() {
                         // The directory now exists. Finish preparing its
@@ -1508,13 +1530,15 @@ pub(crate) async fn prepare(cmd: &Value) -> Result<Option<Queue>> {
                     "不可上传文件系统根目录",
                     "Cannot upload a file system root.",
                 ))?;
-                if cached_parent
-                    .as_ref()
-                    .is_none_or(|(previous, _)| previous != parent)
-                {
-                    cached_parent = Some((parent.to_owned(), fs::canonicalize(parent).await?));
-                }
-                let source = cached_parent.as_ref().unwrap().1.join(local_name(&local)?);
+                let canonical = match &cached_parent {
+                    Some((previous, canonical)) if previous == parent => canonical,
+                    _ => {
+                        &cached_parent
+                            .insert((parent.to_owned(), fs::canonicalize(parent).await?))
+                            .1
+                    }
+                };
+                let source = canonical.join(local_name(&local)?);
                 let selected = UploadSource::selection(&source, folders).await?;
                 queue.push_root(Job::Upload {
                     path: source,
@@ -1750,7 +1774,6 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
     reopen: impl Fn() -> F,
     session: &std::sync::Arc<crate::connection::Session>,
 ) {
-    let emit = |v| dispatch(v);
     let mut edits = segment::Edits::default();
     let mut preview_cursor = None;
     let mut cwd = String::from("/");
@@ -1768,6 +1791,14 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
             next = rx.recv().await;
             continue;
         }
+        let emit = |mut event: Value| {
+            if op == "save"
+                && let Some(id) = cmd["blockEdit"].as_u64()
+            {
+                event["blockEdit"] = id.into();
+            }
+            dispatch(event);
+        };
         let result: Result<()> = async {
             let path = field(&cmd, "path")?;
             ensure!(!path.contains('\0'), tr("无效的路径", "Invalid path"));
@@ -1820,15 +1851,7 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
                         }));
                     }
                 }
-                "save" => {
-                    let copy = cmd["asCopy"] == true;
-                    let result = save(session, sftp, path, field(&cmd, "text")?, field(&cmd, "token")?, copy).await?;
-                    if copy {
-                        emit(json!({"type":"savedCopy","op":"save","path":path,"token":cmd["token"],"copyPath":result}));
-                    } else {
-                        emit(json!({"type":"saved","path":path,"token":result}));
-                    }
-                }
+                "save" => emit(save(session, sftp, path, &cmd).await?),
                 "move" | "rename" => {
                     let destination = if op == "move" {
                         move_destination(path, field(&cmd, "target")?)?
@@ -2264,8 +2287,18 @@ mod tests {
         assert!(restored.check_size(MAX_DEPTH + 1, 1, 1).is_err());
         assert!(restored.check_size(1, MAX_ENTRIES, 1).is_err());
         assert!(restored.check_size(1, 1, MAX_PENDING_BYTES).is_err());
-        let one = create_download_dir(&root, "/tmp/report").await.unwrap();
-        let two = create_download_dir(&root, "/tmp/report").await.unwrap();
+        let one = create_download_dir(&root, "/tmp/report", || false)
+            .await
+            .unwrap();
+        let retried = std::cell::Cell::new(false);
+        assert!(
+            create_download_dir(&root, "/tmp/report", || retried.replace(true))
+                .await
+                .is_err()
+        );
+        let two = create_download_dir(&root, "/tmp/report", || false)
+            .await
+            .unwrap();
         assert_eq!(one, root.join("report"));
         assert_eq!(two, root.join("report (1)"));
         fs::remove_dir(one).await.unwrap();

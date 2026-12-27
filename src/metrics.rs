@@ -153,25 +153,42 @@ pub fn summary_script(network_only: bool) -> String {
 }
 
 fn secret_name(name: &str) -> bool {
-    let normalized = name.trim_start_matches('-').to_ascii_lowercase();
-    let normalized = normalized.replace(['_', '.'], "-");
+    // Inspect the last one or two components without allocating a normalized
+    // copy for every argument in every process.
+    let mut parts = name.rsplit(['-', '_', '.']);
+    let last = parts.next().unwrap_or_default();
+    if last.eq_ignore_ascii_case("key") {
+        return parts.next().is_some_and(|prefix| {
+            prefix.eq_ignore_ascii_case("api") || prefix.eq_ignore_ascii_case("access")
+        });
+    }
     [
         "password",
         "passwd",
         "token",
         "secret",
-        "api-key",
         "apikey",
-        "access-key",
         "passphrase",
         "authorization",
     ]
     .into_iter()
-    .any(|key| {
-        normalized
-            .strip_suffix(key)
-            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('-'))
-    })
+    .any(|key| last.eq_ignore_ascii_case(key))
+}
+
+fn secret_header(arg: &str) -> Option<&str> {
+    let (prefix, _) = arg.split_once(':')?;
+    let name = prefix
+        .strip_prefix("--header=")
+        .or_else(|| prefix.strip_prefix("--proxy-header="))
+        .or_else(|| prefix.strip_prefix("-H"))
+        .unwrap_or(prefix)
+        .trim();
+    (!name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && (secret_name(name) || name.eq_ignore_ascii_case("cookie")))
+    .then_some(prefix)
 }
 
 #[derive(Clone, Copy)]
@@ -226,63 +243,72 @@ fn display_command(raw: &str) -> Option<String> {
             _ => c,
         })
         .collect();
-    let mut result = Vec::new();
+    let mut value = String::with_capacity(clean.len());
     let mut mask_next = false;
     let mut client = None;
     // Real /proc command lines retain argument boundaries as tabs. Keep
     // multi-word password values together even when they contain spaces.
-    let args: Vec<&str> = if clean.contains('\t') {
-        clean.split('\t').filter(|s| !s.is_empty()).collect()
-    } else {
-        clean.split_whitespace().collect()
+    let delimited = clean.contains('\t');
+    let separator = |c: char| {
+        if delimited {
+            c == '\t'
+        } else {
+            c.is_whitespace()
+        }
     };
-    for arg in args {
+    for arg in clean.split(separator).filter(|s| !s.is_empty()) {
+        if !value.is_empty() {
+            value.push(' ');
+        }
         if mask_next {
             mask_next = false;
-            result.push("***".to_owned());
-        } else if let Some(flag) = client.and_then(|c: Client| c.credential_flag(arg)) {
-            if flag.len() == arg.len() {
-                mask_next = true;
-                result.push(flag.to_owned());
-            } else if flag.starts_with("--") {
-                result.push(format!("{flag}=***"));
-            } else {
-                result.push(format!("{flag}***"));
-            }
-        } else if let Some((key, _)) = arg.split_once('=').filter(|(key, _)| secret_name(key)) {
-            result.push(format!("{key}=***"));
-        } else if secret_name(arg) {
-            mask_next = true;
-            result.push(arg.to_owned());
-        } else if arg.to_ascii_lowercase().starts_with("authorization:") {
-            result.push("Authorization: ***".to_owned());
-            if !clean.contains('\t') {
+            value.push_str("***");
+        } else if let Some(header) = secret_header(arg) {
+            value.push_str(header);
+            value.push_str(": ***");
+            if !delimited {
                 break;
             }
-        } else if arg
-            .split_whitespace()
-            .any(|word| secret_name(word.split_once('=').map_or(word, |(key, _)| key)))
-            || arg.contains(char::is_whitespace)
-                && arg
+        } else if let Some(flag) = client.and_then(|c: Client| c.credential_flag(arg)) {
+            value.push_str(flag);
+            if flag.len() == arg.len() {
+                mask_next = true;
+            } else if flag.starts_with("--") {
+                value.push_str("=***");
+            } else {
+                value.push_str("***");
+            }
+        } else if let Some((key, _)) = arg.split_once('=').filter(|(key, _)| secret_name(key)) {
+            value.push_str(key);
+            value.push_str("=***");
+        } else if secret_name(arg) {
+            mask_next = true;
+            value.push_str(arg);
+        } else if arg.contains(char::is_whitespace)
+            && (arg
+                .split_whitespace()
+                .any(|word| secret_name(word.split_once('=').map_or(word, |(key, _)| key)))
+                || arg
                     .split_whitespace()
                     .any(|word| Client::program(word).is_some())
-                && !crate::store::recordable(arg.trim())
+                    && !crate::store::recordable(arg.trim()))
         {
             // An interpreter (e.g. sh -c) may accept a whole command in one
             // argument. Be conservative rather than guessing its quoting.
-            result.push("***".to_owned());
+            value.push_str("***");
         } else if let Some((scheme, rest)) = arg.split_once("://")
             && let Some((_, host)) = rest.rsplit_once('@')
         {
-            result.push(format!("{scheme}://***@{host}"));
+            value.push_str(scheme);
+            value.push_str("://***@");
+            value.push_str(host);
         } else {
             if client.is_none() {
                 client = Client::program(arg);
             }
-            result.push(arg.to_owned());
+            value.push_str(arg);
         }
     }
-    let mut value = result.join(" ");
     if value.len() > 4096 || raw.len() > 4096 {
         value.truncate(value.floor_char_boundary(4096));
         value.push('…');
@@ -796,6 +822,32 @@ a disk 2000 1000 950 52% /mnt/a  b
         assert_eq!(
             display_command("mysql -P3307 -uroot").unwrap(),
             "mysql -P3307 -uroot"
+        );
+    }
+
+    #[test]
+    fn process_headers_hide_values_and_keep_unrelated_arguments() {
+        for header in [
+            "-H\tCookie: session=TEST_ONLY",
+            "--proxy-header\tProxy-Authorization: Basic TEST_ONLY",
+            "--header\tx-API-key:TEST_ONLY",
+            "-H\tX-Auth-Token: TEST_ONLY",
+            "-HCookie: session=TEST_ONLY",
+            "--header=X-Api-Key: TEST_ONLY",
+            "--proxy-header=Proxy-Authorization: Basic TEST_ONLY",
+        ] {
+            let input = format!("curl\t{header}\t-H\tAccept: text/plain\t--silent");
+            let result = display_command(&input).unwrap();
+            assert!(!result.contains("TEST_ONLY"));
+            assert!(result.ends_with(": *** -H Accept: text/plain --silent"));
+        }
+        assert_eq!(
+            display_command("curl -H Cookie: session=TEST_ONLY").as_deref(),
+            Some("curl -H Cookie: ***")
+        );
+        assert_eq!(
+            display_command("app\t--aws.access_KEY=TEST_ONLY\t--monkey\t中文").as_deref(),
+            Some("app --aws.access_KEY=*** --monkey 中文")
         );
     }
 

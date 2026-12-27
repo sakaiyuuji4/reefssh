@@ -57,6 +57,8 @@ impl State {
 struct Transfer {
     key: String,
     state: State,
+    #[serde(default)]
+    interrupted: bool,
     direction: String,
     #[serde(default)]
     label: String,
@@ -85,6 +87,10 @@ struct Transfer {
 impl Transfer {
     fn download(&self) -> bool {
         self.direction == "download"
+    }
+
+    fn can_limit(&self) -> bool {
+        self.download() && !self.interrupted && self.state != State::Complete
     }
 
     fn percent(&self) -> u32 {
@@ -335,8 +341,7 @@ impl Transfers {
                 if (completed || t.state.active()) && self.forgetting.as_deref() == Some(key) {
                     self.forgetting = None;
                 }
-                if (completed || !t.download()) && self.limit.as_ref().is_some_and(|l| l.key == key)
-                {
+                if !t.can_limit() && self.limit.as_ref().is_some_and(|l| l.key == key) {
                     self.limit = None;
                 }
                 let feedback = if notify {
@@ -413,7 +418,7 @@ impl Transfers {
                 };
                 let action = match change {
                     Msg::Pause(_) if t.state.active() => "pause",
-                    Msg::Resume(_) if !t.state.active() => "resume",
+                    Msg::Resume(_) if !t.state.active() && !t.interrupted => "resume",
                     Msg::Forget(_) if !t.state.active() => {
                         self.forgetting = Some(key.clone());
                         self.limit = None;
@@ -425,7 +430,7 @@ impl Transfers {
                         self.forgetting = None;
                         "forget"
                     }
-                    Msg::Limit(_) if t.download() => {
+                    Msg::Limit(_) if t.can_limit() => {
                         self.forgetting = None;
                         self.limit = if self.limit.as_ref().is_some_and(|l| &l.key == key) {
                             None
@@ -434,7 +439,7 @@ impl Transfers {
                         };
                         return vec![];
                     }
-                    Msg::Apply(_) if t.download() => {
+                    Msg::Apply(_) if t.can_limit() => {
                         let Some(l) = self.limit.as_ref().filter(|l| &l.key == key) else {
                             return vec![];
                         };
@@ -524,18 +529,19 @@ impl Transfers {
                     Msg::Pause(key.clone()),
                 ));
             } else {
-                let (glyph, label) = if t.state == State::Failed {
-                    ("RotateCw", tr("重试", "Retry"))
-                } else {
-                    ("Play", tr("继续", "Resume"))
-                };
-                head = head
-                    .push(action(glyph, label, Msg::Resume(key.clone())))
-                    .push(action(
-                        "Trash2",
-                        tr("移除", "Remove"),
-                        Msg::Forget(key.clone()),
-                    ));
+                if !t.interrupted {
+                    let (glyph, label) = if t.state == State::Failed {
+                        ("RotateCw", tr("重试", "Retry"))
+                    } else {
+                        ("Play", tr("继续", "Resume"))
+                    };
+                    head = head.push(action(glyph, label, Msg::Resume(key.clone())));
+                }
+                head = head.push(action(
+                    "Trash2",
+                    tr("移除", "Remove"),
+                    Msg::Forget(key.clone()),
+                ));
             }
         }
         let mut body = column![head].spacing(5);
@@ -600,7 +606,7 @@ impl Transfers {
             .width(Fill)
         ]
         .align_y(Alignment::Center);
-        if t.download() && self.connected && !done {
+        if self.connected && t.can_limit() {
             detail = detail.push(action(
                 "Gauge",
                 tr("限速", "Speed limit"),
@@ -883,6 +889,28 @@ mod tests {
         ui.receive(&json!({"type":"closed"}));
         assert!(ui.pending().is_none());
         assert!(ui.update(Msg::Resume("a".into())).is_empty());
+    }
+
+    #[test]
+    fn interrupted_transfer_only_allows_confirmed_removal() {
+        let mut ui = Transfers::default();
+        ui.receive(&json!({"type":"ready"}));
+        ui.receive(&progress("a", "working", "download"));
+        ui.update(Msg::Limit("a".into()));
+        let mut failed = progress("a", "failed", "download");
+        failed["interrupted"] = json!(true);
+        ui.receive(&failed);
+        assert!(ui.pending().is_none());
+        assert!(ui.limit.is_none());
+        ui.update(Msg::Limit("a".into()));
+        assert!(ui.limit.is_none());
+        assert!(ui.update(Msg::Apply("a".into())).is_empty());
+        assert!(ui.update(Msg::Resume("a".into())).is_empty());
+        ui.update(Msg::Forget("a".into()));
+        assert_eq!(
+            ui.update(Msg::ConfirmForget("a".into()))[0]["action"],
+            "forget"
+        );
     }
 
     #[test]

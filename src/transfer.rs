@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::{
     sync::{Notify, Semaphore, mpsc},
-    task::JoinSet,
+    task::{Id, JoinError, JoinSet},
     time::{sleep, timeout},
 };
 
@@ -342,6 +342,7 @@ fn atomic_write(path: &Path, bytes: &[u8], limit: u64) -> Result<()> {
 #[derive(Default)]
 struct View {
     state: &'static str,
+    interrupted: bool,
     text: String,
     name: String,
     done: u64,
@@ -374,7 +375,9 @@ struct Task {
     path: PathBuf,
     emit: Emit,
     data: Mutex<(Batch, View)>,
-    writer: Mutex<()>,
+    // Serializes checkpoint writes and removal. Once removed, even a
+    // previously queued blocking writer must leave the record alone.
+    removed: Mutex<bool>,
     stop: AtomicBool,
     paused: Notify,
     limit: AtomicU64,
@@ -426,19 +429,36 @@ impl Task {
             stop: AtomicBool::new(false),
             paused: Notify::new(),
             gate: Default::default(),
-            writer: Default::default(),
+            removed: Default::default(),
             limit: AtomicU64::new(batch.limit),
             data: Mutex::new((batch, View::default())),
         };
         Ok(Arc::new(task))
     }
 
+    // A worker may have unwound while taking jobs out of the queue. The
+    // surviving view can still be displayed and the record can be forgotten.
+    fn data(&self) -> std::sync::MutexGuard<'_, (Batch, View)> {
+        self.data.lock().unwrap_or_else(|poisoned| {
+            let mut data = poisoned.into_inner();
+            data.1.interrupted = true;
+            data
+        })
+    }
+
     // All writers take their snapshot *after* acquiring the writer lock.
     // Never hold the UI/progress mutex during serialization or disk I/O.
     fn save_sync(&self) -> Result<()> {
-        let _writer = self.writer.lock().unwrap();
+        let removed = self
+            .removed
+            .lock()
+            .map_err(|_| anyhow::anyhow!(interrupted()))?;
+        if *removed {
+            return Ok(());
+        }
         let (mut record, snapshot) = {
-            let data = self.data.lock().unwrap();
+            let data = self.data();
+            ensure!(!data.1.interrupted, interrupted());
             let b = &data.0;
             if b.queue.is_none() && !b.expanding {
                 return Ok(());
@@ -508,7 +528,7 @@ impl Task {
             tr("缺少队列快照", "Queue snapshot missing")
         );
         atomic_write(&self.path, &serde_json::to_vec(&record)?, MAX_RECORD)?;
-        self.data.lock().unwrap().0.cursor = record.cursor;
+        self.data().0.cursor = record.cursor;
         Ok(())
     }
 
@@ -546,6 +566,7 @@ impl Task {
         let q = b.queue.as_ref();
         (self.emit)(json!({
             "type":"transferTask","key":b.key,"direction":b.direction,"label":b.label,
+            "interrupted":v.interrupted || (v.state == "waiting" && b.expanding),
             "state":v.state,"text":v.text,"done":v.done,"total":v.total,"name":v.name,
             "limit":b.limit,"finished":b.finished,
             "remaining":b.slots.len()+q.map_or(0,Queue::pending_len),
@@ -554,7 +575,7 @@ impl Task {
     }
 
     fn notify(&self, state: &'static str, text: &str) {
-        let mut d = self.data.lock().unwrap();
+        let mut d = self.data();
         d.1.state = state;
         d.1.text = text.to_owned();
         if matches!(state, "paused" | "waiting" | "failed") {
@@ -582,7 +603,8 @@ impl Task {
 
     async fn change_limit(self: &Arc<Self>, limit: u64) -> Result<()> {
         {
-            let mut d = self.data.lock().unwrap();
+            let mut d = self.data();
+            ensure!(!d.1.interrupted, interrupted());
             ensure!(
                 d.0.direction == "download" && limit <= MAX_LIMIT,
                 tr("下载速度超出范围", "Download speed out of range")
@@ -591,15 +613,25 @@ impl Task {
             self.limit.store(limit, Relaxed);
         }
         self.save().await?;
-        self.publish(&self.data.lock().unwrap());
+        self.publish(&self.data());
         Ok(())
     }
 
-    fn remove(&self) -> Result<()> {
+    async fn remove(self: &Arc<Self>) -> Result<()> {
+        let task = self.clone();
+        tokio::task::spawn_blocking(move || task.remove_sync()).await?
+    }
+
+    fn remove_sync(&self) -> Result<()> {
+        let mut removed = self.removed.lock().unwrap_or_else(|e| e.into_inner());
+        if *removed {
+            return Ok(());
+        }
         fs::remove_file(&self.path).context(tr(
             "无法移除传输记录",
             "Could not remove the transfer record.",
         ))?;
+        *removed = true;
         for alternate in [false, true] {
             let _ = fs::remove_file(queue_path(&self.path, alternate));
         }
@@ -958,30 +990,45 @@ async fn prepare(mut cmd: Value, dir: PathBuf, emit: Emit) -> Result<Option<Arc<
     .await?
 }
 
-type Workers = JoinSet<(String, Result<()>)>;
+fn interrupted() -> &'static str {
+    tr(
+        "传输意外中断，已保留记录。请重连后核对源和目标。",
+        "Transfer interrupted. The record was kept. Reconnect and check the source and destination.",
+    )
+}
+
 struct Manager {
-    session: Arc<Session>,
     channels: Arc<Semaphore>,
     tasks: HashMap<String, Arc<Task>>,
-    workers: Workers,
+    workers: JoinSet<Result<()>>,
+    keys: HashMap<Id, String>,
 }
 
 impl Manager {
-    fn start(&mut self, task: Arc<Task>) {
+    fn new(tasks: HashMap<String, Arc<Task>>) -> Self {
+        Self {
+            channels: Arc::new(Semaphore::new(PARALLEL)),
+            tasks,
+            workers: JoinSet::new(),
+            keys: HashMap::new(),
+        }
+    }
+
+    fn start(&mut self, task: Arc<Task>, session: &Arc<Session>) {
         task.stop.store(false, Relaxed);
         task.notify(
             "working",
             tr("等待传输通道", "Waiting for a transfer channel"),
         );
-        let key = task.data.lock().unwrap().0.key.clone();
+        let key = task.data().0.key.clone();
         self.tasks.insert(key.clone(), task.clone());
-        let session = self.session.clone();
-        let channels = self.channels.clone();
-        self.workers
-            .spawn(async move { (key, drive(task, session, channels).await) });
+        let worker = self
+            .workers
+            .spawn(drive(task, session.clone(), self.channels.clone()));
+        self.keys.insert(worker.id(), key);
     }
 
-    async fn command(&mut self, cmd: &Value) -> Result<()> {
+    async fn command(&mut self, cmd: &Value, session: &Arc<Session>) -> Result<()> {
         let key = cmd["key"]
             .as_str()
             .context(tr("缺少传输任务编号", "Transfer ID missing"))?;
@@ -990,7 +1037,7 @@ impl Manager {
             .get(key)
             .context(tr("传输任务已经结束", "This transfer has already ended."))?
             .clone();
-        let running = matches!(task.data.lock().unwrap().1.state, "working" | "retrying");
+        let running = matches!(task.data().1.state, "working" | "retrying");
         match cmd["action"].as_str().unwrap_or_default() {
             "pause" if running => task.pause(),
             "limit" => {
@@ -1002,17 +1049,18 @@ impl Manager {
                 .await?
             }
             "resume" if !running => {
+                ensure!(!task.data().1.interrupted, interrupted());
                 ensure!(
-                    !task.data.lock().unwrap().0.expanding,
+                    !task.data().0.expanding,
                     tr(
                         "上次创建文件夹时中断，请核对目标目录，移除记录后重新添加任务",
                         "Folder creation was interrupted. Check the destination, remove the record and add the transfer again."
                     )
                 );
-                self.start(task);
+                self.start(task, session);
             }
             "forget" if !running => {
-                task.remove()?;
+                task.remove().await?;
                 task.notify("removed", tr("已移除记录", "Record removed"));
                 self.tasks.remove(key);
             }
@@ -1024,14 +1072,31 @@ impl Manager {
         Ok(())
     }
 
-    fn finish(&mut self, key: String, result: Result<()>) {
+    async fn finish(&mut self, joined: Result<(Id, Result<()>), JoinError>) {
+        let (id, result) = match joined {
+            Ok(done) => done,
+            Err(error) => (error.id(), Err(error.into())),
+        };
+        let Some(key) = self.keys.remove(&id) else {
+            return;
+        };
         let Some(task) = self.tasks.get(&key) else {
             return;
         };
+        // A panic or cancellation can leave the in-memory queue incomplete.
+        // Keep the last committed checkpoint until a fresh restore validates it.
+        if result.as_ref().is_err_and(|e| e.is::<JoinError>())
+            || task.data.is_poisoned()
+            || task.removed.is_poisoned()
+        {
+            task.data().1.interrupted = true;
+            task.notify("failed", interrupted());
+            return;
+        }
         match result {
             Ok(()) => {
                 let mut text = {
-                    let d = task.data.lock().unwrap();
+                    let d = task.data();
                     let q = d.0.queue.as_ref().unwrap();
                     let mut label = crate::trf!(
                         "{}完成 · {} 个文件，{} 个文件夹",
@@ -1049,7 +1114,7 @@ impl Manager {
                     }
                     label
                 };
-                if task.remove().is_err() {
+                if task.remove().await.is_err() {
                     text.push_str(tr(
                         " · 本地记录清理失败",
                         " · Could not remove the local record",
@@ -1083,12 +1148,7 @@ pub async fn serve(session: Arc<Session>, mut rx: mpsc::Receiver<Value>, emit: E
             report(e);
             HashMap::new()
         });
-    let mut manager = Manager {
-        session,
-        channels: Arc::new(Semaphore::new(PARALLEL)),
-        tasks,
-        workers: Workers::new(),
-    };
+    let mut manager = Manager::new(tasks);
     let mut pickers = JoinSet::new();
     // Dropping this future aborts both JoinSets. Unfinished manifests remain
     // on disk and will never run automatically after login.
@@ -1097,7 +1157,7 @@ pub async fn serve(session: Arc<Session>, mut rx: mpsc::Receiver<Value>, emit: E
             cmd=rx.recv()=>{
                 let Some(cmd)=cmd else{return};
                 if cmd["op"]=="transferControl" {
-                    if let Err(e)=manager.command(&cmd).await{report(e)}
+                    if let Err(e)=manager.command(&cmd,&session).await{report(e)}
                 }else if manager.tasks.len()+pickers.len()>=MAX_TASKS{
                     report(anyhow::anyhow!(tr("待处理任务过多，请先完成部分传输", "Too many pending transfers. Finish some first.")));
                 }else{
@@ -1105,15 +1165,12 @@ pub async fn serve(session: Arc<Session>, mut rx: mpsc::Receiver<Value>, emit: E
                 }
             },
             Some(result)=pickers.join_next()=>match result {
-                Ok(Ok(Some(task)))=>manager.start(task),
+                Ok(Ok(Some(task)))=>manager.start(task,&session),
                 Ok(Ok(None))=>{},
                 Ok(Err(e))=>report(e),
                 Err(e)=>report(e.into()),
             },
-            Some(result)=manager.workers.join_next()=>match result{
-                Ok((key,result))=>manager.finish(key,result),
-                Err(e)=>report(e.into()),
-            },
+            Some(result)=manager.workers.join_next_with_id()=>manager.finish(result).await,
         }
     }
 }
@@ -1221,6 +1278,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_abort_or_panic_keeps_only_the_committed_checkpoint() -> Result<()> {
+        for panic in [false, true] {
+            let (_root, task) = fixture().await?;
+            let key = task.data().0.key.clone();
+            let before = fs::read(&task.path)?;
+            let mut manager = Manager::new(HashMap::from([(key.clone(), task.clone())]));
+            task.notify("working", "");
+            let running = task.clone();
+            let worker = manager.workers.spawn(async move {
+                if panic {
+                    let mut data = running.data();
+                    data.0.queue.take();
+                    panic!("worker failed with the queue checked out");
+                }
+                std::future::pending().await
+            });
+            manager.keys.insert(worker.id(), key);
+            if !panic {
+                worker.abort();
+            }
+            let result = manager.workers.join_next_with_id().await.unwrap();
+            assert_eq!(result.as_ref().unwrap_err().is_panic(), panic);
+            manager.finish(result).await;
+            assert!(manager.keys.is_empty());
+            assert_eq!(task.data().1.state, "failed");
+            assert!(task.data().1.interrupted);
+            assert!(task.change_limit(32).await.is_err());
+            assert!(task.save().await.is_err());
+            assert_eq!(fs::read(&task.path)?, before);
+            task.remove().await?;
+            assert!(!task.path.exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_late_checkpoint_cannot_recreate_a_removed_record() -> Result<()> {
+        let (_root, task) = fixture().await?;
+        let late_writer = task.clone();
+        task.remove().await?;
+        late_writer.save().await?;
+        for path in [
+            task.path.clone(),
+            queue_path(&task.path, false),
+            queue_path(&task.path, true),
+        ] {
+            assert!(!path.exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn download_rejects_internal_path_before_creating_it() -> Result<()> {
         let (root, task) = fixture().await?;
         let internal = root.0.join("settings/not-created");
@@ -1301,7 +1410,7 @@ mod tests {
     #[tokio::test]
     async fn large_queue_recovers_only_the_committed_prefix_of_each_journal() -> Result<()> {
         let (root, previous) = fixture().await?;
-        previous.remove()?;
+        previous.remove().await?;
         let paths = (0..10_000).map(|i| format!("/sub-{i}")).collect::<Vec<_>>();
         let cmd = json!({"op":"download","downloadDir":root.0.join("downloads"),
             "path":"/sub-0", "paths":paths});

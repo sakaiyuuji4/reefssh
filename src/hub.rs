@@ -166,14 +166,26 @@ impl Hub {
             "preview" | "saveSegment" | "externalEdit" | "externalStop"
         )
         .then(|| cmd["token"].as_u64());
+        // Dispatch takes ownership of the command even if the queue is full.
+        // Keep only the identifiers needed to return the error to this card.
+        let block_edit = match (op.as_str(), cmd["blockEdit"].as_u64()) {
+            ("save", Some(request)) => Some((request, cmd["token"].clone())),
+            _ => None,
+        };
         let open_id = cmd["openId"].as_u64();
         let path = (preview_token.is_some()
+            || block_edit.is_some()
             || matches!(
                 op.as_str(),
                 "open" | "permissions" | "chmod" | "tree" | "move"
             ))
         .then(|| cmd["path"].clone());
         if let Err(e) = self.route(&op, id, &mut cmd) {
+            if let Some((request, token)) = block_edit {
+                (self.emit)(json!({"type":"fileError","id":id,"op":op,"path":path,
+                    "blockEdit":request,"token":token,"text":format!("{e:#}")}));
+                return;
+            }
             if op == "open" {
                 (self.emit)(json!({"type":"fileError","id":id,"op":op,"path":path,
                     "openId":open_id,"text":format!("{e:#}")}));
@@ -571,12 +583,13 @@ impl Hub {
                 }
             }
             "selectKey" => {
+                let request = cmd["request"].as_u64();
                 self.rt.spawn_blocking(move || {
                     if let Some(path) = rfd::FileDialog::new()
                         .set_title(tr("选择 SSH 私钥文件", "Select SSH private key"))
                         .pick_file()
                     {
-                        emit(json!({"type":"key","path":path.to_string_lossy()}));
+                        emit(json!({"type":"key","request":request,"path":path.to_string_lossy()}));
                     }
                 });
             }
@@ -754,6 +767,19 @@ mod tests {
             let _ = fs::remove_file(&self.0);
             let _ = fs::remove_file(self.0.with_extension("lock"));
             let _ = fs::remove_dir(self.0.parent().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_block_save_reaches_the_originating_card() {
+        let scratch = Scratch::new("block-save");
+        let mut send = scratch.client();
+        let cmd = json!({"op":"save","id":17,"blockEdit":u64::MAX,
+            "path":"/etc/nginx/sites-enabled/demo","token":"previous","text":"draft"});
+        let error = send(cmd.clone());
+        assert_eq!(error["type"], "fileError");
+        for key in ["id", "op", "path", "token", "blockEdit"] {
+            assert_eq!(error[key], cmd[key]);
         }
     }
 
