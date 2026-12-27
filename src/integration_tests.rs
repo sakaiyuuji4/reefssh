@@ -85,7 +85,11 @@ impl Harness {
         let dir = root.join(".build").join(&name);
         fs::create_dir(&dir).expect("prepare the Node fixture as described in tests/README.md");
         let scratch = Scratch(dir);
-        let mut child = Command::new("node")
+        let mut fixture = Command::new("node");
+        // A GUI-launched test runner may have no console for Node to inherit.
+        #[cfg(windows)]
+        fixture.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = fixture
             .arg(root.join("tests/fixture.cjs"))
             .arg(name)
             .stdin(Stdio::piped())

@@ -10,10 +10,7 @@ Windows 上先构建客户端，并让测试程序能找到 GNU 工具链使用�
 .\build-windows.ps1
 $env:PATH = "$PWD\dist;$env:PATH"
 cargo test --release --locked
-Get-ChildItem ui\*.js,tests\*.cjs | ForEach-Object {
-    node --check $_.FullName
-    if ($LASTEXITCODE) { throw $_.Name }
-}
+.\tests\check-ui.ps1
 ```
 
 macOS 可直接运行 `cargo test --release --locked`。界面和脚本语法检查需要 Node.js。常规 Rust 测试会跳过标记为 `ignored` 的回环用例。
@@ -31,6 +28,8 @@ cargo test --release --locked integration_tests -- --ignored --nocapture
 ```
 
 同时运行单元测试和回环用例可用 `cargo test --release --locked -- --include-ignored`。如果 Cargo 依赖已缓存，可将 `--offline` 加在 `--locked` 后。使用 `cargo test --release --locked integration_tests -- --ignored --list` 查看当前回环用例清单。
+
+Windows 下，回环测试用 `CREATE_NO_WINDOW` 启动 Node，界面语法检查也在单个无控制台进程中完成。只编译全部测试可用 `cargo test --release --locked --no-run`，不会运行 Node 或打开客户端。桌面联调会显示客户端窗口，应单独安排。
 
 [回环测试](../src/integration_tests.rs)通过与桌面端相同的 JSON 接口驱动真实 SSH 通道。[本地测试服务](fixture.cjs)仅在 `127.0.0.1` 上监听随机端口，使用内存中的主机密钥、文件和模拟计数器，按预设场景响应命令。每个用例独立启动并关闭服务，临时客户端密钥和配置保存在 `.build/ssh-test-*`，正常结束后自动清理。依赖保留在 `.build` 供复用。
 
