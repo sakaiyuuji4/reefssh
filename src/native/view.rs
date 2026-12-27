@@ -757,8 +757,6 @@ impl App {
             ])
             .width(Fill)
             .padding(Padding::new(0.).top(5)),
-            new_button(false),
-            container(divider(17., color!(0xcedcea))).padding([0, 5]),
             button(text(tr("低负载", "Low load")).size(13))
                 .on_press(Msg::Switch(Toggle::Low, !low))
                 .padding([4, 1])
@@ -952,8 +950,11 @@ impl App {
                 text(tr("Linux 服务器", "Linux servers"))
                     .size(19)
                     .font(bold())
-                    .color(INK)
+                    .color(INK),
+                space().width(Fill),
+                new_button(false)
             ]
+            .width(Fill)
             .align_y(Alignment::Center)
             .spacing(9),
             container(table)

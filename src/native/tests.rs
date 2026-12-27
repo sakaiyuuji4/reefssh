@@ -224,6 +224,12 @@ fn home_and_server_actions_hit_the_visible_controls() {
     step(&mut app, Msg::Cancel);
     app.profiles = profiles;
     assert!(app.left_visible());
+    click(&mut app, Point::new(1220., 22.), mouse::Button::Left);
+    assert!(app.prompt.is_none());
+    click(&mut app, Point::new(1280., 188.), mouse::Button::Left);
+    assert!(matches!(app.prompt, Some(Prompt::Login)));
+    assert!(app.login.host.is_empty() && app.sessions.is_empty());
+    step(&mut app, Msg::Cancel);
     let server = Point::new(566., 275.);
     click(&mut app, server, mouse::Button::Right);
     assert!(matches!(app.panel, Some(Panel::Profile(0))));

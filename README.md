@@ -36,7 +36,7 @@ Both installers let you open ReefSSH when installation finishes. Neither has a v
 
 ## First connection
 
-1. If the server list is empty, choose **New SSH connection** on the welcome screen. Otherwise, the list shows your saved server names, addresses, and usernames. Installers include no test servers, profiles, credentials, or plugins.
+1. Choose **New SSH connection** on the welcome screen. If you already have saved servers, choose **New connection** to the right of **Linux servers** on the Quick connect page. Installers include no test servers, profiles, credentials, or plugins.
 2. Enter a name, host or IP address, SSH port (default `22`), and Linux username. Omit protocol prefixes.
 3. Choose password or private key authentication. Select **Save connection** to keep the profile. To reuse your password, select **Save encrypted password** here or at the next password prompt. ReefSSH stores a password only after a successful login. It never saves private key contents or passphrases.
 4. Verify the server fingerprint through a trusted channel before accepting it. If the key changes, ReefSSH shows both fingerprints so you can investigate.
