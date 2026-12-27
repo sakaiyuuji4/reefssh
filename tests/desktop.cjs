@@ -105,6 +105,128 @@ async function stop() {
   await sleep(600);
   if (child?.exitCode === null) child.kill();
 }
+const quickRows = () => page.locator('#quickRows tr, #welcome .quickRow');
+const tabs = () => page.locator('#tabs .tab');
+const currentStart = () => page.locator('#tabs .tab.current[data-start]');
+const currentIndex = () => tabs().evaluateAll((list) => list.findIndex((tab) => tab.classList.contains('current')));
+// Never select by index: editing may reorder the saved servers.
+const loopbackRow = () => quickRows().filter({ hasText: '127.0.0.1' });
+async function renameLoopback(port, original, updated) {
+  const row = loopbackRow();
+  await row.filter({ hasText: original }).waitFor();
+  const count = await quickRows().count();
+  await row.click({ button: 'right' });
+  await click('#quickEdit');
+  const fields = { alias: original, host: '127.0.0.1', user: 'dev', port: String(port), auth: 'pw', keyPath: '' };
+  for (const [id, value] of Object.entries(fields))
+    assert.equal(await page.inputValue('#' + id), value, 'Incorrect saved field: ' + id);
+  assert.equal(await page.locator('#secret, #dialog input[type=password]').count(), 0);
+  assert.equal(await page.evaluate(() => sessions.size), 0);
+  await fill('#alias', updated);
+  await click('#confirm');
+  await page.locator('#dialog').waitFor({ state: 'hidden' });
+  await row.filter({ hasText: updated }).waitFor();
+  assert.equal(await quickRows().count(), count, 'Editing created a duplicate server');
+  assert(await page.evaluate(() => !active && sessions.size === 0), 'Editing started a session');
+}
+async function quickConnect(alias) {
+  const count = await tabs().count();
+  const existing = await page.evaluate(() => sessions.size);
+  await currentStart().waitFor();
+  const index = await currentIndex();
+  await loopbackRow().click();
+  await page.locator('#secret').waitFor();
+  assert.equal(await tabs().count(), count, 'Quick connect must replace the start tab');
+  assert.equal(await currentStart().count(), 0);
+  assert.equal(await currentIndex(), index);
+  assert.equal(await page.evaluate(() => sessions.size), existing + 1);
+  assert(await page.evaluate(() => active?.phase === 'waiting'));
+  assert((await text('#tabs .tab.current')).includes(alias));
+  assert.equal(await page.inputValue('#secret'), '');
+  assert.equal(await page.locator('#alias, #host, #user, #port, #auth, #keyPath').count(), 0);
+  assert(await page.isVisible('#confirm'));
+}
+async function testEmptyTabs() {
+  const first = await currentStart().getAttribute('data-start');
+  await click('#plus');
+  assert.equal(await tabs().count(), 2);
+  assert.notEqual(await currentStart().getAttribute('data-start'), first);
+  assert(await page.isVisible('#quickEmpty'));
+  assert.equal(await page.evaluate(() => sessions.size), 0);
+  await currentStart().locator('button').click();
+  assert.equal(await tabs().count(), 1);
+  assert.equal(await currentStart().getAttribute('data-start'), first);
+}
+async function closeIdleSession() {
+  const id = await page.evaluate(() => active.id);
+  await click('#tabs .tab.current button');
+  assert.equal(await page.locator('#dialog[open]').count(), 0, 'Idle session requested confirmation');
+  await page.waitForFunction((id) => !sessions.has(id), id);
+}
+async function cancelBusyClose() {
+  const id = await page.evaluate(() => active.id);
+  await click('#tabs .tab.current button');
+  await page.locator('#dialog[open] #confirm').waitFor();
+  await click('#cancel');
+  await page.locator('#dialog').waitFor({ state: 'hidden' });
+  assert(await page.evaluate((id) => active?.id === id && active.phase === 'ready', id));
+}
+function expectReply(marker) {
+  // Match the fixture's reply as a whole xterm line, never the typed
+  // command or its history entry. Include scrollback on short displays.
+  return page.waitForFunction((expected) => {
+    const buffer = active.term.buffer.active;
+    const cursor = buffer.baseY + buffer.cursorY;
+    for (let i = cursor; i >= Math.max(0, cursor - 3); i--)
+      if (buffer.getLine(i)?.translateToString(true) === expected) return true;
+    return false;
+  }, marker, { timeout: 3000 });
+}
+async function testTerminalTabs() {
+  const marker = 'tab-' + process.pid;
+  await fill('#cmd', ' echo ' + marker);
+  await page.press('#cmd', 'Enter');
+  await expectReply(marker);
+  const original = await page.evaluateHandle(() => ({ session: active, term: active.term }));
+  try {
+    const picker = page.locator('#quickPicker');
+    await click('#manage');
+    await picker.waitFor();
+    assert.equal(await page.locator('#hosts [data-id]').count(), 3);
+    await shot('host-picker');
+    assert.equal(await page.locator('dialog:modal').count(), 0);
+    assert(await picker.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      return rect.top < innerHeight / 2 && rect.right > innerWidth / 2;
+    }));
+    await click('#manage');
+    await picker.waitFor({ state: 'hidden' });
+    assert.equal(await tabs().count(), 1);
+    await click('#plus');
+    await loopbackRow().waitFor();
+    assert.equal(await tabs().count(), 2);
+    await shot('second-page');
+    await quickConnect('开发服务器');
+    await click('#cancel');
+    await currentStart().waitFor();
+    assert.equal(await tabs().count(), 2);
+    assert.equal(await page.evaluate(() => sessions.size), 1);
+    await quickConnect('开发服务器');
+    await fill('#secret', 'local-test-42');
+    await click('#confirm');
+    await wait(() => sessions.size === 2 && [...sessions.values()].every((s) => s.phase === 'ready'));
+    assert.equal(await tabs().count(), 2);
+    assert(await page.evaluate(({ session }) => active !== session && sessions.get(session.id) === session, original));
+    await closeIdleSession();
+    await wait(() => sessions.size === 1 && active?.phase === 'ready');
+    assert.equal(await tabs().count(), 1);
+    assert(await page.evaluate(({ session, term }) => active === session && active.term === term, original));
+    await expectReply(marker);
+    console.log('OK non-modal quick picker, start tab replacement, cancel and second login preserve first terminal');
+  } finally {
+    await original.dispose();
+  }
+}
 async function testBusyTerminal() {
   // This 512 KiB download lasts at least 8 s at 64 KiB/s. A terminal that
   // waits for the entire transfer would fail well before it can answer.
@@ -113,20 +235,14 @@ async function testBusyTerminal() {
     const task = [...active.transferTasks.values()].find((t) => t.name === 'paced.bin');
     return { key: task.key, done: task.done };
   });
+  await cancelBusyClose();
+  assert.equal(await page.evaluate((key) => active.transferTasks.get(key)?.state, key), 'working');
   const frame = await page.evaluateHandle(() => active.data);
   try {
     await fill('#cmd', ' echo ' + marker);
     const start = performance.now();
     await page.press('#cmd', 'Enter');
-    // Match the fixture's reply as a whole xterm line, never the typed
-    // command or its history entry. Include scrollback on short displays.
-    await page.waitForFunction((expected) => {
-      const buffer = active.term.buffer.active;
-      const cursor = buffer.baseY + buffer.cursorY;
-      for (let i = cursor; i >= Math.max(0, cursor - 3); i--)
-        if (buffer.getLine(i)?.translateToString(true) === expected) return true;
-      return false;
-    }, marker, { timeout: 3000 });
+    await expectReply(marker);
     const ms = Math.round(performance.now() - start);
     assert(ms <= 3000, 'Slow loopback terminal response during download: ' + ms + ' ms');
     await page.waitForFunction(({ previous, key, done }) => {
@@ -134,7 +250,7 @@ async function testBusyTerminal() {
       return active.data && active.data !== previous && task?.state === 'working' &&
         task.done > done && task.done < task.total;
     }, { previous: frame, key, done }, { timeout: 4500 });
-    console.log('OK terminal reply during active download (' + ms + ' ms), monitor and transfer both advanced');
+    console.log('OK cancelled close kept download active, terminal replied in ' + ms + ' ms and monitor refreshed');
   } finally {
     await frame.dispose();
   }
@@ -276,6 +392,7 @@ async function main() {
   assert.equal(await text('#greeting'), '欢迎来到 ReefSSH');
   assert(await page.locator('.quickList').isHidden());
   await shot('empty');
+  await testEmptyTabs();
   await click('#quickNew');
   await fill('#host', '127.0.0.1');
   await fill('#user', 'dev');
@@ -381,6 +498,8 @@ async function main() {
   console.log('OK note limit, save, auto save, pause, filter, restore and close');
   // Simulate a full-screen terminal program without running a remote editor.
   await page.evaluate(() => new Promise((done) => active.term.write('\x1b[?1049h', done)));
+  await cancelBusyClose();
+  assert.equal(await page.evaluate(() => active.term.buffer.active.type), 'alternate');
   await fill('#cmd', 'echo blocked-in-full-screen');
   await page.press('#cmd', 'Enter');
   assert.equal(await page.inputValue('#cmd'), 'echo blocked-in-full-screen');
@@ -399,7 +518,7 @@ async function main() {
   await click('#confirm');
   await wait(() => active.commands.length === 0);
   if (await page.locator('#recent').isVisible()) await page.keyboard.press('Escape');
-  console.log('OK full-screen guard, server-side history filter and acknowledged clear');
+  console.log('OK full-screen close cancellation, command guard, server-side history filter and acknowledged clear');
   await fill('#cmd', 'pwd');
   await page.press('#cmd', 'Enter');
   await click('[data-pane=commands]');
@@ -468,15 +587,16 @@ async function main() {
   await page.check('#columnMenu input[value="nice"]');
   await click('#finishColumns');
   await click('#lowLoad');
-  await page.evaluate(() => closeSession(active));
-  await click('#confirm');
-  await page.locator('#quickRows tr').waitFor();
-  assert(await page.locator('.quickList').isVisible());
-  assert.match(await text('#quickRows'), /开发服务器/);
-  await click('#quickRows tr');
-  assert.equal(await page.inputValue('#secret'), '');
+  await closeIdleSession();
+  await loopbackRow().waitFor();
+  assert.equal(await quickRows().count(), 1);
+  assert.equal(await page.locator('#quickCount').count(), 0);
+  await renameLoopback(ep.port, '开发服务器', '回环开发机');
+  await quickConnect('回环开发机');
   await click('#cancel');
-  console.log('OK history, command groups, path, UI validation, last tab closed, quick connect');
+  await loopbackRow().waitFor();
+  assert.equal(await page.evaluate(() => sessions.size), 0);
+  console.log('OK last tab closed, profile edit without login, password-only quick connect and cancel');
   await checkSize('transfers, low-load mode and editor');
   await stop();
   const json = JSON.parse(fs.readFileSync(cfg, 'utf8'));
@@ -484,25 +604,30 @@ async function main() {
   assert.equal(Object.keys(json.notes).length, 3);
   assert(json.options.processColumns.includes('nice'));
   assert.equal(json.options.lowLoad, true);
+  assert.equal(json.profiles.length, 1);
+  assert.equal(json.profiles[0].name, '回环开发机');
   json.profiles.push(
     { name: '应用测试机', user: 'deploy', port: 22, host: '192.0.2.35', keyPath: '' },
     { name: '数据服务', user: 'ops', port: 22, host: '192.0.2.48', keyPath: '' },
   );
   fs.writeFileSync(cfg, JSON.stringify(json));
   await start();
-  assert.equal(await page.locator('#quickRows tr').count(), 3);
+  assert.equal(await quickRows().count(), 3);
   assert.equal(await page.getAttribute('#lowLoad', 'aria-pressed'), 'true');
   await click('#lowLoad');
+  await renameLoopback(ep.port, '回环开发机', '开发服务器');
   await shot('home');
   await click('#lowLoad');
-  await click('#quickRows tr:first-child');
+  await quickConnect('开发服务器');
   await fill('#secret', 'local-test-42');
   await click('#confirm');
   await wait(() => active?.phase === 'ready' && active.light?.load);
+  assert.equal(await page.evaluate(() => sessions.size), 1);
   assert(await page.evaluate(() => !active.path && !active.data && !active.collectArgs));
   await click('#lowLoad');
   await wait(() => active.data && active.path && !active.light);
   console.log('OK low-load toggle, F11, transfer controls, persisted mode and SFTP on exit');
+  await testTerminalTabs();
   assert.equal(await page.locator('.componentTab').count(), 0);
   await click('[data-pane=commands]');
   await click('#cmdGroupsTab');

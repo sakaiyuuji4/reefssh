@@ -24,6 +24,8 @@ function bridge(op, data = {}) {
 const panelRequests = new Set(['list', 'tree', 'open', 'mkdir', 'upload', 'download', 'component', 'processView']);
 function send(s, message) {
   if (options.lowLoad && panelRequests.has(message.op)) return;
+  if (message.op === 'input') activityInput(s, message.data);
+  if (message.op === 'command') activityInput(s, message.command + '\r');
   bridge(message.op, { id: s.id, ...message });
 }
 function copy(text) {
@@ -78,6 +80,8 @@ function closeDialog() {
   releaseProcesses();
   modalCancel = null;
   delete modal.dataset.trust;
+  delete modal.dataset.credential;
+  delete modal.dataset.editingProfile;
   if ($('toast')) document.body.append($('toast'));
   if (modal.open) modal.close();
   modal.replaceChildren();
@@ -95,6 +99,8 @@ modal.oncancel = (e) => {
   cancelDialog();
 };
 function dialog(title, glyph, html, action, submit, cancel, size = '') {
+  closeQuickPicker();
+  $('popover').hidden = true;
   if (modal.open) closeDialog();
   modalCancel = cancel;
   modal.className = size;
@@ -118,58 +124,26 @@ function confirmBox(title, text, action, fn) {
     fn();
   });
 }
-function manager() {
-  dialog(
-    '连接管理器',
-    'FolderOpen',
-    `<div class="fields"><label class="filter"><span>${icon('Search')}</span><input type="search" id="filterHosts" placeholder="搜索连接" autofocus></label>
-    <button type="button" class="primary push" id="newHost">${icon('Plus')}新建连接</button></div>
-    <div id="hosts"></div>`,
-    null,
-    null,
-    null,
-    'wide',
-  );
-  $('cancel').textContent = '关闭';
-  $('newHost').onclick = () => login();
-  $('filterHosts').oninput = showHosts;
-  showHosts();
+function quickConnect(p) {
+  if (p && !modal.open) create(p, '', true);
 }
-function showHosts() {
-  const q = $('filterHosts').value.toLowerCase();
-  $('hosts').innerHTML =
-    profiles
-      .map((p, i) =>
-        [p.name, p.host, p.user].join(' ').toLowerCase().includes(q)
-          ? `<div class="hostRow" data-id="${i}">${icon('Server')}<b>${esc(p.name || p.host)}</b><span>${esc(p.host)}:${p.port}</span><span>${esc(p.user)}</span>
-    <button type="button" title="连接" class="textlink">连接</button><button type="button" title="从列表移除" data-remove="1">${icon('Trash2')}</button></div>`
-          : '',
-      )
-      .join('') || empty(profiles.length ? '没有匹配的连接' : '尚未保存连接，点击右上角新建连接');
-  $('hosts').onclick = (e) => {
-    const b = e.target.closest('.hostRow');
-    if (!b) return;
-    const p = profiles[b.dataset.id];
-    if (e.target.closest('[data-remove]')) {
-      confirmBox(
-        '移除连接',
-        '从本机移除 ' + (p.name || p.host) + ' 的连接配置和本地命令记录？',
-        '移除',
-        () => {
-          const key = profileId(p);
-          bridge('remove', { profile: p });
-          delete previous[key];
-          for (const s of sessions.values()) if (s.keyId === key) s.commands = [];
-          if (active?.pane === 'commands') renderDetails(active, true);
-          manager();
-        },
-      );
-    } else login(p);
-  };
+function profileMenu(p, anchor) {
+  if (!p || modal.open) return;
+  menu(anchor, [
+    ['编辑', 'Pencil', () => login(p, null, true)],
+    ['移除', 'Trash2', () => confirmBox('移除连接', '移除 ' + (p.name || p.host) + ' 和本地命令记录？', '移除', () => {
+      const key = profileId(p);
+      bridge('remove', { profile: p });
+      delete previous[key];
+      for (const s of sessions.values()) if (s.keyId === key) s.commands = [];
+      if (active?.pane === 'commands') renderDetails(active, true);
+    })],
+  ]);
+  $('popover').firstElementChild.id = 'quickEdit';
 }
-function login(p = { host: '', port: 22, user: '', name: '', keyPath: '' }, replaceId) {
+function login(p = { host: '', port: 22, user: '', name: '', keyPath: '' }, replaceId, editing = false) {
   dialog(
-    p.host ? '连接服务器' : '新建 SSH 连接',
+    editing ? '编辑连接' : p.host ? '连接服务器' : '新建 SSH 连接',
     'SquareTerminal',
     `
     <label>连接名称<input id="alias" class="entry" maxlength="70" placeholder="可选，默认使用主机地址"></label>
@@ -178,9 +152,9 @@ function login(p = { host: '', port: 22, user: '', name: '', keyPath: '' }, repl
     <div class="fields"><label>用户名<input class="entry" id="user" required maxlength="128" spellcheck="false" placeholder="Linux 用户名"></label>
     <label>认证方式<select class="entry" id="auth"><option value="pw">密码</option><option value="key">私钥文件</option></select></label></div>
     <label id="keyBlock" hidden>私钥文件<div class="keyField"><input id="keyPath" class="entry" placeholder="选择本地私钥" spellcheck="false"><button id="pick" title="浏览" type="button">${icon('FolderOpen')}</button></div></label>
-    <label><span id="passLabel"></span><input type="password" maxlength="4096" class="entry" id="secret" autocomplete="new-password"></label>
-    <label class="check"><input type="checkbox" id="remember" checked> 保存连接（不含密码）</label>`,
-    '连接',
+    ${editing ? '' : `<label><span id="passLabel"></span><input type="password" maxlength="4096" class="entry" id="secret" autocomplete="new-password"></label>
+    <label class="check"><input type="checkbox" id="remember" checked> 保存连接（不含密码）</label>`}`,
+    editing ? '保存' : '连接',
     () => {
       const profile = {
         host: $('host')
@@ -194,6 +168,11 @@ function login(p = { host: '', port: 22, user: '', name: '', keyPath: '' }, repl
       if (!profile.user || !profile.host || /[\s/@\\\[\]]/.test(profile.host))
         return error('请输入有效的主机地址和用户名，无需 http:// 或 ssh://');
       if ($('auth').value === 'key' && !profile.keyPath) return error('请选择私钥文件');
+      if (editing) {
+        $('confirm').disabled = true;
+        bridge('editProfile', { previous: p, profile });
+        return;
+      }
       const secret = $('secret').value;
       $('secret').value = '';
       if ($('remember').checked) bridge('profile', { profile });
@@ -203,6 +182,7 @@ function login(p = { host: '', port: 22, user: '', name: '', keyPath: '' }, repl
     },
   );
   $('alias').value = p.name;
+  if (editing) modal.dataset.editingProfile = 'true';
   $('host').value = p.host;
   $('port').value = p.port;
   $('user').value = p.user;
@@ -211,12 +191,13 @@ function login(p = { host: '', port: 22, user: '', name: '', keyPath: '' }, repl
   $('pick').onclick = () => bridge('selectKey');
   $('auth').onchange = () => {
     const key = $('auth').value === 'key';
-    $('secret').value = '';
     $('keyBlock').hidden = !key;
+    if (editing) return;
+    $('secret').value = '';
     $('passLabel').textContent = key ? '私钥口令（可选）' : '密码';
   };
   $('auth').onchange();
-  $(p.host ? 'secret' : 'host').focus();
+  $(editing ? 'alias' : p.host ? 'secret' : 'host').focus();
 }
 function openDownloads() {
   bridge('openDownloads');
@@ -294,6 +275,27 @@ function nextPending() {
       );
       modal.dataset.trust = String(s.id);
       $('cancel').focus();
+      return;
+    }
+    if (s.needSecret) {
+      s.needSecret = false;
+      activate(s);
+      const p = s.profile;
+      dialog(
+        p.user + '@' + p.host + (p.port === 22 ? '' : ':' + p.port),
+        'LockKeyhole',
+        `<label>${p.keyPath ? '私钥口令' : '密码'}<input type="password" maxlength="4096" class="entry" id="secret" autocomplete="new-password"></label>`,
+        '连接',
+        () => {
+          const password = $('secret').value;
+          $('secret').value = '';
+          closeDialog();
+          send(s, { op: 'provideSecret', password });
+        },
+        () => removeSession(s.id, true, true),
+      );
+      modal.dataset.credential = String(s.id);
+      $('secret').focus();
       return;
     }
     if (s.editor) {
@@ -409,7 +411,6 @@ function editResult(s, m) {
 function renderQuickHosts() {
   $('desktop').classList.toggle('firstVisit', profiles.length === 0);
   $('welcome').setAttribute('aria-labelledby', profiles.length ? 'quickTitle' : 'greeting');
-  $('quickCount').textContent = profiles.length ? '已保存 ' + profiles.length + ' 个连接' : '';
   $('quickEmpty').hidden = profiles.length > 0;
   $('quickRows').innerHTML = profiles
     .map((p, i) => {
@@ -481,10 +482,18 @@ function toggleLowLoad() {
   updateStatus(active);
   active.term.focus();
 }
-function showStart() {
+function showStart(page = addPage()) {
+  currentPage = page;
+  const last = active;
+  if (last) last.draft = $('cmd').value;
   restoreLayout();
   clearTimeout(lightExpiry);
   active = null;
+  if (last) {
+    last.root.hidden = true;
+    syncProcessSampling(last);
+    syncCursorBlink(last);
+  }
   setLanding(true);
   $('reconnect')?.remove();
   $('popover').hidden = $('recent').hidden = $('searchBar').hidden = true;
@@ -528,7 +537,7 @@ function showStart() {
   delete $('volumes').dataset.session;
   $('monitor').querySelector('.measurements').scrollTop = 0;
 }
-function create(profile, password = '') {
+function create(profile, password = '', quick = false) {
   const id = ++counter;
   const term = new Terminal({
     fontSize: options.font,
@@ -596,10 +605,14 @@ function create(profile, password = '') {
     draft: '',
     progress: '',
   };
+  s.fromStart = !!currentPage && !currentPage.session;
+  s.page = s.fromStart ? currentPage : addPage();
+  s.page.session = s;
   sessions.set(id, s);
   // xterm measures its container while opening.
   setLanding(false);
   term.open(root);
+  initActivity(s);
   // Remote OSC sequences must not access the host clipboard or open external applications.
   term.parser.registerOscHandler(52, () => true);
   term.parser.registerOscHandler(8, () => true);
@@ -627,6 +640,7 @@ function create(profile, password = '') {
   s.monitor = monitorMode(s);
   bridge('connect', {
     id,
+    quick,
     profile,
     password,
     monitor: s.monitor,
@@ -643,24 +657,42 @@ function fit() {
   active.fitAddon.fit();
   $('cursorSize').textContent = active.term.cols + ' × ' + active.term.rows;
 }
+// A page keeps its position when an empty tab becomes a terminal.
+const pages = [];
+let pageSequence = 0, currentPage;
+function addPage() {
+  const page = { id: ++pageSequence, session: null };
+  pages.push(page);
+  return page;
+}
+function focusPage(page) {
+  if (page?.session) activate(page.session);
+  else showStart(page || addPage());
+}
+function dropPage(page) {
+  const i = pages.indexOf(page);
+  if (i < 0) return;
+  pages.splice(i, 1);
+  if (page === currentPage) focusPage(pages[i] || pages[i - 1]);
+  else renderTabs();
+}
 function renderTabs() {
-  if (!sessions.size) {
-    $('tabs').innerHTML =
-      `<div id="startTab" class="tab current">${icon('PlugZap')}<b>快速连接</b></div>`;
-    return;
-  }
-  $('tabs').innerHTML = [...sessions.values()]
-    .map(
-      (s) =>
-        `<div class="tab ${s === active ? 'current' : ''}" data-id="${s.id}" title="${esc(s.profile.user + '@' + s.profile.host)}"><span class="dot ${s.phase === 'ready' ? 'ok' : s.phase === 'waiting' ? 'wait' : 'off'}"></span>
+  $('tabs').innerHTML = pages.map((page) => {
+    const s = page.session;
+    const cls = page === currentPage ? 'tab current' : 'tab';
+    if (!s) return `<div class="${cls}" data-start="${page.id}">${icon('PlugZap')}<b>快速连接</b>${
+      pages.length > 1 ? '<button title="关闭标签">' + icon('X') + '</button>' : ''
+    }</div>`;
+    return `<div class="${cls}" data-id="${s.id}" title="${esc(s.profile.user + '@' + s.profile.host)}"><span class="dot ${s.phase === 'ready' ? 'ok' : s.phase === 'waiting' ? 'wait' : 'off'}"></span>
        <b>${esc(s.profile.name || s.profile.host)}</b>
-       <button title="关闭会话">${icon('X')}</button></div>`,
-    )
-    .join('');
+       <button title="关闭会话">${icon('X')}</button></div>`;
+  }).join('');
   $('tabs').querySelector('.current')?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
 }
 function activate(s) {
   if (!s) return;
+  currentPage = s.page;
+  setLanding(false);
   const last = active;
   if (active) active.draft = $('cmd').value;
   active = s;
@@ -719,50 +751,19 @@ function updateStatus(s) {
   if (s.phase === 'waiting') text = '正在连接…';
   $('status').textContent = text || s.profile.name || s.profile.host;
 }
-function removeSession(id, fallback = true) {
+function removeSession(id, fallback = true, restoreStart = false) {
   const s = sessions.get(id);
   if (!s) return;
   send(s, { op: 'close' });
   s.term.dispose();
   s.root.remove();
   sessions.delete(id);
-  if (s === active) {
-    active = null;
-    if (sessions.size) activate([...sessions.values()].at(-1));
-    else if (fallback) showStart();
-  } else renderTabs();
-}
-function closeSession(s) {
-  if (s.phase === 'ready') {
-    confirmBox(
-      '关闭会话',
-      '断开 ' +
-        (s.profile.name || s.profile.host) +
-        ' 的 SSH 连接？' +
-        (s.progress ? '文件传输将被中断。' : ''),
-      '断开',
-      () => removeSession(s.id),
-    );
-  } else removeSession(s.id);
-}
-function askQuit() {
-  if (edit) {
-    closeEditor();
-    return;
-  }
-  if (modal.open) {
-    cancelDialog();
-    return;
-  }
-  const live = [...sessions.values()].filter((s) => s.phase === 'ready');
-  if (live.length)
-    confirmBox(
-      '退出 ReefSSH',
-      `仍有 ${live.length} 个 SSH 会话，退出会断开连接并中止正在进行的传输。`,
-      '退出',
-      () => window.ipc.postMessage('quit'),
-    );
-  else window.ipc.postMessage('quit');
+  const page = s.page;
+  if (s === active) active = null;
+  page.session = null;
+  if (!fallback) return;
+  if (restoreStart && s.fromStart) focusPage(page);
+  else dropPage(page);
 }
 function showPane(pane, unhide = true) {
   if (!active || options.lowLoad) return;
@@ -829,6 +830,7 @@ function receive(m) {
       return;
     case 'profiles':
       profiles = m.profiles;
+      if (m.edited && modal.dataset.editingProfile) closeDialog();
       if (!active) renderQuickHosts();
       if ($('hosts')) showHosts();
       return;
@@ -838,6 +840,11 @@ function receive(m) {
   }
   const s = sessions.get(m.id);
   if (m.type === 'notice') {
+    if (m.op === 'editProfile' && modal.dataset.editingProfile) {
+      $('confirm').disabled = false;
+      error(m.text);
+      return;
+    }
     toast(m.text);
     return;
   }
@@ -853,9 +860,19 @@ function receive(m) {
   switch (m.type) {
     case 'output': {
       const content = m.base64 ? terminalBytes(m.base64) : m.text;
-      s.term.write(content, m.ack ? () => send(s, { op: 'ack' }) : undefined);
+      s.term.write(content, () => {
+        if (m.ack) send(s, { op: 'ack' });
+        if (sessions.has(s.id)) activityOutput(s);
+      });
       break;
     }
+    case 'foreground':
+      receiveForeground(s, m);
+      break;
+    case 'needSecret':
+      s.needSecret = true;
+      nextPending();
+      break;
     case 'hostKey':
       s.key = m;
       nextPending();
@@ -872,6 +889,8 @@ function receive(m) {
       break;
     case 'closed':
       s.phase = 'closed';
+      s.needSecret = false;
+      if (modal.dataset.credential === String(s.id)) closeDialog();
       s.fileBatch = null;
       s.light = null;
       s.collectArgs = false;
@@ -1032,16 +1051,32 @@ function wire() {
   $('quickNew').onclick = () => login();
   $('quickRows').onclick = (e) => {
     const row = e.target.closest('tr[data-profile]');
-    if (row && !modal.open) login(profiles[row.dataset.profile]);
+    if (row) quickConnect(profiles[row.dataset.profile]);
+  };
+  $('quickRows').oncontextmenu = (e) => {
+    const row = e.target.closest('tr[data-profile]');
+    if (!row) return;
+    e.preventDefault();
+    profileMenu(profiles[row.dataset.profile], { x: e.clientX, y: e.clientY });
   };
   $('quickRows').onkeydown = (e) => {
-    if (e.isComposing || e.repeat || !['Enter', ' '].includes(e.key)) return;
-    e.preventDefault();
-    e.target.closest('tr[data-profile]')?.click();
+    if (e.isComposing || e.repeat) return;
+    const row = e.target.closest('tr[data-profile]');
+    if (row && (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))) {
+      e.preventDefault();
+      profileMenu(profiles[row.dataset.profile], row);
+      $('quickEdit')?.focus();
+    } else if (row && ['Enter', ' '].includes(e.key)) {
+      e.preventDefault();
+      row.click();
+    }
   };
   $('new').onclick = () => login();
   $('manage').onclick = manager;
-  $('plus').onclick = () => (profiles.length ? manager() : login());
+  $('plus').onclick = () => {
+    closeQuickPicker();
+    showStart(addPage());
+  };
   $('prefs').onclick = settings;
   $('lowLoad').onclick = toggleLowLoad;
   $('ipCopy').onclick = () => {
@@ -1050,6 +1085,11 @@ function wire() {
   $('tabs').onclick = (e) => {
     const tab = e.target.closest('.tab');
     if (!tab) return;
+    if (tab.hasAttribute('data-start')) {
+      const page = pages.find((item) => item.id === Number(tab.dataset.start));
+      if (page) e.target.closest('button') ? dropPage(page) : focusPage(page);
+      return;
+    }
     const s = sessions.get(+tab.dataset.id);
     if (!s) return;
     if (e.target.closest('button')) closeSession(s);
@@ -1207,6 +1247,7 @@ function wire() {
     (e) => {
       if (modal.open || e.isComposing) return;
       if (!active) {
+        if (e.key === 'Escape') $('popover').hidden = true;
         if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'o') {
           e.preventDefault();
           manager();

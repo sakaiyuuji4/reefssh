@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 
 pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 pub type Storage = Arc<Mutex<Store>>;
+type SecretPrompt = Arc<Mutex<Option<oneshot::Sender<Zeroizing<String>>>>>;
 const WAIT: Duration = Duration::from_secs(18);
 const LIGHT_INTERVAL: Duration = Duration::from_secs(30);
 const BACKGROUND_INTERVAL: Duration = Duration::from_secs(15);
@@ -71,7 +72,9 @@ pub struct Connection {
     file: mpsc::Sender<Value>,
     transfers: mpsc::Sender<Value>,
     tools: mpsc::Sender<Value>,
+    foreground: mpsc::Sender<()>,
     trust: Option<oneshot::Sender<bool>>,
+    prompt: Option<SecretPrompt>,
     credit: Arc<Semaphore>,
     frame_ack: watch::Sender<u64>,
     settings: watch::Sender<MonitorOptions>,
@@ -134,10 +137,12 @@ impl client::Handler for Server {
 
 struct Worker {
     emit: Emit,
+    prompt: Option<SecretPrompt>,
     input: mpsc::Receiver<Value>,
     file: mpsc::Receiver<Value>,
     transfers: mpsc::Receiver<Value>,
     tools: mpsc::Receiver<Value>,
+    foreground: mpsc::Receiver<()>,
     credit: Arc<Semaphore>,
     frame_ack: watch::Receiver<u64>,
     settings: watch::Receiver<MonitorOptions>,
@@ -157,7 +162,14 @@ impl Connection {
         let (ftx, frx) = mpsc::channel(16);
         let (transfers, transfer_rx) = mpsc::channel(32);
         let (tools, requests) = mpsc::channel(2);
+        let (foreground, checks) = mpsc::channel(1);
         let (trust, check) = oneshot::channel();
+        let prompt = (cmd["quick"] == true).then(SecretPrompt::default);
+        let password = if prompt.is_some() {
+            Zeroizing::new(String::new())
+        } else {
+            password
+        };
         let (frame_ack, frames) = watch::channel(0);
         let (settings, changes) = watch::channel(MonitorOptions {
             interval: cmd["interval"].as_u64().unwrap_or(2).clamp(1, 30),
@@ -175,10 +187,12 @@ impl Connection {
         };
         let worker = Worker {
             emit: emit.clone(),
+            prompt: prompt.clone(),
             input: rx,
             file: frx,
             transfers: transfer_rx,
             tools: requests,
+            foreground: checks,
             credit: credit.clone(),
             frame_ack: frames,
             settings: changes,
@@ -197,7 +211,9 @@ impl Connection {
             file: ftx,
             transfers,
             tools,
+            foreground,
             trust: Some(trust),
+            prompt,
             task,
             credit,
             frame_ack,
@@ -219,8 +235,27 @@ impl Connection {
             true
         });
     }
-    pub fn dispatch(&mut self, cmd: Value) -> Result<()> {
+    pub fn dispatch(&mut self, mut cmd: Value) -> Result<()> {
         match cmd["op"].as_str().unwrap_or_default() {
+            "checkForeground" => {
+                // Duplicate close clicks share a single outstanding probe.
+                if let Err(mpsc::error::TrySendError::Closed(_)) = self.foreground.try_send(()) {
+                    bail!("终端已关闭");
+                }
+            }
+            "provideSecret" => {
+                let Value::String(value) = cmd["password"].take() else {
+                    bail!("登录凭据格式错误");
+                };
+                let value = Zeroizing::new(value);
+                let tx = self
+                    .prompt
+                    .as_ref()
+                    .and_then(|prompt| prompt.lock().unwrap().take())
+                    .context("当前会话没有待确认的登录请求")?;
+                tx.send(value)
+                    .map_err(|_| anyhow::anyhow!("登录请求已过期"))?;
+            }
             "trust" => {
                 if let Some(tx) = self.trust.take() {
                     let _ = tx.send(cmd["accept"] == true);
@@ -294,6 +329,19 @@ fn dimensions(cmd: &Value) -> (u32, u32) {
     )
 }
 
+// A reply is accepted once, only after host-key verification. Session close
+// aborts the worker and drops the receiver without queuing a PTY command.
+async fn ask_secret(prompt: &SecretPrompt, emit: &Emit) -> Result<Zeroizing<String>> {
+    let (tx, rx) = oneshot::channel();
+    *prompt.lock().unwrap() = Some(tx);
+    emit(json!({"type":"needSecret"}));
+    let result = timeout(Duration::from_secs(120), rx).await;
+    prompt.lock().unwrap().take();
+    result
+        .context("等待输入登录凭据超时")?
+        .context("登录已取消")
+}
+
 impl Worker {
     async fn start(
         self,
@@ -303,10 +351,12 @@ impl Worker {
     ) -> Result<()> {
         let Self {
             emit,
+            prompt,
             mut input,
             file,
             transfers,
             mut tools,
+            mut foreground,
             credit,
             frame_ack,
             server,
@@ -334,7 +384,12 @@ impl Worker {
         .await
         .context("等待 SSH 握手或确认指纹超时")?
         .context("SSH 握手未完成")?;
+        let fingerprint = verified.get().context("未确认主机指纹")?;
         let auth = if p.key_path.is_empty() {
+            let secret = match &prompt {
+                Some(prompt) => ask_secret(prompt, &emit).await?,
+                None => secret,
+            };
             let auth = timeout(
                 WAIT,
                 session.authenticate_password(&p.user, secret.as_str()),
@@ -344,10 +399,40 @@ impl Worker {
             drop(secret);
             auth
         } else {
-            let key = tokio::task::spawn_blocking(move || {
-                load_secret_key(p.key_path, (!secret.is_empty()).then_some(secret.as_str()))
+            let path = p.key_path.clone();
+            let quick = prompt.is_some();
+            let first = tokio::task::spawn_blocking(move || {
+                let result =
+                    load_secret_key(&path, (!secret.is_empty()).then_some(secret.as_str()));
+                // russh 0.67 may return a DER error for an encrypted PKCS#8
+                // without a passphrase. Only its explicit PEM header qualifies.
+                if quick
+                    && result.is_err()
+                    && std::fs::read_to_string(&path)
+                        .map(Zeroizing::new)
+                        .is_ok_and(|pem| {
+                            pem.lines().next() == Some("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+                                && pem
+                                    .trim_end()
+                                    .ends_with("-----END ENCRYPTED PRIVATE KEY-----")
+                        })
+                {
+                    return Err(russh::keys::Error::KeyIsEncrypted);
+                }
+                result
             })
-            .await?
+            .await?;
+            let key = if let (Some(prompt), Err(russh::keys::Error::KeyIsEncrypted)) =
+                (&prompt, &first)
+            {
+                let phrase = ask_secret(prompt, &emit).await?;
+                tokio::task::spawn_blocking(move || {
+                    load_secret_key(p.key_path, Some(phrase.as_str()))
+                })
+                .await?
+            } else {
+                first
+            }
             .context("读取私钥失败，请检查文件与口令")?;
             let hash = timeout(WAIT, session.best_supported_rsa_hash())
                 .await??
@@ -367,11 +452,7 @@ impl Worker {
             "登录失败，请核对用户名、密码或私钥及服务器的登录方式"
         );
         let session = Arc::new(session);
-        let task_dir = transfer::directory(
-            &transfers_root,
-            &account,
-            verified.get().context("未确认主机指纹")?,
-        );
+        let task_dir = transfer::directory(&transfers_root, &account, fingerprint);
         let mut shell = timeout(WAIT, session.channel_open_session())
             .await
             .context("终端通道超时")??;
@@ -471,6 +552,16 @@ impl Worker {
             }
             std::future::pending::<()>().await
         };
+        let foreground_loop = async {
+            while foreground.recv().await.is_some() {
+                let running = timeout(Duration::from_millis(900), check_foreground(&session))
+                    .await
+                    .ok()
+                    .flatten();
+                let _ = foreground.try_recv();
+                emit(json!({"type":"foreground","running":running}));
+            }
+        };
         let components_settings = settings.clone();
         let components_loop = async {
             while let Some(mut cmd) = tools.recv().await {
@@ -498,6 +589,7 @@ impl Worker {
         };
         tokio::select! {
             result=terminal=>result,
+            _=foreground_loop=>Ok(()),
             _=components_loop=>Ok(()),
             _=transfer::serve(session.clone(), transfers, emit.clone(), task_dir)=>Ok(()),
             _=file_loop=>Ok(()),
@@ -507,6 +599,139 @@ impl Worker {
 }
 
 pub(crate) type Session = client::Handle<Server>;
+
+// An exec channel on this connection normally shares its sshd parent with
+// exactly one PTY leader. No arguments, environment or terminal input needed.
+// The second snapshot also catches a child sharing the foreground process
+// group when job control is disabled. Unsupported shells/ps fail closed.
+const FOREGROUND_CHECK: &str = r#"export LC_ALL=C
+owner=$PPID
+case "$owner" in ''|*[!0-9]*) exit 1;; esac
+row=$(ps --ppid "$owner" -o pid=,ppid=,sid=,pgid=,tpgid=,tty=,comm= |
+  awk '$6 != "?" { n++; row=$0 } END { if (n != 1) exit 1; print row }') || exit 1
+set -f
+set -- $row
+[ "$#" = 7 ] || exit 1
+case "$1" in ''|*[!0-9]*) exit 1;; esac
+printf 'REEFSSH_FG %s\n%s\n' "$owner" "$row"
+ps -s "$1" -o pid=,pgid=,tpgid=,s=
+"#;
+
+fn foreground_state(bytes: &[u8]) -> Option<bool> {
+    let mut lines = std::str::from_utf8(bytes).ok()?.lines();
+    let owner = lines
+        .next()?
+        .strip_prefix("REEFSSH_FG ")?
+        .parse::<u32>()
+        .ok()?;
+    let mut row = lines.next()?.split_ascii_whitespace();
+    let pid = row.next()?.parse::<u32>().ok()?;
+    let parent = row.next()?.parse::<u32>().ok()?;
+    let sid = row.next()?.parse::<u32>().ok()?;
+    let group = row.next()?.parse::<u32>().ok()?;
+    let fg = row.next()?.parse::<u32>().ok()?;
+    let _pty = row.next()?.strip_prefix("pts/")?.parse::<u32>().ok()?;
+    let shell = row.next()?.trim_start_matches('-');
+    if owner <= 1
+        || owner != parent
+        || pid != sid
+        || pid != group
+        || fg == 0
+        || row.next().is_some()
+    {
+        return None;
+    }
+    let mut leader = None;
+    let mut active = false;
+    for line in lines {
+        let mut fields = line.split_ascii_whitespace();
+        let id = fields.next()?.parse::<u32>().ok()?;
+        let pgid = fields.next()?.parse::<u32>().ok()?;
+        let tpgid = fields.next()?.parse::<i64>().ok()?;
+        let state = fields.next()?;
+        if fields.next().is_some() || state.len() != 1 {
+            return None;
+        }
+        if id == pid {
+            if leader.is_some() || pgid != group || tpgid != i64::from(fg) {
+                return None;
+            }
+            leader = Some(state);
+        } else if pgid == fg && tpgid == i64::from(fg) && matches!(state, "R" | "S" | "D") {
+            active = true;
+        }
+    }
+    let state = leader?;
+    if active {
+        return Some(true);
+    }
+    // An exec-replaced shell or a job that changed between snapshots is
+    // ambiguous. Never classify it as safely idle.
+    let known = matches!(
+        shell,
+        "sh" | "bash" | "dash" | "ash" | "zsh" | "fish" | "ksh" | "mksh" | "tcsh" | "csh" | "nu"
+    );
+    (known && fg == group && state == "S").then_some(false)
+}
+
+async fn check_foreground(session: &Session) -> Option<bool> {
+    let mut channel = session.channel_open_session().await.ok()?;
+    channel.exec(true, FOREGROUND_CHECK).await.ok()?;
+    let mut bytes = Vec::new();
+    let mut success = false;
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            ChannelMsg::Data { data } if bytes.len() + data.len() <= 16 * 1024 => {
+                bytes.extend_from_slice(&data);
+            }
+            ChannelMsg::ExitStatus { exit_status: 0 } => success = true,
+            ChannelMsg::Data { .. } | ChannelMsg::ExitStatus { .. } | ChannelMsg::Failure => {
+                return None;
+            }
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    if success {
+        foreground_state(&bytes)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn foreground_probe_distinguishes_jobs_from_background_and_stale_snapshots() {
+    let idle = "REEFSSH_FG 100\n101 100 101 101 101 pts/2 bash\n101 101 101 S\n";
+    let run = "REEFSSH_FG 100\n101 100 101 101 120 pts/2 bash\n101 101 120 S\n120 120 120 R\n";
+    assert_eq!(foreground_state(idle.as_bytes()), Some(false));
+    assert_eq!(foreground_state(run.as_bytes()), Some(true));
+    assert_eq!(
+        foreground_state(format!("{idle}130 130 101 S\n").as_bytes()),
+        Some(false)
+    );
+    assert_eq!(
+        foreground_state(format!("{idle}130 101 101 S\n").as_bytes()),
+        Some(true)
+    );
+    assert_eq!(
+        foreground_state(idle.replace("bash", "vim").as_bytes()),
+        None
+    );
+    assert_eq!(
+        foreground_state(idle.replace("pts/2", "?").as_bytes()),
+        None
+    );
+    assert_eq!(
+        foreground_state(idle.replace("FG 100", "FG 200").as_bytes()),
+        None
+    );
+    assert_eq!(
+        foreground_state(run.replace("101 101 120 S", "101 101 101 S").as_bytes()),
+        None
+    );
+    assert_eq!(foreground_state(b""), None);
+}
+
 // Each component command gets its own non-interactive SSH channel. Never
 // inject a management action into the terminal's current foreground program.
 async fn run_component(session: &Session, cmd: &Value) -> Result<Vec<Value>> {

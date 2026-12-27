@@ -1055,3 +1055,49 @@ async fn monitor_visibility_and_frame_backpressure_are_independent_of_terminal_a
     assert_eq!(full["data"]["summary"], false);
     assert_eq!(full["data"]["processCount"], 8);
 }
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn quick_connect_prompts_after_trust_and_only_for_required_secrets() {
+    fn quick(h: &mut Harness, key: &str) {
+        if h.id != 0 {
+            h.send(json!({"op":"close"}));
+            h.pending.clear();
+        }
+        h.id += 1;
+        h.send(json!({"op":"connect","quick":true,
+            "profile":{"host":"127.0.0.1","port":h.server.port,"user":"dev","keyPath":key}
+        }));
+    }
+    let mut h = Harness::new().await;
+    quick(&mut h, "");
+    h.event("hostKey").await;
+    h.send(json!({"op":"trust","accept":true}));
+    h.event("needSecret").await;
+    h.send(json!({"op":"provideSecret","password":PASSWORD}));
+    h.event("ready").await;
+    h.shell("whoami", "dev").await;
+
+    // Cancelling one prompt must not stall or authenticate the next session.
+    quick(&mut h, "");
+    h.event("needSecret").await;
+    let path = h.scratch.0.join("dev.key");
+    quick(&mut h, path.to_str().unwrap());
+    h.event("ready").await;
+
+    let key = russh::keys::load_secret_key(&path, None).unwrap();
+    let mut pem = Vec::new();
+    let pass = "loopback-only-test-phrase";
+    russh::keys::encode_pkcs8_pem_encrypted(&key, pass.as_bytes(), 10, &mut pem).unwrap();
+    let locked = h.scratch.0.join("encrypted.key");
+    fs::write(&locked, pem).unwrap();
+    quick(&mut h, locked.to_str().unwrap());
+    h.event("needSecret").await;
+    h.send(json!({"op":"provideSecret","password":pass}));
+    h.event("ready").await;
+    let config = fs::read_to_string(h.scratch.0.join("connections.json")).unwrap();
+    assert!(!config.contains(PASSWORD) && !config.contains(pass));
+    let missing = h.scratch.0.join("missing.key");
+    quick(&mut h, missing.to_str().unwrap());
+    h.event("closed").await;
+}

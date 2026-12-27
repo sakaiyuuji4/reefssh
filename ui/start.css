@@ -6,11 +6,7 @@
 #desktop:not(.landing) #welcome {
   display: none;
 }
-#startTab {
-  cursor: default;
-  padding-right: 17px;
-}
-#startTab svg {
+.tab[data-start] > svg {
   color: var(--blue);
 }
 #welcome {

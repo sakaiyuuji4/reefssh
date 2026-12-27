@@ -312,6 +312,36 @@ impl Hub {
                 self.pending.lock().unwrap().entries.remove(key);
                 emit(json!({"type":"historyCleared","key":key}));
             }
+            "editProfile" => {
+                ensure!(
+                    cmd["previous"].is_object() && cmd["profile"].is_object(),
+                    "缺少原连接或新连接信息"
+                );
+                let previous: Profile = serde_json::from_value(cmd["previous"].take())?;
+                let profile: Profile = serde_json::from_value(cmd["profile"].take())?;
+                profile.validate()?;
+                let old_id = previous.id();
+                let new_id = profile.id();
+                let reply = {
+                    let mut db = self.storage.lock().unwrap();
+                    let saved = &db.data.profiles;
+                    let index = saved
+                        .iter()
+                        .position(|p| p == &previous)
+                        .context("原连接已被更改或移除，请重新打开编辑窗口")?;
+                    for (i, other) in saved.iter().enumerate() {
+                        if i != index {
+                            let id = other.id();
+                            ensure!(id != old_id, "原连接记录重复，请先核对连接列表");
+                            ensure!(id != new_id, "该主机、端口和账号已存在，请勿重复保存");
+                        }
+                    }
+                    // Trust, history, notes and groups belong to their original keys.
+                    db.change(|data| data.profiles[index] = profile)?;
+                    json!({"type":"profiles","profiles":db.data.profiles,"edited":true})
+                };
+                emit(reply);
+            }
             "profile" | "remove" => {
                 let p: Profile = serde_json::from_value(cmd["profile"].take())?;
                 p.validate()?;
@@ -485,6 +515,77 @@ mod tests {
             let _ = fs::remove_file(self.0.with_extension("lock"));
             let _ = fs::remove_dir(self.0.parent().unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn profile_edits_keep_the_row_and_leave_private_data_at_its_original_keys() {
+        let scratch = Scratch::new("edit");
+        let first = json!({"name":"共享","host":"one","port":22,"user":"u","keyPath":""});
+        let old = json!({"name":"旧名","host":"two","port":22,"user":"dev","keyPath":"id_old"});
+        let last = json!({"name":"末尾","host":"three","port":22,"user":"u","keyPath":""});
+        let initial = json!({
+            "profiles":[first,old,last], "options":{"keep":true},
+            "hosts":{"[two]:22":"old-fingerprint","[four]:2200":"known-fingerprint"},
+            "commands":{"dev@[two]:22":["pwd"]},
+            "groups":{"dev@[two]:22":[{"name":"查看","commands":"ls","dir":"/tmp"}]},
+            "notes":{"local":"保留"}
+        });
+        fs::write(&scratch.0, initial.to_string()).unwrap();
+        let mut send = scratch.client();
+        let mut rename = old.clone();
+        rename["name"] = json!("共享");
+        rename["keyPath"] = json!("");
+        let edit = |previous: &Value, next: &Value| json!({"op":"editProfile","previous":previous,"profile":next});
+        let reply = send(edit(&old, &rename));
+        assert_eq!(reply["profiles"], json!([first, rename, last]));
+        let saved = fs::read(&scratch.0).unwrap();
+        let new = json!({"name":"新名","host":"four","port":2200,"user":"ops","keyPath":"id_new"});
+        let mut collision = first.clone();
+        collision["host"] = json!("ONE");
+        let mut invalid = new.clone();
+        invalid["port"] = json!(0);
+        for bad in [
+            edit(&old, &new),
+            edit(&rename, &collision),
+            edit(&rename, &invalid),
+            edit(&new, &rename),
+        ] {
+            let error = send(bad);
+            assert_eq!(error["type"], "notice");
+            assert_eq!(error["op"], "editProfile");
+            assert_eq!(fs::read(&scratch.0).unwrap(), saved);
+        }
+        let mut request = edit(&rename, &new);
+        request["profile"]["password"] = json!("not-for-disk");
+        let reply = send(request);
+        assert_eq!(
+            reply,
+            json!({"type":"profiles","profiles":[first,new,last],"edited":true})
+        );
+        drop(send);
+        let raw = fs::read_to_string(&scratch.0).unwrap();
+        assert!(!raw.contains("not-for-disk"));
+        let persisted: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(persisted["profiles"], reply["profiles"]);
+        for field in ["hosts", "commands", "groups", "notes"] {
+            assert_eq!(persisted[field], initial[field]);
+        }
+    }
+
+    #[tokio::test]
+    async fn profile_edits_reject_ambiguous_legacy_rows() {
+        let scratch = Scratch::new("edit-duplicate");
+        let old = json!({"host":"server","port":22,"user":"a"});
+        let mut other = old.clone();
+        other["host"] = json!("SERVER");
+        other["name"] = json!("另一条");
+        let initial = json!({"profiles":[old,other]}).to_string();
+        fs::write(&scratch.0, &initial).unwrap();
+        let reply = scratch.client()(json!({
+            "op":"editProfile","previous":old,"profile":{"host":"new","port":22,"user":"a"}
+        }));
+        assert_eq!(reply["type"], "notice");
+        assert_eq!(fs::read_to_string(&scratch.0).unwrap(), initial);
     }
 
     #[tokio::test]

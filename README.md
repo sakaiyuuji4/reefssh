@@ -33,7 +33,8 @@ Both installers let you open ReefSSH when installation finishes. Neither has a v
 1. Start from **欢迎来到 ReefSSH** if your server list is empty and choose **新建 SSH 连接**. Subsequent launches show [your saved Linux servers](docs/home.png) with their names, addresses, and usernames. The installer contains no test servers, saved profiles, credentials, or plugins.
 2. Enter a name, host or IP address, SSH port (default `22`), and Linux username. Use a password or a local private key. Select **保存连接信息** to save the profile. Passwords, private key contents, and passphrases are never saved.
 3. Verify the server fingerprint through a trusted channel before accepting it. If the key changes, ReefSSH shows both fingerprints so you can investigate.
-4. Open one tab per session. Drag a divider to resize a pane, or double-click it to restore the default. Closing the last session returns to the start page.
+4. Click a saved server to connect in the current quick-connect tab. Right-click to edit or remove it. The folder button opens a compact server list. Use **+** to start another session alongside the current one.
+5. Idle tabs close immediately. An active transfer or foreground program prompts for confirmation. With a custom shell prompt or limited process visibility, detection can be approximate. Drag a divider to resize a pane, or double-click it to restore the default.
 
 ## Monitoring
 
@@ -101,7 +102,7 @@ ReefSSH ships with the terminal, monitoring, file browser, and commands. The fiv
 | --- | --- |
 | Ctrl+Shift+C / Ctrl+Shift+V | Copy / paste |
 | Ctrl+Shift+F | Search terminal scrollback |
-| Ctrl+Shift+O | Open the connection manager |
+| Ctrl+Shift+O | Toggle the server list |
 | Alt+H / Alt+D | Search command history / edit remote path |
 | F11 | Focus the terminal |
 

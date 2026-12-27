@@ -46,6 +46,8 @@ fn document() -> String {
         "\n",
         include_str!("../ui/start.css"),
         "\n",
+        include_str!("../ui/quick-picker.css"),
+        "\n",
         include_str!("../ui/components.css"),
         "\n",
         include_str!("../ui/transfers.css")
@@ -61,6 +63,8 @@ fn document() -> String {
         include_str!("../ui/commands.js"),
         include_str!("../ui/components.js"),
         include_str!("../ui/transfers.js"),
+        include_str!("../ui/quick-picker.js"),
+        include_str!("../ui/disconnect.js"),
         include_str!("../ui/app.js"),
     ]
     .into_iter()
