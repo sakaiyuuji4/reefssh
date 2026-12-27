@@ -15,14 +15,14 @@ The Rust backend handles SSH, host verification, file transfers, and Linux metri
 
 ## Download and launch
 
-Use the [source build instructions](#build-from-source) for this checkout. Check [Releases](https://github.com/sakaiyuuji4/reefssh/releases) for published versions. For a particular build, sign in to GitHub and look for a successful [Package ReefSSH](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml) run for **the same commit**. Check the **Artifacts** section for the files below. Earlier runs may use a different packaging format. GitHub’s **Code → Download ZIP** contains source code.
+Download the installers from [Releases](https://github.com/sakaiyuuji4/reefssh/releases/latest). The filenames below use v0.3.0 as an example. For a specific commit, open the matching [Actions run](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml) and look under **Artifacts**. Local builds and workflow artifacts omit the version number. See [Build from source](#build-from-source) for local builds.
 
 | Platform | Installer | Install location |
 | --- | --- | --- |
-| Windows x64 | `ReefSSH-Windows-x64-Setup.exe` | The default installs for your account inside your user profile. All-user installations require UAC approval and a directory under `Program Files` or `Program Files (x86)` on a local fixed drive. Browse to a parent such as `C:\Program Files` or `D:\Program Files` to append the `ReefSSH` subfolder. Requires the Microsoft Edge WebView2 Runtime. |
-| macOS 13+ · Apple silicon and Intel | `ReefSSH-macOS-universal.dmg` | Open the disk image and run `安装 ReefSSH.app`. The default is `~/Applications`, with custom paths inside your home folder. All-user installs require administrator privileges and use `/Applications` or `/Volumes/<volume>/Applications`, including their subfolders. |
+| Windows x64 | `ReefSSH-v0.3.0-Windows-x64-Setup.exe` | The default installs for your account inside your user profile. All-user installations require UAC approval and a directory under `Program Files` or `Program Files (x86)` on a local fixed drive. Browse to a parent such as `C:\Program Files` or `D:\Program Files` to append the `ReefSSH` subfolder. Requires the Microsoft Edge WebView2 Runtime. |
+| macOS 13+ · Apple silicon and Intel | `ReefSSH-v0.3.0-macOS-universal.dmg` | Open the disk image and run `安装 ReefSSH.app`. The default is `~/Applications`, with custom paths inside your home folder. All-user installs require administrator privileges and use `/Applications` or `/Volumes/<volume>/Applications`, including their subfolders. |
 
-Both installers let you open ReefSSH when installation finishes. Neither has a verified publisher signature. The macOS build uses ad hoc signing and has no Apple notarization. Verify the build source before running it. If the release lists SHA-256 digests, compare your file using `Get-FileHash .\ReefSSH-Windows-x64-Setup.exe -Algorithm SHA256` in PowerShell or `shasum -a 256 ReefSSH-macOS-universal.dmg` in Terminal.
+Both installers let you open ReefSSH when installation finishes. Neither has a verified publisher signature. The macOS build uses ad hoc signing and has no Apple notarization. Verify the build source before running it. If the release lists SHA-256 digests, compare your file using `Get-FileHash .\ReefSSH-v0.3.0-Windows-x64-Setup.exe -Algorithm SHA256` in PowerShell or `shasum -a 256 ReefSSH-v0.3.0-macOS-universal.dmg` in Terminal.
 
 **Reinstalling?** Uninstall the old version first and keep your data to preserve settings.
 

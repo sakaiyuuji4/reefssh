@@ -161,6 +161,10 @@ jobs:
             python3 -I -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a stable Cargo version"; exit 1; }
           tag="v$version"
+          windows_name="ReefSSH-${tag}-Windows-x64-Setup.exe"
+          macos_name="ReefSSH-${tag}-macOS-universal.dmg"
+          mv -- assets/ReefSSH-Windows-x64-Setup.exe "assets/$windows_name"
+          mv -- assets/ReefSSH-macOS-universal.dmg "assets/$macos_name"
           releases="$(gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name')"
           if grep -Fxq -- "$tag" <<< "$releases"; then
             echo "A release or draft already exists for $tag"
@@ -173,15 +177,15 @@ jobs:
           gh api --method POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
             --title "ReefSSH $tag · Windows 与 macOS 安装包" --notes-file - \
-            assets/ReefSSH-Windows-x64-Setup.exe assets/ReefSSH-macOS-universal.dmg <<EOF
+            "assets/$windows_name" "assets/$macos_name" <<EOF
           ## 安装说明
 
-          - Windows x64 请运行 ReefSSH-Windows-x64-Setup.exe。安装包未做代码签名，系统可能提示发布者未知。
-          - macOS 13 或更新版本请打开 ReefSSH-macOS-universal.dmg，支持 Apple Silicon 和 Intel。应用仅做临时签名，未经 Apple Developer ID 签名或公证。
+          - Windows x64 请运行 $windows_name。安装包未做代码签名，系统可能提示发布者未知。
+          - macOS 13 或更新版本请打开 $macos_name，支持 Apple Silicon 和 Intel。应用仅做临时签名，未经 Apple Developer ID 签名或公证。
           - 插件独立分发。两个安装包都只包含主程序及其运行所需文件，插件需在应用内另行添加。
 
           ## SHA-256
 
-              $WINDOWS_SHA256  ReefSSH-Windows-x64-Setup.exe
-              $MACOS_SHA256  ReefSSH-macOS-universal.dmg
+              $WINDOWS_SHA256  $windows_name
+              $MACOS_SHA256  $macos_name
           EOF

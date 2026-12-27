@@ -15,14 +15,14 @@ Rust 负责 SSH、SFTP、主机指纹校验和指标采集。界面使用 Window
 
 ## 下载和启动
 
-要使用手头的源码版本，请先[从源码构建](#从源码构建)。已发布版本可查看 [Releases](https://github.com/sakaiyuuji4/reefssh/releases)。如需指定构建，可登录 GitHub，在[打包记录](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml)中查找**对应提交**的成功构建，在 **Artifacts** 中核对文件名。较早构建的产物格式可能不同。GitHub 的 **Code → Download ZIP** 提供源码。
+在 [Releases](https://github.com/sakaiyuuji4/reefssh/releases/latest) 的 **Assets** 下下载安装包。下表以 v0.3.0 为例。要下载指定提交的构建，请登录 GitHub，在[打包记录](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml)中找到对应提交，查看 **Artifacts**。Actions 构建产物和[本地构建](#从源码构建)的文件名省略版本号。
 
 | 系统 | 安装包 | 安装位置 |
 | --- | --- | --- |
-| Windows x64 | `ReefSSH-Windows-x64-Setup.exe` | 双击运行，默认仅为当前用户安装，路径限于用户目录。选择「所有用户」时，路径限于本地固定磁盘的 `Program Files` 或 `Program Files (x86)` 下，需通过 UAC 授权。浏览选择 `C:\Program Files` 或 `D:\Program Files` 等父目录后，会自动添加 `ReefSSH` 子目录。需要 Microsoft Edge WebView2 运行时。 |
-| macOS 13 或更高版本，Apple 芯片及 Intel | `ReefSSH-macOS-universal.dmg` | 打开磁盘映像，运行 `安装 ReefSSH.app`。默认安装到 `~/Applications`，可在个人主目录内更改。选择「所有用户」时需管理员授权，可选 `/Applications`、`/Volumes/卷名/Applications` 或其子目录。 |
+| Windows x64 | `ReefSSH-v0.3.0-Windows-x64-Setup.exe` | 双击运行，默认仅为当前用户安装，路径限于用户目录。选择「所有用户」时，路径限于本地固定磁盘的 `Program Files` 或 `Program Files (x86)` 下，需通过 UAC 授权。浏览选择 `C:\Program Files` 或 `D:\Program Files` 等父目录后，会自动添加 `ReefSSH` 子目录。需要 Microsoft Edge WebView2 运行时。 |
+| macOS 13 或更高版本，Apple 芯片及 Intel | `ReefSSH-v0.3.0-macOS-universal.dmg` | 打开磁盘映像，运行 `安装 ReefSSH.app`。默认安装到 `~/Applications`，可在个人主目录内更改。选择「所有用户」时需管理员授权，可选 `/Applications`、`/Volumes/卷名/Applications` 或其子目录。 |
 
-两个系统均可在安装完成后选择启动 ReefSSH。两版均无正式发布者签名，macOS 版使用本地临时签名，未经 Apple 公证。请先核对来源与构建记录。发布页如附 SHA-256 摘要，可在下载目录中运行 PowerShell 命令 `Get-FileHash .\ReefSSH-Windows-x64-Setup.exe -Algorithm SHA256` 或 macOS 终端命令 `shasum -a 256 ReefSSH-macOS-universal.dmg`，对照摘要。
+两个系统均可在安装完成后选择启动 ReefSSH。两版均无正式发布者签名，macOS 版使用本地临时签名，未经 Apple 公证。请先核对来源与构建记录。发布页如附 SHA-256 摘要，可在下载目录中运行 PowerShell 命令 `Get-FileHash .\ReefSSH-v0.3.0-Windows-x64-Setup.exe -Algorithm SHA256` 或 macOS 终端命令 `shasum -a 256 ReefSSH-v0.3.0-macOS-universal.dmg`，对照摘要。
 
 **重新安装**　先卸载旧版。如需沿用原有设置，卸载时保留本地数据。
 
