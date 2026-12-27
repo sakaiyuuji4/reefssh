@@ -209,6 +209,11 @@ impl Hub {
                 );
                 return;
             }
+            if op == "componentTerminal" {
+                (self.emit)(json!({"type":"terminalClosed","id":id,
+                    "terminalId":cmd["terminalId"].as_u64(),"error":e.to_string()}));
+                return;
+            }
             if op == "componentStream" {
                 (self.emit)(
                     json!({"type":"streamData","id":id,"streamId":cmd["streamId"],"done":true,"error":e.to_string()}),
@@ -430,7 +435,7 @@ impl Hub {
                 self.history_cleanup_pending = false;
                 self.keep_history = keep;
                 drop(storage);
-                for session in self.sessions.values() {
+                for session in self.sessions.values_mut() {
                     session.link.low_load(low_load);
                 }
             }
@@ -653,7 +658,7 @@ impl Hub {
                     .link
                     .dispatch(cmd.clone())?;
             }
-            "component" | "componentStream" => {
+            "component" | "componentStream" | "componentTerminal" => {
                 // Keep routing fields for dispatch errors without cloning the script.
                 let mut request = cmd.clone();
                 self.plugins.authorize(&mut request)?;
@@ -665,7 +670,10 @@ impl Hub {
             }
             _ => match self.sessions.get_mut(&id) {
                 Some(s) => s.link.dispatch(cmd.take())?,
-                None if op == "ack" || op == "resize" => {}
+                None if matches!(
+                    op,
+                    "ack" | "resize" | "terminalAck" | "terminalClose" | "terminalResize"
+                ) => {}
                 None => bail!(tr("会话未连接", "Not connected")),
             },
         }
@@ -768,6 +776,24 @@ mod tests {
             let _ = fs::remove_file(self.0.with_extension("lock"));
             let _ = fs::remove_dir(self.0.parent().unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn untrusted_terminal_requests_return_a_scoped_error() {
+        let scratch = Scratch::new("plugin-terminal");
+        let reply = scratch.client()(json!({
+            "op":"componentTerminal","id":42,"terminalId":7,"tool":"docker",
+            "action":"terminal","remoteRuntime":"sh","remoteSource":"untrusted text"
+        }));
+        assert_eq!(reply["type"], "terminalClosed");
+        assert_eq!(reply["id"], 42);
+        assert_eq!(reply["terminalId"], 7);
+        assert!(
+            reply["error"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty())
+        );
+        assert!(!reply.to_string().contains("untrusted text"));
     }
 
     #[tokio::test]

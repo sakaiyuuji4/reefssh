@@ -15,22 +15,24 @@ The native Rust client uses [Iced](https://github.com/iced-rs/iced) for the inte
 
 ## Interface language
 
-ReefSSH **v0.5.2** shows plugin controls while data loads, lets you edit Nginx blocks in place and exports text from the preview. It also improves concurrent file saves and transfer recovery.
+ReefSSH **v0.5.3** adds in-app updates, in-place upgrades and interactive Docker terminals.
 
 The default is Simplified Chinese. Click the gear in the upper-right corner to open **Settings**. In the **Language** row at the top, choose **English**, then click the blue **Save** button at the bottom right. The interface switches immediately and remembers your choice. Server output and plugin content stay in their original languages.
 
 ## Download and launch
 
-Get the installer for your system from [GitHub Releases](https://github.com/sakaiyuuji4/reefssh/releases/latest). The filenames below are examples for v0.5.2. To download a build for a specific commit, sign in to GitHub, open the matching [workflow run](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml), and look under **Artifacts**. Starting in v0.5.1, workflow downloads include the version in the filename. [Local builds](#build-from-source) keep the shorter names.
+Get the installer for your system from [GitHub Releases](https://github.com/sakaiyuuji4/reefssh/releases/latest). The filenames below are examples for v0.5.3. To download a build for a specific commit, sign in to GitHub, open the matching [workflow run](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml), and look under **Artifacts**. Starting in v0.5.1, workflow downloads include the version in the filename. [Local builds](#build-from-source) keep the shorter names.
 
 | Platform | Installer | Install location |
 | --- | --- | --- |
-| Windows x64 | `ReefSSH-v0.5.2-Windows-x64-Setup.exe` | The default installs for your account inside your user profile. All-user installations require UAC approval and a directory under `Program Files` or `Program Files (x86)` on a local fixed drive. Browse to a parent such as `C:\Program Files` or `D:\Program Files` to append the `ReefSSH` subfolder. |
-| macOS 13+ · Apple silicon and Intel | `ReefSSH-v0.5.2-macOS-universal.dmg` | Open the disk image and launch the installer inside. The default is `~/Applications`, with custom paths inside your home folder. All-user installs require administrator privileges and use `/Applications` or `/Volumes/<volume>/Applications`, including their subfolders. |
+| Windows x64 | `ReefSSH-v0.5.3-Windows-x64-Setup.exe` | The default installs for your account inside your user profile. All-user installations require UAC approval and a directory under `Program Files` or `Program Files (x86)` on a local fixed drive. Browse to a parent such as `C:\Program Files` or `D:\Program Files` to append the `ReefSSH` subfolder. |
+| macOS 13+ · Apple silicon and Intel | `ReefSSH-v0.5.3-macOS-universal.dmg` | Open the disk image and launch the installer inside. The default is `~/Applications`, with custom paths inside your home folder. All-user installs require administrator privileges and use `/Applications` or `/Volumes/<volume>/Applications`, including their subfolders. |
 
-Both installers let you open ReefSSH when installation finishes. Neither has a verified publisher signature. The macOS build uses ad hoc signing and has no Apple notarization. Verify the build source before running it. If the release lists SHA-256 digests, compare your file using `Get-FileHash .\ReefSSH-v0.5.2-Windows-x64-Setup.exe -Algorithm SHA256` in PowerShell or `shasum -a 256 ReefSSH-v0.5.2-macOS-universal.dmg` in Terminal.
+Both installers let you open ReefSSH when installation finishes. Neither has a verified publisher signature. The macOS build uses ad hoc signing and has no Apple notarization. Verify the build source before running it. If the release lists SHA-256 digests, compare your file using `Get-FileHash .\ReefSSH-v0.5.3-Windows-x64-Setup.exe -Algorithm SHA256` in PowerShell or `shasum -a 256 ReefSSH-v0.5.3-macOS-universal.dmg` in Terminal.
 
-**Reinstalling?** Uninstall the old version first and keep your data to preserve settings.
+**Upgrading** from v0.5.2 or earlier? Quit ReefSSH and open the new installer. Confirm the detected location and scope, or select the original location if your custom path was missed. Settings and external plugins are preserved. Windows Setup installs separately from portable copies.
+
+From v0.5.3 onward, select **Check for updates** in Settings. ReefSSH checks stable GitHub releases using the system curl. When available, a smaller matching delta reconstructs the installer locally with digest verification. If a delta is unavailable or fails, you can choose the full package. Confirm before quitting. On macOS, run the installer inside the disk image that opens.
 
 **Uninstall** using Windows Settings or the Windows uninstaller, or run the uninstaller included in the macOS disk image. Both keep [local data](#local-data) by default. Removing data takes a second confirmation and affects only the current account. Downloads and external plugin directories are left in place. To reinstall into the same Windows folder, move any remaining files such as `plugins` out first, then move them back after installation.
 
@@ -139,11 +141,11 @@ Choose **New group**, name it, and enter one or more commands. Use the folder op
 
 ## External plugins
 
-ReefSSH includes the terminal, monitoring, file browser, and commands. The five plugins below live in a separate repository. Obtain their folders separately and keep them on your computer. Plugin authors supply their own labels and messages, which may appear in another language.
+The terminal, monitors, file browser and commands are built in. The repository’s [plugins](plugins/) directory contains five optional plugins, distributed separately from the installers. Plugins can supply their own labels and messages.
 
 The native client uses **plugin API 2**. Each plugin folder contains a `plugin.json` manifest with `"api": 2`, a `view.json` interface definition, and one remote script (`remote.sh`, `remote.js`, or `remote.py`). When upgrading from v0.3.0, replace plugins that use JavaScript views.
 
-**Portable setup.** Place the five folders from plugin revision `0e196b8` inside `plugins` next to `ReefSSH.exe` or alongside `ReefSSH.app` on macOS. On startup, ReefSSH checks the complete set against its expected SHA-256 digest. Connect to a server with **Low load** off, click **+** in the lower pane and select **Add** next to a plugin. Only opening its tab starts a server request.
+**Portable setup.** Place the five matching plugin folders from this release inside `plugins` next to `ReefSSH.exe` or alongside `ReefSSH.app` on macOS. On startup, ReefSSH checks the complete set against its expected SHA-256 digest. Connect to a server with **Low load** off, click **+** in the lower pane and select **Add** next to a plugin. Only opening its tab starts a server request.
 
 **Custom setup.** A manually selected folder takes precedence. Use this option for other versions, edited files or a subset of plugins. **Disconnect** also disables automatic discovery on subsequent launches.
 
@@ -157,7 +159,7 @@ The native client uses **plugin API 2**. Each plugin folder contains a `plugin.j
 | Plugin | Use |
 | --- | --- |
 | PM2 | Manage projects, check CPU and memory, and follow the output or error log using **Live**. Right-click a row to open the first available log. Requires readable log files, `pm2`, `node` and a running PM2 daemon. |
-| Docker | Inspect and control containers. Right-click a container to follow logs, starting with the last 200 lines. You can pause, resume or change the line count. Requires Docker CLI access. Check logs for secrets before sharing. |
+| Docker | Right-click a container to follow its logs. Select **Terminal** on a running container and choose Bash or sh. By default Docker uses the container’s configured user. **Run as root** selects UID 0. Closing the terminal keeps the host SSH session open. Requires Docker CLI access and the selected shell in the image. |
 | Nginx | Browse the main configuration and supported `include` files. Click the pencil on a card to edit that block, including its children. Saving checks the file version and leaves the running service alone. Validate before reloading. Nonstandard installations such as BaoTa and OpenResty can limit validation, site creation and reload. New sites require a directory enabled in the `http` context. |
 | Caddy | Switch between `/etc/caddy/Caddyfile` and supported `import` files. Review any proposed addition to the main file. |
 | firewalld | Inspect zones, services, and runtime TCP/UDP rules. Start monitoring to see inbound and outbound traffic, available process names, and PIDs per local port. Requires `firewall-cmd` and `ss`. |

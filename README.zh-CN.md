@@ -15,22 +15,24 @@ ReefSSH 是一款适用于 **Windows 和 macOS** 的 SSH 客户端。连接 Linu
 
 ## 界面语言
 
-ReefSSH **v0.5.2** 支持插件界面即时显示、Nginx 配置分块编辑和预览内容导出，并改进了并发保存保护与传输中断处理。
+ReefSSH **v0.5.3** 新增设置内更新、安装位置识别和 Docker 容器终端。
 
 首次启动默认使用简体中文。点击右上角齿轮打开「设置」，在顶部「语言」一栏选择语言，点右下角「保存」后立即切换。下次启动沿用上次选择。服务器输出和插件提供的内容保留原文。
 
 ## 下载和启动
 
-在 [GitHub 发布页](https://github.com/sakaiyuuji4/reefssh/releases/latest)下载对应系统的安装包。下表以 v0.5.2 为例。需要某次提交的构建时，请登录 GitHub，在[打包记录](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml)中打开对应任务，下载构建产物。从 v0.5.1 起，工作流产物的文件名包含版本号。[本地构建](#从源码构建)仍使用短文件名。
+在 [GitHub 发布页](https://github.com/sakaiyuuji4/reefssh/releases/latest)下载对应系统的安装包。下表以 v0.5.3 为例。需要某次提交的构建时，请登录 GitHub，在[打包记录](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml)中打开对应任务，下载构建产物。从 v0.5.1 起，工作流产物的文件名包含版本号。[本地构建](#从源码构建)仍使用短文件名。
 
 | 系统 | 安装包 | 安装位置 |
 | --- | --- | --- |
-| Windows x64 | `ReefSSH-v0.5.2-Windows-x64-Setup.exe` | 双击运行，默认仅为当前用户安装，路径限于用户目录。选择「所有用户」时，路径限于本地固定磁盘的 `Program Files` 或 `Program Files (x86)` 下，需通过 UAC 授权。浏览选择 `C:\Program Files` 或 `D:\Program Files` 等父目录后，会自动添加 `ReefSSH` 子目录。 |
-| macOS 13 或更高版本，Apple 芯片及 Intel | `ReefSSH-v0.5.2-macOS-universal.dmg` | 打开磁盘映像，运行 `安装 ReefSSH.app`。默认安装到 `~/Applications`，可在个人主目录内更改。选择「所有用户」时需管理员授权，可选 `/Applications`、`/Volumes/卷名/Applications` 或其子目录。 |
+| Windows x64 | `ReefSSH-v0.5.3-Windows-x64-Setup.exe` | 双击运行，默认仅为当前用户安装，路径限于用户目录。选择「所有用户」时，路径限于本地固定磁盘的 `Program Files` 或 `Program Files (x86)` 下，需通过 UAC 授权。浏览选择 `C:\Program Files` 或 `D:\Program Files` 等父目录后，会自动添加 `ReefSSH` 子目录。 |
+| macOS 13 或更高版本，Apple 芯片及 Intel | `ReefSSH-v0.5.3-macOS-universal.dmg` | 打开磁盘映像，运行 `安装 ReefSSH.app`。默认安装到 `~/Applications`，可在个人主目录内更改。选择「所有用户」时需管理员授权，可选 `/Applications`、`/Volumes/卷名/Applications` 或其子目录。 |
 
-两个系统均可在安装完成后选择启动 ReefSSH。两版均无正式发布者签名，macOS 版使用本地临时签名，未经 Apple 公证。请先核对来源与构建记录。发布页如附 SHA-256 摘要，可在下载目录中运行 PowerShell 命令 `Get-FileHash .\ReefSSH-v0.5.2-Windows-x64-Setup.exe -Algorithm SHA256` 或 macOS 终端命令 `shasum -a 256 ReefSSH-v0.5.2-macOS-universal.dmg`，对照摘要。
+两个系统均可在安装完成后选择启动 ReefSSH。两版均无正式发布者签名，macOS 版使用本地临时签名，未经 Apple 公证。请先核对来源与构建记录。发布页如附 SHA-256 摘要，可在下载目录中运行 PowerShell 命令 `Get-FileHash .\ReefSSH-v0.5.3-Windows-x64-Setup.exe -Algorithm SHA256` 或 macOS 终端命令 `shasum -a 256 ReefSSH-v0.5.3-macOS-universal.dmg`，对照摘要。
 
-**重新安装**　先卸载旧版。如需沿用原有设置，卸载时保留本地数据。
+**升级**　从 v0.5.2 或更早版本升级时，退出旧版，打开新安装器并确认原目录与安装范围。若未找到自定义路径，请手动选择原位置。安装器保留设置和外置插件。Windows 便携版仍在原处，安装版单独安装。
+
+从 v0.5.3 开始，在「设置」里点「检查更新」。有更小的匹配增量包时优先下载增量，在本机重建安装器并校验。没有匹配版本或增量失败时，可选择下载完整包。确认后才会退出，macOS 请在打开的磁盘映像中运行安装器。更新只检查 GitHub 上的正式版，使用系统自带的 curl。
 
 **卸载**　Windows 可用系统「设置」或卸载工具，macOS 可打开磁盘映像中的 `卸载 ReefSSH.app`。默认保留[本地数据](#本地数据)。选择删除数据后还需再次确认，仅清理当前账号的数据，保留下载文件和外部插件目录。 Windows 原址重装前，请将保留的 `plugins` 等文件移出安装目录，装好后再移回。
 
@@ -139,11 +141,11 @@ ReefSSH **v0.5.2** 支持插件界面即时显示、Nginx 配置分块编辑和�
 
 ## 外部插件
 
-终端、监控、文件和命令是基础功能。下列五个插件由独立仓库维护，需另行取得源码并保存在本机。插件内的名称和提示由插件作者提供，可能与客户端的界面语言不同。
+终端、监控、文件和命令是基础功能。五个可选插件放在仓库的 [plugins](plugins/) 目录中，安装包不含插件。插件内的名称和提示可能与客户端的界面语言不同。
 
 原生客户端使用**第 2 版插件接口**。每个插件目录包含声明 `"api": 2` 的 `plugin.json`、描述界面的 `view.json` 和一个服务器脚本（`remote.sh`、`remote.js` 或 `remote.py`）。从 v0.3.0 升级时，请替换使用旧版 JavaScript 视图的插件。
 
-**便携版**　将插件仓库 `0e196b8` 版本的五个插件文件夹放进 `plugins`，与 `ReefSSH.exe` 同级（macOS 放在 `ReefSSH.app` 旁边）。启动时会校验整套插件的 SHA-256 摘要。连接服务器并关闭「低负载」，点下方面板右上角的「＋」，再点插件旁的「添加」。只有打开插件标签后才会向服务器发出请求。
+**便携版**　将本版本的五个插件文件夹放进 `plugins`，与 `ReefSSH.exe` 同级（macOS 放在 `ReefSSH.app` 旁边）。启动时会校验整套插件的 SHA-256 摘要。连接服务器并关闭「低负载」，点下方面板右上角的「＋」，再点插件旁的「添加」。只有打开插件标签后才会向服务器发出请求。
 
 **自选目录**　手动选择的目录优先。其他版本、修改过的插件或单个插件可按下方步骤加载。点击「断开目录」后，重新启动也不会自动加载。
 
@@ -157,7 +159,7 @@ ReefSSH **v0.5.2** 支持插件界面即时显示、Nginx 配置分块编辑和�
 | 插件 | 功能和前提 |
 | --- | --- |
 | PM2 | 管理项目、查看 CPU 和内存，用「实时预览」跟踪输出日志或错误日志。右键项目可直接打开首个可用日志。需有日志读取权限、`pm2`、`node` 和已运行的 PM2 守护进程。 |
-| Docker | 查看和管理容器。右键容器行即可实时预览日志，默认从最近 200 行开始，可暂停、继续或调整行数。需有权使用 Docker 命令行工具。日志可能含凭据，分享前请核对。 |
+| Docker | 右键容器查看实时日志。在运行中的容器行点「终端」，选 Bash 或 sh。默认使用容器配置的用户，勾选「以 root 用户运行」则使用 UID 0。关闭临时终端保留主机 SSH 会话。需要 Docker 命令行权限和镜像中已有的 Shell。 |
 | Nginx | 查看主配置和支持的 `include` 文件。点卡片上的铅笔编辑该模块及其子模块。保存会核对远端文件版本，服务不会自动重载。请先校验再重载。宝塔、OpenResty 等非标准安装的校验、新增代理和重载功能可能受限。新增代理需要 `http` 段已启用配置目录。 |
 | Caddy | 切换查看 `/etc/caddy/Caddyfile` 和支持的 `import` 文件。预览时请核对是否需要向主文件追加导入规则。 |
 | firewalld | 查看区域、服务和临时 TCP/UDP 规则。点「监控流量」查看各本地端口的流入、流出速率及可见的进程名和 PID。需 `firewall-cmd` 和 `ss`。 |

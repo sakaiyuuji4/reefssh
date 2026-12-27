@@ -434,6 +434,7 @@ fn preview_layout_without_window() {
 }
 mod auth;
 mod config_cards;
+mod container_terminal;
 mod history;
 mod plugin_table;
 mod redraw;

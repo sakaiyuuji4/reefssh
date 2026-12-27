@@ -138,6 +138,11 @@ fn matches(f: &Filter, row: &Value) -> bool {
 fn available(c: &Command, row: &Value) -> bool {
     c.when.as_ref().is_none_or(|test| matches(test, row))
         && c.bind.values().all(|k| !row[k].is_null())
+        && (c.result != "terminal"
+            || crate::components::terminal_identity(
+                row["id"].as_str().unwrap_or_default(),
+                row["name"].as_str().unwrap_or_default(),
+            ))
 }
 
 fn remote_path<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
@@ -589,8 +594,12 @@ impl Board {
                 if !v.selector.is_empty() {
                     params[&v.selector] = self.header[&v.selector].clone();
                 }
-                if c.result == "stream" {
-                    params["op"] = json!("previewStream");
+                if c.result == "stream" || c.result == "terminal" {
+                    params["op"] = json!(if c.result == "terminal" {
+                        "openTerminal"
+                    } else {
+                        "previewStream"
+                    });
                     params["tool"] = json!(p.tool);
                     params["action"] = json!(c.action);
                     if let Some(lines) = c.fields.iter().find(|f| f.key == "lines") {

@@ -65,6 +65,11 @@ fn first_context_action(app: &App, renderer: &mut iced::Renderer) -> Msg {
 #[ignore = "requires REEFSSH_TEST_PORTABLE with the pinned companion plugins"]
 fn portable_docker_table_keeps_full_ids_for_search_logs_and_restart() -> anyhow::Result<()> {
     let docker = portable_manifest("docker")?;
+    let shell = docker["view"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|c| c["action"] == "terminal");
     let (mut app, rx) = client();
     let restart = docker["view"]["commands"]
         .as_array()
@@ -97,6 +102,37 @@ fn portable_docker_table_keeps_full_ids_for_search_logs_and_restart() -> anyhow:
     for (width, height, tag) in [(1440., 908., "docker-wide"), (900., 598., "docker-narrow")] {
         app.size = Size::new(width, height);
         draw(&mut app, &mut renderer, &mut cache, tag);
+    }
+
+    // Also exercise the new action from the real plugin. The previous
+    // portable collection remains supported with logs only.
+    if let Some(index) = shell {
+        app.size = Size::new(1440., 908.);
+        step(&mut app, local(Action::Run(index, Some(2), 1)));
+        assert!(app.plugin_terminal.is_none());
+        step(&mut app, local(Action::Run(index, Some(0), 1)));
+        let terminal_id = app.plugin_terminal.as_ref().unwrap().id;
+        draw(&mut app, &mut renderer, &mut cache, "docker-shell");
+        let dialog = |m| Msg::PluginTerminal(terminal_id, m);
+        step(&mut app, dialog(plugin_terminal::Msg::Start));
+        let open = rx
+            .try_iter()
+            .find(|m| m["op"] == "componentTerminal")
+            .unwrap();
+        assert_eq!(open["target"], rows[0]["id"]);
+        assert_eq!(open["root"], 0);
+        app.receive(json!({"type":"terminalReady","id":id,"terminalId":terminal_id}));
+        app.receive(
+            json!({"type":"terminalData","id":id,"terminalId":terminal_id,
+            "text":"web@edge-web:/app$ pwd\r\n/app\r\nweb@edge-web:/app$ "}),
+        );
+        draw(&mut app, &mut renderer, &mut cache, "docker-pty");
+        step(&mut app, dialog(plugin_terminal::Msg::Close));
+        assert!(
+            rx.try_iter()
+                .any(|m| m["op"] == "terminalClose" && m["terminalId"] == terminal_id)
+        );
+        app.size = Size::new(900., 598.);
     }
 
     // Only the second container has this suffix, outside the short ID.

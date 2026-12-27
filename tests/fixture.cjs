@@ -696,6 +696,23 @@ function server(hostKey) {
           sftpServer(ok());
         });
         session.on('exec', (ok, no, info) => {
+          if (info.command.startsWith("sh -c '# unitlogs fixture\n' -- terminal ")) {
+            if (!info.command.endsWith("target=" + "a".repeat(64) + " name=api shell=sh root=0"))
+              return no();
+            const ch = ok();
+            ch.write('容器 ' + pty.rows + ' ' + pty.cols);
+            ch.on('data', (buf) => {
+              if (buf.toString() === 'fail\r') {
+                ch.exit(19);
+                return ch.end('最后一行诊断\r\n');
+              }
+              if (buf.toString() === 'eof\r') return ch.eof(); // wait for the client to close
+              console.log(JSON.stringify([pty.rows, pty.cols, buf.toString()]));
+              ch.write(Buffer.from([0xff, 0]));
+            });
+            ch.once('close', () => console.log('terminal-closed'));
+            return;
+          }
           if (info.command.startsWith('# REEF_COMPONENT unitlogs logs\n')) {
             if (!info.command.includes('\nsh -s -- logs follow=1 ') ||
                 !info.command.includes(' lines=200 name=api target=abc')) return no();

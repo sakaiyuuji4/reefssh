@@ -45,16 +45,16 @@ cargo test --release --locked integration_tests -- --ignored --nocapture
 
 ### 便携版独立插件
 
-将独立插件仓库 `0e196b81bd1c3a51151f6f90fa0cc82f003a1d07` 的五个目录放在 `dist/plugins` 下。测试从指定程序路径推导插件目录，只读清单、视图和脚本，检查整个集合的 SHA-256，不启动客户端或执行远端脚本。
+直接使用本仓库的 `plugins/`。测试从指定的程序路径推导同级插件目录，校验整套清单、视图和远端脚本的 SHA-256，不启动客户端或执行远端脚本。
 
 ```powershell
-$env:REEFSSH_TEST_PORTABLE = Join-Path $PWD 'dist/ReefSSH.exe'
+$env:REEFSSH_TEST_PORTABLE = Join-Path $PWD 'ReefSSH.exe'
 cargo test --release --locked portable_ -- --ignored
 ```
 
-macOS 可将 `REEFSSH_TEST_PORTABLE` 设为 `"$PWD/dist/ReefSSH.app/Contents/MacOS/ReefSSH"`。同时准备好回环和插件后，用 `cargo test --release --locked -- --include-ignored` 运行全部测试。显式运行便携测试时，缺少环境变量、插件缺失或摘要不匹配都会失败。
+macOS 可将 `REEFSSH_TEST_PORTABLE` 设为 `"$PWD/ReefSSH.app/Contents/MacOS/ReefSSH"`。同时准备好回环和插件后，用 `cargo test --release --locked -- --include-ignored` 运行全部测试。显式运行便携测试时，缺少环境变量、插件缺失或摘要不匹配都会失败。
 
-在 GitHub Actions 仓库变量 `REEFSSH_PLUGIN_REPOSITORY` 中填写构建任务可读取的独立仓库名，格式为 `owner/repo`。打包工作流按上述提交将测试数据检出到 `.build/portable/plugins`，不会放进安装包。未设置时，两个平台都会在日志和任务摘要中标记跳过插件测试，并继续执行单元测试与回环测试。
+GitHub Actions 直接测试同一提交中的 `plugins/`。Linux 使用模拟对象测试插件命令，Windows 和 macOS 验证界面、SSH 回环和插件加载。安装器仍只读取主程序及许可、卸载工具等指定文件。
 
 Windows 下，回环测试用 `CREATE_NO_WINDOW` 启动 Node。只编译全部测试可用 `cargo test --release --locked --no-run`，不会运行 Node 或打开客户端。桌面联调会显示客户端窗口，应单独安排。
 

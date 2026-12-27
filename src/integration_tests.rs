@@ -178,7 +178,7 @@ impl Harness {
                 if event["id"] != self.id {
                     continue;
                 }
-                if event["ack"] == true {
+                if event["type"] == "output" && event["ack"] == true {
                     self.send(json!({"op":"ack"}));
                 }
                 if event["type"] == kind {
@@ -1778,18 +1778,18 @@ async fn terminal_resize_and_input_survive_a_stalled_renderer() {
     .expect("the pending output must resume after an ACK");
 }
 
-#[tokio::test]
-#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
-async fn plugin_stream_delivers_utf8_and_closes_without_ending_the_terminal() {
+async fn plugin_harness() -> Harness {
     use sha2::{Digest, Sha256};
     let mut h = Harness::new().await;
     let path = h.scratch.0.join("unitlogs");
     fs::create_dir(&path).unwrap();
     let manifest = json!({"api":2,"id":"unitlogs","tab":"unitlogs","name":"Logs",
-        "runtime":"sh","icon":"Box","title":"Logs","description":"Fixture","actions":["list","logs"]});
+        "runtime":"sh","icon":"Box","title":"Logs","description":"Fixture","actions":["list","logs","terminal"]});
     let view = json!({"columns":[{"key":"name","title":"Name","width":120}],
         "commands":[{"action":"logs","title":"Logs","result":"stream","row":true,
-            "rightClick":true,"bind":{"target":"id","name":"name"}}]});
+            "rightClick":true,"bind":{"target":"id","name":"name"}},
+            {"action":"terminal","title":"Terminal","result":"terminal","row":true,
+             "when":{"key":"state","values":["running"]},"bind":{"target":"id","name":"name"}}]});
     let mut hash = Sha256::new();
     for (file, data) in [
         ("plugin.json", manifest.to_string()),
@@ -1807,6 +1807,93 @@ async fn plugin_stream_delivers_utf8_and_closes_without_ending_the_terminal() {
     h.send(json!({"op":"init"}));
     h.connect(PASSWORD, false);
     h.trust(None, true).await;
+    h
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn plugin_terminal_uses_a_separate_pty_and_credit() {
+    let mut h = plugin_harness().await;
+    let open = |id, root| {
+        json!({"op":"componentTerminal","terminalId":id,"tool":"unitlogs",
+        "action":"terminal","target":"a".repeat(64),"name":"api","shell":"sh","root":root,
+        "cols":96,"rows":42,"remoteSource":"untrusted"})
+    };
+    let rejected = h.request(open(1, 1), "terminalClosed").await;
+    assert_eq!(rejected["terminalId"], 1);
+    assert!(rejected["error"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(
+        h.request(open(2, 0), "terminalReady").await["terminalId"],
+        2
+    );
+    let banner = h.event("terminalData").await;
+    assert_eq!(banner["terminalId"], 2);
+    assert_eq!(banner["text"], "容器 42 96");
+    assert_eq!(banner["ack"], true);
+
+    // Withhold the only credit. Input and resize still reach the plugin,
+    // and the primary PTY retains its original dimensions and own credits.
+    h.send(json!({"op":"terminalResize","terminalId":2,"cols":120,"rows":48}));
+    h.send(json!({"op":"terminalInput","terminalId":2,"data":"pwd\r"}));
+    let line = timeout(WAIT, h.control.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap(),
+        json!([48, 120, "pwd\r"])
+    );
+    h.shell("stty size", "33 91").await;
+    h.send(json!({"op":"terminalAck","terminalId":2}));
+    let binary = h.event("terminalData").await;
+    assert_eq!(binary["base64"], STANDARD.encode([0xff, 0]));
+    assert_eq!(binary["terminalId"], 2);
+
+    let closed = h
+        .request(
+            json!({"op":"terminalClose","terminalId":2}),
+            "terminalClosed",
+        )
+        .await;
+    assert_eq!(closed["terminalId"], 2);
+    assert!(closed["error"].is_null());
+    let line = timeout(WAIT, h.control.next_line()).await.unwrap().unwrap();
+    assert_eq!(line.as_deref(), Some("terminal-closed"));
+    h.shell("whoami", "dev").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn plugin_terminal_drains_after_exit_and_finishes_on_eof_alone() {
+    let mut h = plugin_harness().await;
+    for (id, input) in [(1, "fail\r"), (2, "eof\r")] {
+        let open = json!({"op":"componentTerminal","terminalId":id,"tool":"unitlogs",
+            "action":"terminal","target":"a".repeat(64),"name":"api","shell":"sh","root":0});
+        h.request(open, "terminalReady").await;
+        h.event("terminalData").await;
+        let ack = json!({"op":"terminalAck","terminalId":id});
+        h.send(ack.clone());
+        h.send(json!({"op":"terminalInput","terminalId":id,"data":input}));
+        if input == "fail\r" {
+            assert_eq!(h.event("terminalData").await["text"], "最后一行诊断\r\n");
+            h.send(ack);
+        }
+        let closed = h.event("terminalClosed").await;
+        assert_eq!(closed["terminalId"], id);
+        if input == "fail\r" {
+            assert!(closed["error"].as_str().unwrap().contains("19"));
+        } else {
+            assert!(closed["error"].is_null());
+        }
+        h.shell("whoami", "dev").await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn plugin_stream_delivers_utf8_and_closes_without_ending_the_terminal() {
+    let mut h = plugin_harness().await;
     let cmd = json!({"op":"componentStream","streamId":1,"tool":"unitlogs","action":"logs",
         "name":"api","target":"abc","lines":200});
     let frame = h.request(cmd, "streamData").await;

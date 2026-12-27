@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 
 mod agent;
 mod interactive;
+mod plugin_terminal;
 mod stop_process;
 mod stream;
 
@@ -80,6 +81,7 @@ pub struct Connection {
     tools: mpsc::Sender<Value>,
     stops: mpsc::Sender<Value>,
     streams: mpsc::Sender<Value>,
+    plugin_terminal: plugin_terminal::Controller,
     foreground: mpsc::Sender<u64>,
     trust: Option<oneshot::Sender<bool>>,
     prompt: Option<SecretPrompt>,
@@ -174,6 +176,7 @@ struct Worker {
     tools: mpsc::Receiver<Value>,
     stops: mpsc::Receiver<Value>,
     streams: mpsc::Receiver<Value>,
+    plugin_terminal: mpsc::Receiver<plugin_terminal::Request>,
     foreground: mpsc::Receiver<u64>,
     credit: Arc<Semaphore>,
     frame_ack: watch::Receiver<u64>,
@@ -197,6 +200,7 @@ impl Connection {
         let (tools, requests) = mpsc::channel(2);
         let (stops, stop_rx) = mpsc::channel(1);
         let (streams, stream_rx) = mpsc::channel(16);
+        let (plugin_terminal, terminal_rx) = plugin_terminal::channel();
         let (foreground, checks) = mpsc::channel(1);
         let (trust, check) = oneshot::channel();
         let prompt = (cmd["quick"] == true || p.auth_method == AuthMethod::Interactive)
@@ -235,6 +239,7 @@ impl Connection {
             tools: requests,
             stops: stop_rx,
             streams: stream_rx,
+            plugin_terminal: terminal_rx,
             foreground: checks,
             credit: credit.clone(),
             frame_ack: frames,
@@ -257,6 +262,7 @@ impl Connection {
             tools,
             stops,
             streams,
+            plugin_terminal,
             foreground,
             trust: Some(trust),
             prompt,
@@ -267,7 +273,10 @@ impl Connection {
             settings,
         }
     }
-    pub fn low_load(&self, enabled: bool) {
+    pub fn low_load(&mut self, enabled: bool) {
+        if enabled {
+            self.plugin_terminal.close();
+        }
         self.settings.send_if_modified(|opt| {
             if opt.low_load == enabled {
                 return false;
@@ -363,10 +372,16 @@ impl Connection {
                     "Could not submit the request. Refresh the process list."
                 ))
             })?,
-            "component" | "componentStream" if self.settings.borrow().low_load => bail!(tr(
-                "低负载模式下组件已暂停",
-                "Plugins are paused in low-load mode"
-            )),
+            "component" | "componentStream" | "componentTerminal"
+                if self.settings.borrow().low_load =>
+            {
+                bail!(tr(
+                    "低负载模式下组件已暂停",
+                    "Plugins are paused in low-load mode"
+                ))
+            }
+            "componentTerminal" | "terminalInput" | "terminalResize" | "terminalClose"
+            | "terminalAck" => self.plugin_terminal.dispatch(cmd)?,
             "componentStream" | "stopStream" | "streamAck" => self
                 .streams
                 .try_send(cmd)
@@ -482,6 +497,7 @@ impl Worker {
             mut tools,
             mut stops,
             streams,
+            plugin_terminal,
             mut foreground,
             credit,
             frame_ack,
@@ -863,6 +879,7 @@ impl Worker {
             _=foreground_loop=>Ok(()),
             _=stop_loop=>Ok(()),
             _=stream::serve(&session, streams, &emit)=>Ok(()),
+            _=plugin_terminal::serve(&session, plugin_terminal, &emit)=>Ok(()),
             _=components_loop=>Ok(()),
             _=transfer::serve(session.clone(), transfers, emit.clone(), task_dir)=>Ok(()),
             _=file_loop=>Ok(()),

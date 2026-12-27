@@ -143,6 +143,7 @@ fn argument(key: &str) -> bool {
                 | "remoteSource"
                 | "remoteRuntime"
                 | "streamId"
+                | "terminalId"
                 | "sshPort"
         )
 }
@@ -189,14 +190,32 @@ fn validate_view(view: &View, meta: &Manifest) -> Result<()> {
             allowed(&action.action)
                 && !action.title.is_empty()
                 && action.action != "list"
+                && action.preview != "terminal"
                 && (action.preview.is_empty()
                     || (allowed(&action.preview)
                         && action.preview != action.action
                         && !action.confirm.is_empty()))
                 && matches!(
                     action.result.as_str(),
-                    "table" | "sample" | "text" | "notice" | "refresh" | "stream"
+                    "table" | "sample" | "text" | "notice" | "refresh" | "stream" | "terminal"
                 )
+                && (action.action == "terminal") == (action.result == "terminal")
+                && (action.result != "terminal"
+                    || (matches!(meta.runtime, Runtime::Sh)
+                        && action.row
+                        && action.fields.is_empty()
+                        && action.confirm.is_empty()
+                        && action.preview.is_empty()
+                        && view.selector.is_empty()
+                        && action.bind.len() == 2
+                        && action.bind.get("target").is_some_and(|s| s == "id")
+                        && action.bind.get("name").is_some_and(|s| s == "name")
+                        && action.when.as_ref().is_some_and(|f| {
+                            f.key == "state"
+                                && f.values == ["running"]
+                                && !f.inverse
+                                && f.positive.is_empty()
+                        })))
                 && (!matches!(action.result.as_str(), "table" | "refresh")
                     || !action.confirm.is_empty())
                 && (!action.right_click
@@ -240,9 +259,10 @@ struct Catalog {
 #[derive(Clone, Default)]
 pub struct Registry(Arc<Mutex<Catalog>>);
 
-// Digest of the external API 2 collection at 0e196b8. No plugin code is
-// embedded. Unknown or edited collections still need explicit approval.
-const COMPANION_SHA256: &str = "46a72660f6e4933c56498567d6b2fb3812de79526621b2ada9454eb9c8c8067d";
+// Portable bundles at 673156a (terminal) and 0e196b8 (logs only).
+// Manually selected folders always require the exact digest the user approved.
+const COMPANION_SHA256: &str = "325512e69948527d499699492ddd71827a26dbeeda1c464601b1406d33ede779";
+const PREVIOUS_COMPANION: &str = "46a72660f6e4933c56498567d6b2fb3812de79526621b2ada9454eb9c8c8067d";
 
 fn companion_directory(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
@@ -412,6 +432,7 @@ impl Registry {
                 db.data.plugin_autoload_disabled,
             )
         };
+        let automatic = manual.is_none();
         let source = match manual {
             Some(source) => source,
             None if disabled => return Ok(()),
@@ -427,8 +448,9 @@ impl Registry {
         };
         let load = || -> Result<Catalog> {
             let catalog = scan(&source.path)?;
+            let digest = &catalog.source.as_ref().unwrap().sha256;
             ensure!(
-                catalog.source.as_ref().unwrap().sha256 == source.sha256,
+                *digest == source.sha256 || (automatic && digest == PREVIOUS_COMPANION),
                 tr(
                     "插件内容已改变，已停用。请重新选择目录并核对来源",
                     "Plugins disabled because the files changed. Select the folder again and verify the source."
@@ -528,7 +550,23 @@ impl Registry {
                 "This plugin does not declare the requested action"
             )
         );
-        if cmd["op"] == "componentStream" {
+        if cmd["op"] == "componentTerminal" || cmd["action"] == "terminal" {
+            ensure!(
+                cmd["op"] == "componentTerminal"
+                    && cmd["action"] == "terminal"
+                    && cmd["terminalId"].is_u64()
+                    && matches!(plugin.meta.runtime, Runtime::Sh)
+                    && plugin
+                        .view
+                        .commands
+                        .iter()
+                        .any(|c| c.result == "terminal" && c.action == "terminal"),
+                tr(
+                    "插件不支持交互终端",
+                    "The plugin does not support an interactive terminal."
+                )
+            );
+        } else if cmd["op"] == "componentStream" {
             ensure!(
                 cmd["streamId"].is_u64()
                     && plugin
@@ -549,6 +587,54 @@ impl Registry {
     }
 }
 
+pub(crate) fn terminal_identity(target: &str, name: &str) -> bool {
+    target.len() == 64
+        && target
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        && name.len() <= 1024
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+// Registry::authorize replaces the script with the trusted snapshot. Keep the
+// PTY's stdin available for keystrokes and pass only validated positional data.
+pub(crate) fn terminal_command(cmd: &Value) -> Result<String> {
+    ensure!(
+        cmd["op"] == "componentTerminal"
+            && cmd["action"] == "terminal"
+            && cmd["terminalId"].is_u64()
+            && cmd["remoteRuntime"] == "sh"
+            && cmd["tool"].as_str().is_some_and(identifier),
+        tr("插件终端未授权", "Plugin terminal not authorized.")
+    );
+    let code = cmd["remoteSource"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .context(tr("插件未授权", "Plugin not authorized"))?;
+    let invalid = tr(
+        "无效的容器终端参数",
+        "Invalid container terminal parameters.",
+    );
+    let target = cmd["target"].as_str().context(invalid)?;
+    let name = cmd["name"].as_str().context(invalid)?;
+    let shell = cmd["shell"].as_str().context(invalid)?;
+    let root = cmd["root"].as_u64().context(invalid)?;
+    ensure!(
+        terminal_identity(target, name) && matches!(shell, "bash" | "sh") && root <= 1,
+        invalid
+    );
+    let quoted = code.replace('\'', "'\\''");
+    Ok(format!(
+        "sh -c '{quoted}' -- terminal target={target} name={name} shell={shell} root={root}"
+    ))
+}
+
 pub fn command(cmd: &Value) -> Result<(String, &str)> {
     let tool = cmd["tool"]
         .as_str()
@@ -557,7 +643,10 @@ pub fn command(cmd: &Value) -> Result<(String, &str)> {
         .as_str()
         .context(tr("缺少插件操作", "Missing plugin action"))?;
     ensure!(
-        identifier(tool) && identifier(action),
+        identifier(tool)
+            && identifier(action)
+            && action != "terminal"
+            && cmd["op"] != "componentTerminal",
         tr("无效的插件操作", "Invalid plugin action")
     );
     let code = cmd["remoteSource"]
@@ -873,6 +962,91 @@ mod tests {
         );
         request["remoteRuntime"] = json!("unknown");
         assert!(command(&request).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_requires_declared_row_action_and_uses_the_trusted_script() -> Result<()> {
+        let mut meta: Manifest = serde_json::from_value(json!({
+            "api":2,"runtime":"sh","id":"engine","tab":"unit","name":"Engine",
+            "icon":"Box","title":"Engine","description":"Local","actions":["list","terminal"]
+        }))?;
+        let mut view: View = serde_json::from_value(json!({
+            "columns":[{"key":"name","width":120,"title":"Name"}],
+            "commands":[{"action":"terminal","result":"terminal","title":"Terminal","row":true,
+                "when":{"key":"state","values":["running"]},"bind":{"target":"id","name":"name"}}]
+        }))?;
+        validate_view(&view, &meta)?;
+        meta.runtime = Runtime::Node;
+        assert!(validate_view(&view, &meta).is_err());
+        meta.runtime = Runtime::Sh;
+        view.commands[0].bind.insert("target".into(), "name".into());
+        assert!(validate_view(&view, &meta).is_err());
+        view.commands[0].bind.insert("target".into(), "id".into());
+        let mut plugin = Plugin {
+            meta,
+            view,
+            remote: "echo 'hello'".into(),
+        };
+        let when = plugin.view.commands[0].when.take();
+        assert!(validate_view(&plugin.view, &plugin.meta).is_err());
+        plugin.view.commands[0].when = when;
+        let registry = Registry::default();
+        registry
+            .0
+            .lock()
+            .unwrap()
+            .plugins
+            .insert("engine".into(), plugin);
+        let id = "ab".repeat(32);
+        let mut request = json!({
+            "op":"componentTerminal","terminalId":7,"tool":"engine","action":"terminal",
+            "target":id,"name":"web-1","shell":"bash","root":0,"remoteSource":"override"
+        });
+        registry.authorize(&mut request)?;
+        assert!(command(&request).is_err());
+        assert_eq!(
+            terminal_command(&request)?,
+            format!(
+                r#"sh -c 'echo '\''hello'\''' -- terminal target={id} name=web-1 shell=bash root=0"#
+            )
+        );
+        request["shell"] = json!("sh");
+        request["root"] = json!(1);
+        assert!(terminal_command(&request)?.ends_with(" shell=sh root=1"));
+        for (field, value) in [
+            ("op", json!("component")),
+            ("op", json!("componentStream")),
+            ("action", json!("list")),
+            ("terminalId", json!(-1)),
+        ] {
+            let mut bad = request.clone();
+            bad[field] = value;
+            assert!(registry.authorize(&mut bad).is_err());
+            assert!(terminal_command(&bad).is_err());
+        }
+        for (field, value) in [
+            ("name", json!("app;true")),
+            ("target", json!("abc")),
+            ("shell", json!("sh -c")),
+            ("root", json!(2)),
+            ("root", json!("1")),
+        ] {
+            let mut bad = request.clone();
+            bad[field] = value;
+            assert!(terminal_command(&bad).is_err());
+        }
+        registry
+            .0
+            .lock()
+            .unwrap()
+            .plugins
+            .get_mut("engine")
+            .unwrap()
+            .view
+            .commands
+            .clear();
+        assert!(registry.authorize(&mut request).is_err());
         Ok(())
     }
 

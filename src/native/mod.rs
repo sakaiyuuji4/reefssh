@@ -2,6 +2,7 @@ mod commands;
 mod files;
 mod icons;
 mod monitor;
+mod plugin_terminal;
 mod plugins;
 mod tabs;
 mod terminal;
@@ -347,6 +348,7 @@ enum Msg {
     Find(bool),
     Pane(String),
     Terminal(u64, terminal::Msg),
+    PluginTerminal(u64, plugin_terminal::Msg),
     Files(u64, files::Msg),
     Monitor(u64, monitor::Msg),
     Commands(u64, commands::Msg),
@@ -375,6 +377,7 @@ struct App {
     sequence: u64,
     sessions: BTreeMap<u64, Session>,
     plugins: plugins::Plugins,
+    plugin_terminal: Option<plugin_terminal::Dialog>,
     empty: monitor::Monitor,
     panel: Option<Panel>,
     cursor: iced::Point,
@@ -408,6 +411,18 @@ fn number(o: &Value, field: &str, default: u64, min: u64, max: u64) -> u64 {
 fn val(m: &Value, k: &str) -> String {
     m[k].as_str().unwrap_or_default().to_owned()
 }
+fn terminal_output(term: &mut terminal::Terminal, message: &Value) -> Vec<Value> {
+    if let Some(data) = message["base64"].as_str() {
+        return STANDARD
+            .decode(data)
+            .map(|bytes| term.receive(&bytes))
+            .unwrap_or_default();
+    }
+    message["text"]
+        .as_str()
+        .map(|s| term.receive(s.as_bytes()))
+        .unwrap_or_default()
+}
 fn label(p: &Profile) -> &str {
     if p.name.is_empty() { &p.host } else { &p.name }
 }
@@ -424,6 +439,7 @@ impl App {
             sequence: 1,
             sessions: Default::default(),
             plugins: Default::default(),
+            plugin_terminal: None,
             empty: Default::default(),
             panel: None,
             cursor: iced::Point::ORIGIN,
@@ -537,6 +553,9 @@ impl App {
     }
     fn activate(&mut self, id: u64) {
         if self.pages.contains(&id) {
+            if id != self.active {
+                self.close_plugin_terminal();
+            }
             self.active = id;
             self.full = false;
             self.panel = None;
@@ -588,6 +607,13 @@ impl App {
         self.send(id, cmd);
     }
     fn remove_session(&mut self, id: u64) {
+        if self
+            .plugin_terminal
+            .as_ref()
+            .is_some_and(|t| t.session == id)
+        {
+            self.close_plugin_terminal();
+        }
         if let Some(s) = self.sessions.remove(&id) {
             self.plugins.close(id);
             if s.phase != Phase::Closed {
@@ -758,7 +784,7 @@ impl App {
         self.next_prompt();
     }
     fn next_prompt(&mut self) {
-        if self.prompt.is_some() {
+        if self.prompt.is_some() || self.plugin_terminal.is_some() {
             return;
         }
         while let Some(p) = self.prompts.pop_front() {
@@ -799,6 +825,8 @@ impl App {
             self.login = Login::default();
             self.focus_terminal();
             self.next_prompt();
+        } else if let Some(t) = &self.plugin_terminal {
+            self.plugin_terminal_action(t.id, plugin_terminal::Msg::Close);
         } else if self.panel.take().is_some() {
             self.focus_terminal();
         } else if let Some(s) = self.sessions.get_mut(&self.active) {
@@ -964,6 +992,9 @@ impl App {
             return;
         }
         let low = self.low();
+        if low {
+            self.close_plugin_terminal();
+        }
         let mut extra = vec![];
         for (&id, s) in &mut self.sessions {
             s.term.set_font(number(&config, "font", 15, 11, 26) as u16);
@@ -1086,6 +1117,7 @@ impl App {
     fn dispatch(&mut self, id: u64, out: Vec<Value>) {
         for mut cmd in out {
             match cmd["op"].as_str().unwrap_or_default() {
+                "openTerminal" => self.open_plugin_terminal(id, &cmd),
                 "toast" => self.notify(val(&cmd, "text")),
                 "exportPreview" => {
                     if id == self.active
@@ -1296,7 +1328,15 @@ impl App {
                     .take(272)
                     .collect(),
             )),
-            "paste" if id == self.active && self.prompt.is_none() && self.panel.is_none() => {
+            "terminalReady" | "terminalData" | "terminalClosed" => {
+                out = self.plugin_terminal_event(id, kind, &m);
+            }
+            "paste"
+                if id == self.active
+                    && self.prompt.is_none()
+                    && self.panel.is_none()
+                    && self.plugin_terminal.is_none() =>
+            {
                 let data = val(&m, "text");
                 if data
                     .chars()
@@ -1328,13 +1368,7 @@ impl App {
                     "cdOrigin" | "cdTarget" if low => {}
                     "streamData" => out.extend(s.files.receive(&m)),
                     "output" => {
-                        if let Some(data) = m["base64"].as_str() {
-                            if let Ok(bytes) = STANDARD.decode(data) {
-                                out.extend(s.term.receive(&bytes))
-                            }
-                        } else if let Some(text) = m["text"].as_str() {
-                            out.extend(s.term.receive(text.as_bytes()))
-                        }
+                        out.extend(terminal_output(&mut s.term, &m));
                         if m["ack"] == true {
                             out.push(json!({"op":"ack"}))
                         }
@@ -1353,6 +1387,13 @@ impl App {
                     }
                     "closed" => {
                         s.phase = Phase::Closed;
+                        if self
+                            .plugin_terminal
+                            .as_ref()
+                            .is_some_and(|t| t.session == id)
+                        {
+                            self.plugin_terminal = None;
+                        }
                         out.extend(s.monitor.receive(&m));
                         self.plugins.disconnected(id);
                         s.error = val(&m, "text")
@@ -1435,6 +1476,14 @@ impl App {
     }
     fn key(&mut self, event: keyboard::Event, captured: bool) {
         use keyboard::{Key, key::Named};
+        if self.prompt.is_none()
+            && let Some(dialog) = &self.plugin_terminal
+        {
+            if !captured {
+                self.plugin_terminal_action(dialog.id, plugin_terminal::Msg::Key(event));
+            }
+            return;
+        }
         let id = self.active;
         if let keyboard::Event::KeyPressed { key, modifiers, .. } = &event {
             let k = key.as_ref();
@@ -1632,6 +1681,27 @@ impl App {
             return Task::none();
         }
         let sid = self.active;
+        if self.prompt.is_none()
+            && self.plugin_terminal.is_some()
+            && !matches!(
+                &msg,
+                Msg::PluginTerminal(..)
+                    | Msg::Events(..)
+                    | Msg::Tick
+                    | Msg::Key(..)
+                    | Msg::Resize(_)
+                    | Msg::Quit
+                    | Msg::Cancel
+                    | Msg::Tab(_)
+                    | Msg::Close(_)
+                    | Msg::Plus
+                    | Msg::Switch(Toggle::Low, _)
+                    | Msg::PreviewExported(_)
+                    | Msg::Update(_)
+            )
+        {
+            return Task::none();
+        }
         let mut out = Vec::new();
         let plugin_before = self
             .current()
@@ -1652,6 +1722,9 @@ impl App {
             }
             Msg::Tick => self.tick(),
             Msg::Key(key, captured) => self.key(key, captured),
+            Msg::Quit if self.prompt.is_none() && self.plugin_terminal.is_some() => {
+                self.cancel();
+            }
             Msg::Quit => {
                 if self.prompt.is_some() {
                     self.cancel()
@@ -1840,6 +1913,7 @@ impl App {
                 }
                 None => {}
             },
+            Msg::PluginTerminal(id, m) => self.plugin_terminal_action(id, m),
             Msg::Terminal(id, m) if sid == id => {
                 if m.focuses() && self.prompt.is_none() {
                     self.focus_terminal();
@@ -1888,6 +1962,9 @@ impl App {
             _ => {}
         }
         self.dispatch(sid, out);
+        if !self.prompts.is_empty() {
+            self.next_prompt();
+        }
         if let Some(before) = plugin_before
             && (sid != self.active
                 || !self.bottom_visible()

@@ -217,6 +217,34 @@ fn module_navigation_keeps_the_selected_file_and_exact_source() {
 }
 
 #[test]
+fn terminal_button_tracks_running_container_identity_and_row_generation() {
+    let mut p = plugin(json!({
+        "commands":[{"action":"terminal","result":"terminal","row":true,
+            "bind":{"target":"id","name":"name"},"when":{"key":"state","values":["running"]}}]
+    }));
+    let id = "a0".repeat(32);
+    let rows = json!([
+        {"name":"web","state":"running","id":id},
+        {"name":"other","state":"exited","id":"ef".repeat(32)},
+        {"name":"bad","state":"running","id":"short"}
+    ]);
+    reply(&mut p, "list", rows.clone());
+    assert!(event(&mut p, Event::Run(0, Some(1), 1)).is_empty());
+    assert!(event(&mut p, Event::Run(0, Some(2), 1)).is_empty());
+    let open = Event::Run(0, Some(0), 1);
+    assert_eq!(
+        event(&mut p, open.clone()),
+        [json!({
+            "op":"openTerminal","tool":"unit","action":"terminal","target":id,"name":"web"
+        })]
+    );
+    assert!(board(&p).pending.is_none());
+    event(&mut p, Event::Refresh);
+    reply(&mut p, "list", rows);
+    assert!(event(&mut p, open).is_empty());
+}
+
+#[test]
 fn log_buttons_and_copy_use_current_row_and_unabridged_data() {
     let mut p = plugin(
         json!({"columns":[{"key":"id","title":"ID","format":"shortId","width":120}],

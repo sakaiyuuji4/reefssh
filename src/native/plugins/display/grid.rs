@@ -501,6 +501,8 @@ impl Board {
         let compact_ports = small && find("process").is_some() && !v.summary.is_empty();
         let actions = if compact_ports {
             46.
+        } else if v.commands.iter().any(|c| c.result == "terminal") {
+            if small { 122. } else { 274. }
         } else if v.commands.iter().filter(|c| c.row).count() <= 2 {
             84.
         } else if small {
@@ -621,11 +623,17 @@ impl Board {
                     "start" => ("Play", GREEN),
                     "restart" => ("RotateCw", BLUE),
                     "logs" => ("FileText", BLUE),
+                    "terminal" => ("SquareTerminal", BLUE),
                     "open" => ("Plus", BLUE),
                     "remove" | "close" => ("X", RED),
                     _ => ("ChevronRight", BLUE),
                 };
-                buttons = buttons.push(tool_button(&c.title, glyph, color, small, event));
+                let title = if c.result == "terminal" {
+                    tr("终端", "Terminal")
+                } else {
+                    &c.title
+                };
+                buttons = buttons.push(tool_button(title, glyph, color, small, event));
             }
             for (i, log) in v.live_logs.iter().enumerate() {
                 let event = (enabled && remote_path(item, &log.key).is_some())

@@ -474,7 +474,7 @@ impl App {
     pub(super) fn view(&self) -> El<'_> {
         let id = self.active;
         let mut body = row![];
-        let dimmed = self.prompt.is_some();
+        let dimmed = self.prompt.is_some() || self.plugin_terminal.is_some();
         if self.left_visible() {
             let sidebar = if let Some(s) = self.current() {
                 s.monitor
@@ -594,6 +594,11 @@ impl App {
                 .dialog(prompt)
                 .map(move |msg| Msg::Dialog(prompt_id, Box::new(msg)));
             ui = ui.push(overlay(dialog));
+        } else if let Some(dialog) = &self.plugin_terminal {
+            let token = dialog.id;
+            ui = ui.push(overlay(
+                dialog.view().map(move |m| Msg::PluginTerminal(token, m)),
+            ));
         } else if let Some(panel) = self.panel {
             ui = ui.push(dismiss_area());
             if let Some(layer) = self.panel_view(panel) {
