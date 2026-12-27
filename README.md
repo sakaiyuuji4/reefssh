@@ -9,22 +9,22 @@
 
 ReefSSH is a **Windows and macOS SSH client for Linux servers**. Use a terminal and SFTP in one window. Inspect CPU and memory use per process, disk space, and traffic on each network interface. The desktop interface is currently in Simplified Chinese.
 
-**Native development build.** The current source uses [Iced](https://github.com/iced-rs/iced) for the interface and [Alacritty](https://github.com/alacritty/alacritty) for terminal emulation. The Rust client handles SSH, host verification, file transfers and Linux metrics without a browser runtime. Monitoring needs no server agent.
+**ReefSSH v0.4.0** uses [Iced](https://github.com/iced-rs/iced) for the interface and [Alacritty](https://github.com/alacritty/alacritty) for terminal emulation. The Rust client handles SSH, host verification, file transfers and Linux metrics without a browser runtime. Monitoring needs no server agent.
 
 ![Native ReefSSH terminal, monitor and SFTP browser rendered with sample data](docs/native.png)
 
-The native build above is available [from source](#build-from-source). The published v0.3.0 installers use xterm.js with WebView2 on Windows and WKWebView on macOS. The download instructions and [original interface](docs/files.png) describe that release. Native controls and shortcuts may differ.
+Version 0.4.0 fixes shadow artifacts on overlapping panels and speeds up scrolling in the process manager. If you use plugins, switch to [plugin API 2](#external-plugins) when upgrading from the [v0.3.0 interface](docs/files.png).
 
 ## Download and launch
 
-Download the installers from [Releases](https://github.com/sakaiyuuji4/reefssh/releases/latest). The filenames below use v0.3.0 as an example. For a specific commit, open the matching [Actions run](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml) and look under **Artifacts**. Local builds and workflow artifacts omit the version number. See [Build from source](#build-from-source) for local builds.
+Download the installers from [Releases](https://github.com/sakaiyuuji4/reefssh/releases/latest). The filenames below use v0.4.0 as an example. For a specific commit, open the matching [Actions run](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml) and look under **Artifacts**. Local builds and workflow artifacts omit the version number. See [Build from source](#build-from-source) for local builds.
 
 | Platform | Installer | Install location |
 | --- | --- | --- |
-| Windows x64 | `ReefSSH-v0.3.0-Windows-x64-Setup.exe` | The default installs for your account inside your user profile. All-user installations require UAC approval and a directory under `Program Files` or `Program Files (x86)` on a local fixed drive. Browse to a parent such as `C:\Program Files` or `D:\Program Files` to append the `ReefSSH` subfolder. Requires the Microsoft Edge WebView2 Runtime. |
-| macOS 13+ · Apple silicon and Intel | `ReefSSH-v0.3.0-macOS-universal.dmg` | Open the disk image and run `安装 ReefSSH.app`. The default is `~/Applications`, with custom paths inside your home folder. All-user installs require administrator privileges and use `/Applications` or `/Volumes/<volume>/Applications`, including their subfolders. |
+| Windows x64 | `ReefSSH-v0.4.0-Windows-x64-Setup.exe` | The default installs for your account inside your user profile. All-user installations require UAC approval and a directory under `Program Files` or `Program Files (x86)` on a local fixed drive. Browse to a parent such as `C:\Program Files` or `D:\Program Files` to append the `ReefSSH` subfolder. |
+| macOS 13+ · Apple silicon and Intel | `ReefSSH-v0.4.0-macOS-universal.dmg` | Open the disk image and run `安装 ReefSSH.app`. The default is `~/Applications`, with custom paths inside your home folder. All-user installs require administrator privileges and use `/Applications` or `/Volumes/<volume>/Applications`, including their subfolders. |
 
-Both installers let you open ReefSSH when installation finishes. Neither has a verified publisher signature. The macOS build uses ad hoc signing and has no Apple notarization. Verify the build source before running it. If the release lists SHA-256 digests, compare your file using `Get-FileHash .\ReefSSH-v0.3.0-Windows-x64-Setup.exe -Algorithm SHA256` in PowerShell or `shasum -a 256 ReefSSH-v0.3.0-macOS-universal.dmg` in Terminal.
+Both installers let you open ReefSSH when installation finishes. Neither has a verified publisher signature. The macOS build uses ad hoc signing and has no Apple notarization. Verify the build source before running it. If the release lists SHA-256 digests, compare your file using `Get-FileHash .\ReefSSH-v0.4.0-Windows-x64-Setup.exe -Algorithm SHA256` in PowerShell or `shasum -a 256 ReefSSH-v0.4.0-macOS-universal.dmg` in Terminal.
 
 **Reinstalling?** Uninstall the old version first and keep your data to preserve settings.
 
@@ -46,7 +46,7 @@ Click **更多** beside the process list to open the task manager. Select a proc
 - Filter by name, PID, user, state, note, or loaded command line. Save a local note of up to 50 characters with Enter or Ctrl+S. The note follows that process across reconnects until the process restarts.
 - Select an interface for a live graph, compare rates and totals across interfaces, or click a disk mount to open it in the file browser.
 - **Low-load mode (低负载)** applies to all sessions. It keeps the terminal and current transfers available, defers new file browser sessions, and replaces regular monitoring with one short load-average check per connection every 30 seconds. Toggle it off to restore the panels.
-- **Terminal scrollback** in v0.3.0 keeps up to 7,000 lines per tab.
+- **Terminal scrollback** defaults to 3,000 lines per tab. Set it to 100–10,000 lines in **设置** for new sessions.
 
 ![Process details and local notes](docs/tasks.png)
 
@@ -84,7 +84,7 @@ The [commands pane](docs/groups.png) separates command-bar history from saved gr
 
 ReefSSH ships with the terminal, monitoring, file browser, and commands. The five plugins below are maintained in a separate source repository. Obtain the plugin folders separately and keep them on your computer.
 
-**Native development builds** use plugin API 2. Each folder contains `plugin.json` with `"api": 2`, a declarative `view.json`, and `remote.py`. The native renderer does not execute JavaScript views. Use a plugin version that matches your client.
+**ReefSSH v0.4.0** uses plugin API 2. Each folder contains `plugin.json` with `"api": 2`, a declarative `view.json`, and `remote.py`. The native renderer does not execute JavaScript views. Use a plugin version that matches your client.
 
 **For v0.3.0**
 

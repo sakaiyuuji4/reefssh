@@ -9,22 +9,22 @@
 
 ReefSSH 是面向 **Windows 和 macOS** 的中文 SSH 客户端。连接 Linux 服务器后，可以在同一个窗口里使用终端、编辑远程文件、传输文件夹、查看进程和网速，按需添加 PM2、Docker、Nginx、Caddy 和 firewalld 外部插件。
 
-**原生开发版**使用 [Iced](https://github.com/iced-rs/iced) 绘制界面，使用 [Alacritty](https://github.com/alacritty/alacritty) 处理终端。Rust 客户端负责 SSH、SFTP、主机指纹校验和指标采集，无需浏览器运行时，也无需在服务器安装监控代理。
+**ReefSSH v0.4.0** 使用 [Iced](https://github.com/iced-rs/iced) 绘制界面，使用 [Alacritty](https://github.com/alacritty/alacritty) 处理终端。Rust 客户端负责 SSH、SFTP、主机指纹校验和指标采集，无需浏览器运行时，也无需在服务器安装监控代理。
 
 ![原生版终端、系统监控与文件管理，使用示例数据离屏绘制](docs/native.png)
 
-上图为[从源码构建](#从源码构建)的原生开发版。**已发布的 v0.3.0** 仍使用 xterm.js 终端，Windows 版使用 WebView2，macOS 版使用 WKWebView。下方下载说明和[旧版截图](docs/files.png)对应 v0.3.0，原生版的控件和快捷键可能有所不同。
+v0.4.0 修复了窗口叠加时出现的色块，优化了进程列表的滚动和刷新。从 [v0.3.0](docs/files.png) 升级时，请改用支持[第 2 版接口的插件](#外部插件)。
 
 ## 下载和启动
 
-在 [Releases](https://github.com/sakaiyuuji4/reefssh/releases/latest) 的 **Assets** 下下载安装包。下表以 v0.3.0 为例。要下载指定提交的构建，请登录 GitHub，在[打包记录](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml)中找到对应提交，查看 **Artifacts**。Actions 构建产物和[本地构建](#从源码构建)的文件名省略版本号。
+在 [Releases](https://github.com/sakaiyuuji4/reefssh/releases/latest) 的 **Assets** 下下载安装包。下表以 v0.4.0 为例。要下载指定提交的构建，请登录 GitHub，在[打包记录](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml)中找到对应提交，查看 **Artifacts**。Actions 构建产物和[本地构建](#从源码构建)的文件名省略版本号。
 
 | 系统 | 安装包 | 安装位置 |
 | --- | --- | --- |
-| Windows x64 | `ReefSSH-v0.3.0-Windows-x64-Setup.exe` | 双击运行，默认仅为当前用户安装，路径限于用户目录。选择「所有用户」时，路径限于本地固定磁盘的 `Program Files` 或 `Program Files (x86)` 下，需通过 UAC 授权。浏览选择 `C:\Program Files` 或 `D:\Program Files` 等父目录后，会自动添加 `ReefSSH` 子目录。需要 Microsoft Edge WebView2 运行时。 |
-| macOS 13 或更高版本，Apple 芯片及 Intel | `ReefSSH-v0.3.0-macOS-universal.dmg` | 打开磁盘映像，运行 `安装 ReefSSH.app`。默认安装到 `~/Applications`，可在个人主目录内更改。选择「所有用户」时需管理员授权，可选 `/Applications`、`/Volumes/卷名/Applications` 或其子目录。 |
+| Windows x64 | `ReefSSH-v0.4.0-Windows-x64-Setup.exe` | 双击运行，默认仅为当前用户安装，路径限于用户目录。选择「所有用户」时，路径限于本地固定磁盘的 `Program Files` 或 `Program Files (x86)` 下，需通过 UAC 授权。浏览选择 `C:\Program Files` 或 `D:\Program Files` 等父目录后，会自动添加 `ReefSSH` 子目录。 |
+| macOS 13 或更高版本，Apple 芯片及 Intel | `ReefSSH-v0.4.0-macOS-universal.dmg` | 打开磁盘映像，运行 `安装 ReefSSH.app`。默认安装到 `~/Applications`，可在个人主目录内更改。选择「所有用户」时需管理员授权，可选 `/Applications`、`/Volumes/卷名/Applications` 或其子目录。 |
 
-两个系统均可在安装完成后选择启动 ReefSSH。两版均无正式发布者签名，macOS 版使用本地临时签名，未经 Apple 公证。请先核对来源与构建记录。发布页如附 SHA-256 摘要，可在下载目录中运行 PowerShell 命令 `Get-FileHash .\ReefSSH-v0.3.0-Windows-x64-Setup.exe -Algorithm SHA256` 或 macOS 终端命令 `shasum -a 256 ReefSSH-v0.3.0-macOS-universal.dmg`，对照摘要。
+两个系统均可在安装完成后选择启动 ReefSSH。两版均无正式发布者签名，macOS 版使用本地临时签名，未经 Apple 公证。请先核对来源与构建记录。发布页如附 SHA-256 摘要，可在下载目录中运行 PowerShell 命令 `Get-FileHash .\ReefSSH-v0.4.0-Windows-x64-Setup.exe -Algorithm SHA256` 或 macOS 终端命令 `shasum -a 256 ReefSSH-v0.4.0-macOS-universal.dmg`，对照摘要。
 
 **重新安装**　先卸载旧版。如需沿用原有设置，卸载时保留本地数据。
 
@@ -60,7 +60,7 @@ ReefSSH 是面向 **Windows 和 macOS** 的中文 SSH 客户端。连接 Linux �
 
 如果当前只需要终端和文件传输，点击顶部「低负载」即可同时切换所有连接。此时每个连接每 30 秒最多读取一次 `/proc/loadavg`，显示 1、5、15 分钟平均负载和 SSH 延迟。常规进程、磁盘和网络采样暂停，正在进行的传输继续。低负载模式下新建的连接会等到退出该模式后才自动加载文件列表。
 
-v0.3.0 每个终端最多保留 7,000 行可回看的输出。
+每个终端默认保留 3,000 行历史输出。可在「设置」中将新会话的回滚行数调整为 100 至 10,000 行。
 
 **5 Mbps 出口示例**　假设有 260 个进程、22 个网卡接口和 20 个挂载点，侧栏每两秒刷新一次，预计占出口约 1.5%，未计协议开销。Windows Release 本地实测中，客户端处理一条 32 字节的低负载模拟回复约需 1 至 2 微秒。服务器的 CPU 开销和网站响应时间需在实际环境中测量。详见[服务器负载报告与复现方法](docs/server-load.zh-CN.md)。低负载模式不会调整传输优先级，下载请单独限速。
 
@@ -106,7 +106,7 @@ v0.3.0 每个终端最多保留 7,000 行可回看的输出。
 
 终端、监控、文件和命令是基础功能。下列五个插件由独立仓库维护，需另行取得源码并保存在本机。
 
-**原生开发版**使用第 2 版插件接口。每个插件目录包含声明 `"api": 2` 的 `plugin.json`、描述界面的 `view.json` 和服务器脚本 `remote.py`。原生界面不执行旧版 JavaScript 视图。请选择与客户端版本匹配的插件。
+**v0.4.0** 使用第 2 版插件接口。每个插件目录包含声明 `"api": 2` 的 `plugin.json`、描述界面的 `view.json` 和服务器脚本 `remote.py`。原生界面不执行旧版 JavaScript 视图。请选择与客户端版本匹配的插件。
 
 **v0.3.0 使用步骤**
 
