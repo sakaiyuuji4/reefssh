@@ -427,6 +427,7 @@ impl App {
             || self.checking.is_some()
             || self.current().is_some_and(|s| {
                 self.bottom_visible()
+                    && !s.monitor.overlay_open()
                     && (s.pane.starts_with("extra-") || s.pane == "files" && s.files.following())
             })
         {
@@ -750,7 +751,7 @@ impl App {
                     };
                     data[key] = json!(n);
                 }
-                self.merge_options(&data);
+                self.merge_options(&data, None);
             }
             Prompt::Remove(profile) => self.send(0, json!({"op":"remove","profile":profile})),
             Prompt::Trust(id, _) => self.send(id, json!({"op":"trust","accept":true})),
@@ -773,7 +774,7 @@ impl App {
         self.focus_terminal();
         self.next_prompt();
     }
-    fn merge_options(&mut self, changes: &Value) {
+    fn merge_options(&mut self, changes: &Value, source: Option<u64>) {
         let old = self.low();
         let prev = self.init["options"]["interval"].as_u64();
         if !self.init["options"].is_object() {
@@ -785,6 +786,24 @@ impl App {
         }
         let config = o.clone();
         self.send(0, json!({"op":"options","options":config}));
+        if let Some(source) = source
+            && let Some(fields) = changes.as_object()
+            && fields.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "managerColumns" | "processColumns" | "components"
+                )
+            })
+        {
+            // The originating table already applied the change. Other tabs
+            // only need column settings, not a replay of notes or font changes.
+            for (&id, session) in &mut self.sessions {
+                if id != source {
+                    session.monitor.sync_columns(changes);
+                }
+            }
+            return;
+        }
         let low = self.low();
         let mut extra = vec![];
         for (&id, s) in &mut self.sessions {
@@ -920,7 +939,7 @@ impl App {
                 "showTransfers" => {}
                 "openPane" if id == 0 || id == self.active => self.pane(val(&cmd, "pane")),
                 "openPane" => {}
-                "mergeOptions" => self.merge_options(&cmd["options"]),
+                "mergeOptions" => self.merge_options(&cmd["options"], Some(id)),
                 "execute" => self.execute(id, &val(&cmd, "text"), cmd["record"] == true),
                 "fill" => {
                     if let Some(s) = self.sessions.get_mut(&id) {
@@ -1291,6 +1310,7 @@ impl App {
         let dock = self.bottom_visible();
         if let Some(s) = self.sessions.get_mut(&id)
             && dock
+            && !s.monitor.overlay_open()
             && s.phase == Phase::Ready
         {
             let cmds = if s.pane.starts_with("extra-") {
@@ -1468,7 +1488,7 @@ impl App {
                 Toggle::Keep => self.settings.keep = b,
                 Toggle::Blink => self.settings.blink = b,
                 Toggle::Low => {
-                    self.merge_options(&json!({"lowLoad":b}));
+                    self.merge_options(&json!({"lowLoad":b}), None);
                     self.panel = None;
                     self.full = false;
                 }

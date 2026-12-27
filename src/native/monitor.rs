@@ -81,6 +81,7 @@ pub struct Monitor {
     charts: Charts,
     iface: String,
     mini_sort: Sort,
+    mini_order: Vec<usize>,
     network_sort: Sort,
     network_query: String,
     network_order: Vec<usize>,
@@ -91,6 +92,7 @@ pub struct Monitor {
     expanded: bool,
     chooser: Option<Option<Field>>,
     selected: Option<Identity>,
+    selected_index: Option<usize>,
     notes: HashMap<Identity, String>,
     drafts: HashMap<Identity, String>,
     writing: HashMap<Identity, String>,
@@ -111,6 +113,7 @@ impl Default for Monitor {
             charts: Charts::default(),
             iface: String::new(),
             mini_sort: Sort::default(),
+            mini_order: Vec::new(),
             network_sort: Sort {
                 field: "name",
                 descending: false,
@@ -124,6 +127,7 @@ impl Default for Monitor {
             expanded: false,
             chooser: None,
             selected: None,
+            selected_index: None,
             notes: HashMap::new(),
             drafts: HashMap::new(),
             writing: HashMap::new(),
@@ -147,6 +151,8 @@ impl Monitor {
             self.frozen = None;
             self.charts = Charts::default();
             self.selected = None;
+            self.selected_index = None;
+            self.mini_order.clear();
             self.managing = false;
             self.chooser = None;
             self.error.clear();
@@ -168,26 +174,55 @@ impl Monitor {
         self.refresh();
     }
 
+    pub fn sync_columns(&mut self, changes: &Value) {
+        let normal = changes.get("processColumns");
+        let manager = changes.get("managerColumns");
+        if let Some(cols) = normal {
+            self.normal.load(cols, false);
+        }
+        if let Some(cols) = manager {
+            self.manager.load(cols, true);
+        }
+        if (self.managing && manager.is_some()) || (!self.managing && normal.is_some()) {
+            self.refresh();
+        }
+    }
+
     fn parse_key(&self, raw: &str) -> Option<Identity> {
         let (key, boot, pid, start) = serde_json::from_str::<(String, u64, u64, u64)>(raw).ok()?;
         (key == self.key).then_some((boot, pid, start))
     }
 
     fn annotate(&mut self) {
-        for frame in std::iter::once(&mut self.live).chain(self.frozen.iter_mut()) {
-            if frame.summary {
-                continue;
-            }
-            let data = Arc::make_mut(frame);
+        let notes = &self.notes;
+        edit_frames(&mut self.live, &mut self.frozen, |data| {
             for p in &mut data.processes {
                 let id = p.identity(data.boot);
-                p.note = self.notes.get(&id).cloned().unwrap_or_default();
+                if let Some(note) = notes.get(&id) {
+                    p.note.clone_from(note);
+                } else {
+                    p.note.clear();
+                }
             }
-        }
+        });
     }
 
     fn frame(&self) -> &Frame {
         self.frozen.as_deref().unwrap_or(&self.live)
+    }
+
+    fn rank_mini(&mut self) {
+        let rows = self.live.mini();
+        let sort = self.mini_sort;
+        let order = &mut self.mini_order;
+        order.clear();
+        order.extend(0..rows.len());
+        let compare = |&a: &usize, &b: &usize| rows[a].compare(&rows[b], sort);
+        if order.len() > 5 {
+            order.select_nth_unstable_by(5, compare);
+            order.truncate(5);
+        }
+        order.sort_unstable_by(compare);
     }
 
     fn sort_interfaces(&mut self) {
@@ -247,7 +282,9 @@ impl Monitor {
                 .is_none_or(|f| !Arc::ptr_eq(f, &self.live))
         {
             Arc::make_mut(&mut self.live).trim();
+            self.rank_mini();
             if !self.paused() {
+                self.selected_index = None;
                 self.normal.order = Vec::new();
                 self.manager.order = Vec::new();
             }
@@ -261,6 +298,7 @@ impl Monitor {
         self.managing = false;
         self.expanded = false;
         self.selected = None;
+        self.selected_index = None;
         self.manager.order = Vec::new();
         self.manager.query.clear();
         self.manager.state = "";
@@ -270,31 +308,76 @@ impl Monitor {
         self.refresh();
     }
 
-    fn refresh(&mut self) {
-        if !self.managing && !self.normal.columns.contains(&"cmdline") {
-            for data in std::iter::once(&mut self.live).chain(self.frozen.iter_mut()) {
-                if data.detailed {
-                    Arc::make_mut(data).redact();
-                }
+    fn open_manager(&mut self) {
+        let resume = self.frozen.take().is_some();
+        self.managing = true;
+        if resume {
+            self.sort_interfaces();
+        }
+        // Both tables default to the same CPU ordering. The compact table
+        // stays hidden until dismiss() rebuilds it against the latest sample.
+        if !resume
+            && !self.live.summary
+            && self.normal.sort == self.manager.sort
+            && self.normal.order.len() == self.live.processes.len()
+            && self.manager.query.trim().is_empty()
+            && self.manager.state.is_empty()
+        {
+            self.manager.order = std::mem::take(&mut self.normal.order);
+            if self.selected.is_some() {
+                self.locate_selected();
+            } else {
+                self.select_first();
             }
+        } else {
+            self.refresh();
+        }
+    }
+
+    fn refresh(&mut self) {
+        if !self.managing
+            && !self.normal.columns.contains(&"cmdline")
+            && (self.live.detailed || self.frozen.as_ref().is_some_and(|f| f.detailed))
+        {
+            edit_frames(&mut self.live, &mut self.frozen, |data| {
+                if data.detailed {
+                    data.redact();
+                }
+            });
         }
         let data = self.frozen.as_ref().unwrap_or(&self.live).clone();
         self.table().rebuild(&data);
-        if self.managing && self.selected.is_none() {
-            self.selected = self
-                .manager
-                .order
-                .first()
-                .map(|&i| data.processes[i].identity(data.boot));
+        if self.managing {
+            if self.selected.is_none() {
+                self.select_first();
+            } else if self.current().is_none() {
+                self.locate_selected();
+            }
         }
+    }
+
+    fn select_first(&mut self) {
+        self.selected_index = self.manager.order.first().copied();
+        let data = self.frame();
+        self.selected = self
+            .selected_index
+            .map(|i| data.processes[i].identity(data.boot));
+    }
+
+    fn locate_selected(&mut self) {
+        let data = self.frame();
+        self.selected_index = data
+            .processes
+            .iter()
+            .position(|p| Some(p.identity(data.boot)) == self.selected);
     }
 
     fn current(&self) -> Option<&Process> {
         let identity = self.selected?;
         let data = self.frame();
         data.processes
-            .iter()
-            .find(|p| p.identity(data.boot) == identity)
+            .get(self.selected_index?)
+            .filter(|p| p.identity(data.boot) == identity)
     }
 
     fn save(&mut self) -> Option<Value> {
@@ -343,6 +426,7 @@ impl Monitor {
                     }
                 }
                 self.live = Arc::new(data);
+                self.rank_mini();
                 if !self.paused() {
                     self.sort_interfaces();
                     self.refresh();
@@ -385,7 +469,10 @@ impl Monitor {
                 ];
             }
             Msg::Interface(name) => self.iface = name,
-            Msg::MiniSort(field) => self.mini_sort.change(field),
+            Msg::MiniSort(field) => {
+                self.mini_sort.change(field);
+                self.rank_mini();
+            }
             Msg::Sort(field) => {
                 self.table().sort.change(field);
                 self.refresh();
@@ -422,12 +509,7 @@ impl Monitor {
                 self.sort_interfaces();
                 self.refresh();
             }
-            Msg::Manage => {
-                self.managing = true;
-                self.frozen = None;
-                self.sort_interfaces();
-                self.refresh();
-            }
+            Msg::Manage => self.open_manager(),
             Msg::Expand => self.expanded = !self.expanded,
             Msg::Select(id) => {
                 let mut out = Vec::new();
@@ -436,10 +518,9 @@ impl Monitor {
                 }
                 self.selected = Some(id);
                 if !self.managing {
-                    self.managing = true;
-                    self.frozen = None;
-                    self.sort_interfaces();
-                    self.refresh();
+                    self.open_manager();
+                } else {
+                    self.locate_selected();
                 }
                 return out;
             }
@@ -492,16 +573,33 @@ impl Monitor {
             return;
         }
         // A deliberate filter can change the selection. A periodic sample cannot.
-        let data = self.frame();
-        let identity = |&i: &usize| data.processes[i].identity(data.boot);
-        if !self
-            .manager
-            .order
-            .iter()
-            .any(|i| Some(identity(i)) == self.selected)
+        if self
+            .selected_index
+            .is_none_or(|i| !self.manager.order.contains(&i))
         {
-            self.selected = self.manager.order.first().map(identity);
+            self.select_first();
         }
+    }
+}
+
+// Pausing initially points both views at one frame. Avoid cloning every process
+// and command line when updating a note or redacting that shared frame.
+fn edit_frames(live: &mut Arc<Frame>, frozen: &mut Option<Arc<Frame>>, edit: impl Fn(&mut Frame)) {
+    let shared = frozen
+        .as_ref()
+        .is_some_and(|snapshot| Arc::ptr_eq(snapshot, live));
+    if shared {
+        *frozen = None;
+    }
+    if !live.summary {
+        edit(Arc::make_mut(live));
+    }
+    if shared {
+        *frozen = Some(live.clone());
+    } else if let Some(snapshot) = frozen
+        && !snapshot.summary
+    {
+        edit(Arc::make_mut(snapshot));
     }
 }
 

@@ -345,7 +345,9 @@ fn paragraph<T>(content: T, bounds: Size, size: u16, font: Font) -> text::Text<T
         size: Pixels(f32::from(size)),
         font,
         align_x: text::Alignment::Left,
-        align_y: alignment::Vertical::Center,
+        // Cached text damage starts at the supplied position. The fixed line
+        // height keeps the same baseline when anchored at the top of the row.
+        align_y: alignment::Vertical::Top,
         shaping: text::Shaping::Auto,
         wrapping: text::Wrapping::None,
         line_height: text::LineHeight::Absolute(Pixels(bounds.height)),
@@ -513,15 +515,18 @@ impl Widget<Msg, Theme, Renderer> for Screen<'_> {
                             height: MENU_ROW,
                             ..menu
                         };
+                        let Some(row_clip) = row.intersection(&clip) else {
+                            continue;
+                        };
                         if cursor.is_over(row) {
                             quad(r, row, rgb(0xe0eeff));
                         }
                         let run = paragraph((*label).to_owned(), row.size(), 14, Font::DEFAULT);
                         r.fill_text(
                             run,
-                            Point::new(row.x + 15.0, row.center_y()),
+                            Point::new(row.x + 15.0, row.y),
                             rgb(0x19354c),
-                            clip,
+                            row_clip,
                         );
                     }
                 });
@@ -747,14 +752,25 @@ impl Screen<'_> {
                         fg,
                     );
                 }
-                let mut glyphs = if plain {
-                    let mut end = col;
+                let mut end = col;
+                if plain {
                     while end > start && cells[Column(end - 1)].c == ' ' {
                         end -= 1;
                     }
                     if end == start {
                         continue;
                     }
+                }
+                // Tiny-skia uses the local clip to cull cached runs. Keep room for
+                // italic overhang and combining marks, in logical coordinates.
+                let ink = Rectangle {
+                    width: (end - start) as f32 * grid.w,
+                    ..bounds
+                };
+                let Some(run_clip) = ink.expand([grid.h * 0.2, grid.w]).intersection(&clip) else {
+                    continue;
+                };
+                let mut glyphs = if plain {
                     (start..end).map(|n| cells[Column(n)].c).collect::<String>()
                 } else {
                     String::from(cell.c)
@@ -775,7 +791,7 @@ impl Screen<'_> {
                     self.terminal.font,
                     face,
                 );
-                r.fill_text(text, Point::new(origin.x, bounds.center_y()), fg, clip);
+                r.fill_text(text, origin, fg, run_clip);
             }
         }
     }

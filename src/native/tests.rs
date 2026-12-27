@@ -223,7 +223,7 @@ fn home_and_server_actions_hit_the_visible_controls() {
     assert_eq!(rx.try_iter().filter(|m| m["op"] == "connect").count(), 1);
 }
 
-fn draw(app: &mut App, r: &mut iced::Renderer, cache: &mut Cache, tag: &str) {
+fn layout_frame(app: &mut App, r: &mut iced::Renderer, cache: &mut Cache) {
     let size = app.size;
     let mut interface =
         UserInterface::build(app.view(), size, std::mem::replace(cache, Cache::new()), r);
@@ -243,6 +243,11 @@ fn draw(app: &mut App, r: &mut iced::Renderer, cache: &mut Cache, tag: &str) {
     for msg in out {
         step(app, msg)
     }
+}
+
+fn draw(app: &mut App, r: &mut iced::Renderer, cache: &mut Cache, tag: &str) {
+    layout_frame(app, r, cache);
+    let size = app.size;
     if let Some(path) = std::env::var_os("REEFSSH_RENDER_DIR") {
         let rgba = r.screenshot(
             Size::new(size.width as u32, size.height as u32),
@@ -257,6 +262,8 @@ fn draw(app: &mut App, r: &mut iced::Renderer, cache: &mut Cache, tag: &str) {
         drop(rgba);
     }
 }
+mod redraw;
+
 #[test]
 fn native_layout_without_window() {
     let (mut a, _rx) = client();

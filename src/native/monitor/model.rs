@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -59,7 +61,7 @@ const MANAGER: &[Field] = &[
     "command", "pid", "state", "user", "cpu", "rss", "note", "cmdline",
 ];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Sort {
     pub field: Field,
     pub descending: bool,
@@ -169,15 +171,20 @@ impl Table {
         }
         let query = self.query.trim().to_lowercase();
         let rows = &frame.processes;
-        self.order
-            .extend(rows.iter().enumerate().filter_map(|(i, p)| {
-                let matched = match self.state {
-                    "" => true,
-                    "noted" => !p.note.is_empty(),
-                    state => p.state == state,
-                };
-                (matched && p.matches(&query)).then_some(i)
-            }));
+        if query.is_empty() && self.state.is_empty() {
+            self.order.extend(0..rows.len());
+        } else {
+            let numeric = !query.is_empty() && query.bytes().all(|b| b.is_ascii_digit());
+            self.order
+                .extend(rows.iter().enumerate().filter_map(|(i, p)| {
+                    let matched = match self.state {
+                        "" => true,
+                        "noted" => !p.note.is_empty(),
+                        state => p.state == state,
+                    };
+                    (matched && p.matches(&query, numeric)).then_some(i)
+                }));
+        }
         self.order
             .sort_unstable_by(|&a, &b| rows[a].compare(&rows[b], self.sort));
     }
@@ -262,16 +269,24 @@ impl Process {
         (boot, self.pid, self.start.unwrap_or(u64::MAX))
     }
 
-    fn matches(&self, q: &str) -> bool {
-        q.is_empty()
-            || self.pid.to_string().contains(q)
-            || [&self.command, &self.user, &self.note]
-                .into_iter()
-                .any(|s| s.to_lowercase().contains(q))
-            || self
-                .cmdline
-                .as_ref()
-                .is_some_and(|s| s.to_lowercase().contains(q))
+    fn matches(&self, q: &str, numeric: bool) -> bool {
+        if q.is_empty() {
+            return true;
+        }
+        let contains = |s: &str| {
+            if q.len() <= 16 && s.is_ascii() {
+                s.as_bytes()
+                    .windows(q.len())
+                    .any(|w| w.eq_ignore_ascii_case(q.as_bytes()))
+            } else {
+                s.to_lowercase().contains(q)
+            }
+        };
+        (numeric && self.pid.to_string().contains(q))
+            || contains(&self.command)
+            || contains(&self.user)
+            || contains(&self.note)
+            || self.cmdline.as_deref().is_some_and(contains)
     }
 
     pub fn compare(&self, b: &Self, s: Sort) -> Ordering {
@@ -301,17 +316,20 @@ impl Process {
         order.then_with(|| self.pid.cmp(&b.pid))
     }
 
-    pub fn cell(&self, field: Field) -> String {
-        match field {
-            "command" => self.command.clone(),
-            "user" => self.user.clone(),
-            "state" => STATES
-                .iter()
-                .find(|(s, _)| self.state == *s)
-                .map_or(self.state.as_str(), |(_, label)| *label)
-                .to_owned(),
-            "note" => self.note.clone(),
-            "cmdline" => self.cmdline.as_deref().unwrap_or("—").to_owned(),
+    pub fn cell(&self, field: Field) -> Cow<'_, str> {
+        Cow::Owned(match field {
+            "command" => return Cow::Borrowed(&self.command),
+            "user" => return Cow::Borrowed(&self.user),
+            "state" => {
+                return Cow::Borrowed(
+                    STATES
+                        .iter()
+                        .find(|(s, _)| self.state == *s)
+                        .map_or(self.state.as_str(), |(_, label)| *label),
+                );
+            }
+            "note" => return Cow::Borrowed(&self.note),
+            "cmdline" => return Cow::Borrowed(self.cmdline.as_deref().unwrap_or("—")),
             "cpu" => format!("{:.1}", self.cpu),
             "mem" => format!("{:.1}", self.mem),
             "rss" => bytes(self.rss as f64),
@@ -328,7 +346,7 @@ impl Process {
             "minflt" => optional(self.minflt),
             "majflt" => optional(self.majflt),
             _ => self.pid.to_string(),
-        }
+        })
     }
 }
 
@@ -375,9 +393,24 @@ pub(super) struct Frame {
     pub process_count: usize,
     pub summary: bool,
     pub detailed: bool,
+    #[serde(skip)]
+    pub totals: OnceLock<(usize, u64)>,
 }
 
 impl Frame {
+    pub fn totals(&self) -> (usize, u64) {
+        *self.totals.get_or_init(|| {
+            self.processes
+                .iter()
+                .fold((0, 0_u64), |(running, threads), p| {
+                    (
+                        running + usize::from(p.state == "R"),
+                        threads.saturating_add(p.threads.unwrap_or_default()),
+                    )
+                })
+        })
+    }
+
     pub fn mini(&self) -> &[Process] {
         if self.top.is_empty() {
             &self.processes
@@ -390,6 +423,7 @@ impl Frame {
         self.summary = true;
         self.detailed = false;
         self.processes = std::mem::take(&mut self.top);
+        self.totals.take();
     }
 
     pub fn redact(&mut self) {

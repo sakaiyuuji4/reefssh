@@ -1,0 +1,277 @@
+use super::*;
+use iced::{Color, Rectangle};
+use iced_tiny_skia::{
+    Layer,
+    graphics::{Viewport, damage},
+};
+
+fn changed_pixels(a: &[u8], b: &[u8]) -> usize {
+    a.chunks_exact(4)
+        .zip(b.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count()
+}
+
+// Reuse the backing store just like a real window. A screenshot always starts
+// from a clean surface and cannot catch writes outside the damaged rectangles.
+#[test]
+fn process_manager_partial_paint() {
+    let size = Size::new(1675, 1068);
+    let viewport = Viewport::with_physical_size(size, 1.25);
+    let (mut app, _rx) = client();
+    app.size = viewport.logical_size();
+    let id = connect(&mut app);
+    let processes: Vec<_> = (0..274)
+        .map(|i| {
+            json!({
+                "pid":100+i, "start":1000+i,"command":format!("worker-{i:03}"),"user":"ops",
+                "cpu":(274-i) as f64/50., "rss":(i+32)*1048576,"state":if i==0 {"R"} else {"S"},
+                "cmdline":format!("/srv/bin/worker --index {i}"), "threads":4
+            })
+        })
+        .collect();
+    let mut sample = json!({"type":"metrics","id":id,"data":{
+        "boot":7000,"uptime":183600,"load":[0.14,0.09,0.17],"cpu":18.4,"cores":4,
+        "memory":{"used":2941100032u64,"total":8589934592u64},
+        "nets":[{"name":"eth0","rx":4000,"tx":3100}],"latency":21,
+        "processes":processes, "processCount":274}});
+    app.receive(sample.clone());
+    step(&mut app, Msg::Monitor(id, monitor::Msg::Manage));
+    app.receive(sample.clone());
+    let mut r = iced::Renderer::new(ui_font(), iced::Pixels(14.));
+    let mut cache = Cache::new();
+    let mut pix = tiny_skia::Pixmap::new(size.width, size.height).unwrap();
+    let mut mask = tiny_skia::Mask::new(size.width, size.height).unwrap();
+    let full = Rectangle::with_size(app.size);
+    layout_frame(&mut app, &mut r, &mut cache);
+    let start = Instant::now();
+    r.draw(
+        &mut pix.as_mut(),
+        &mut mask,
+        &viewport,
+        &[full],
+        Color::WHITE,
+    );
+    eprintln!("manager first paint {:?}", start.elapsed());
+    let original = pix.data().to_vec();
+    let center = r
+        .layers()
+        .iter()
+        .flat_map(|l| &l.quads)
+        .find(|(q, _)| q.shadow.blur_radius == 9. && q.bounds.width > 200.)
+        .expect("command bar")
+        .0
+        .bounds
+        .center();
+    let patch = Rectangle::new(
+        Point::new((center.x / 4.).floor() * 4., (center.y / 4.).floor() * 4.),
+        Size::new(8., 8.),
+    );
+    let dirty = [
+        patch,
+        Rectangle::new(Point::new(160., 280.), Size::new(8., 8.)),
+    ];
+    let start = Instant::now();
+    for _ in 0..3 {
+        r.draw(
+            &mut pix.as_mut(),
+            &mut mask,
+            &viewport,
+            &dirty,
+            Color::WHITE,
+        );
+    }
+    let elapsed = start.elapsed();
+    let changed = changed_pixels(&original, pix.data());
+    eprintln!("3 small paints {elapsed:?}, changed {changed} pixels");
+    if let Some(path) = std::env::var_os("REEFSSH_RENDER_DIR") {
+        let mut rgba = pix.data().to_vec();
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        std::fs::write(std::path::PathBuf::from(path).join("manager.rgba"), rgba).unwrap();
+    }
+    assert_eq!(changed, 0, "a covered control painted over the manager");
+    for action in [
+        "idle", "select", "scroll", "sample", "wheel", "wheel", "close", "reopen",
+    ] {
+        let before = r.layers().to_vec();
+        let start = Instant::now();
+        match action {
+            "select" => step(
+                &mut app,
+                Msg::Monitor(id, monitor::Msg::Select((7000, 102, 1002))),
+            ),
+            "scroll" => step(&mut app, Msg::Monitor(id, monitor::Msg::Scroll(400.))),
+            "sample" => {
+                sample["data"]["cpu"] = json!(25.);
+                app.receive(sample.clone());
+            }
+            "wheel" => {
+                let mut ui = UserInterface::build(
+                    app.view(),
+                    app.size,
+                    std::mem::replace(&mut cache, Cache::new()),
+                    &mut r,
+                );
+                let mut out = vec![];
+                let _ = ui.update(
+                    &[Event::Mouse(mouse::Event::WheelScrolled {
+                        delta: mouse::ScrollDelta::Lines { x: 0., y: -3. },
+                    })],
+                    mouse::Cursor::Available(Point::new(560., 420.)),
+                    &mut r,
+                    &mut clipboard::Null,
+                    &mut out,
+                );
+                cache = ui.into_cache();
+                assert!(
+                    out.iter()
+                        .any(|m| matches!(m, Msg::Monitor(_, monitor::Msg::Scroll(_))))
+                );
+                for m in out {
+                    step(&mut app, m);
+                }
+            }
+            "close" => step(&mut app, Msg::Monitor(id, monitor::Msg::Close)),
+            "reopen" => step(&mut app, Msg::Monitor(id, monitor::Msg::Manage)),
+            _ => {}
+        }
+        layout_frame(&mut app, &mut r, &mut cache);
+        let deltas = damage::diff(&before, r.layers(), |l| vec![l.bounds], Layer::damage);
+        let areas = Layer::regions(deltas, full);
+        let prep = start.elapsed();
+        let start = Instant::now();
+        if !areas.is_empty() {
+            r.draw(
+                &mut pix.as_mut(),
+                &mut mask,
+                &viewport,
+                &areas,
+                Color::WHITE,
+            );
+        }
+        eprintln!(
+            "{action} prep {prep:?}, {} regions, paint {:?}",
+            areas.len(),
+            start.elapsed()
+        );
+        if action == "idle" {
+            assert!(areas.is_empty(), "unchanged frame requested a repaint");
+        }
+        // Exercise all interactions in CI. Pixel comparisons with system
+        // fonts are opt-in, unlike the deterministic geometry test below.
+        if std::env::var_os("REEFSSH_RENDER_DIR").is_some() {
+            let mut reference = tiny_skia::Pixmap::new(size.width, size.height).unwrap();
+            r.draw(
+                &mut reference.as_mut(),
+                &mut mask,
+                &viewport,
+                &[full],
+                Color::WHITE,
+            );
+            // Masked and unmasked antialiasing use different rounding.
+            let mismatches = reference
+                .data()
+                .chunks_exact(4)
+                .zip(pix.data().chunks_exact(4))
+                .filter(|(a, b)| a != b && a.iter().zip(*b).any(|(v, w)| v.abs_diff(*w) > 3))
+                .count();
+            eprintln!("{action} pixel errors (>3/255): {mismatches}");
+            assert_eq!(mismatches, 0, "stale pixels after {action}");
+        }
+    }
+}
+
+#[test]
+fn moving_a_shadow_repairs_both_extents_at_fractional_scales() {
+    use iced::advanced::Renderer as _;
+    let size = Size::new(196, 144);
+    for scale in [1., 1.25, 1.5, 2.] {
+        let viewport = Viewport::with_physical_size(size, scale);
+        let full = Rectangle::with_size(viewport.logical_size());
+        let mut mask = tiny_skia::Mask::new(size.width, size.height).unwrap();
+        let mut pix = tiny_skia::Pixmap::new(size.width, size.height).unwrap();
+        let mut r = iced::Renderer::new(ui_font(), iced::Pixels(14.));
+        let panel = |r: &mut iced::Renderer, x| {
+            r.reset(full);
+            r.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle::new(Point::new(x, 8.), Size::new(34., 22.)),
+                    shadow: iced::Shadow {
+                        color: Color::BLACK,
+                        offset: iced::Vector::new(-3., 6.),
+                        blur_radius: 8.,
+                    },
+                    border: iced::Border::default().rounded(4),
+                    ..renderer::Quad::default()
+                },
+                Color::WHITE,
+            );
+        };
+        panel(&mut r, 1.);
+        r.draw(
+            &mut pix.as_mut(),
+            &mut mask,
+            &viewport,
+            &[full],
+            Color::WHITE,
+        );
+        let prev = r.layers().to_vec();
+        panel(&mut r, 52.);
+        let regions = Layer::regions(
+            damage::diff(&prev, r.layers(), |l| vec![l.bounds], Layer::damage),
+            full,
+        );
+        r.draw(
+            &mut pix.as_mut(),
+            &mut mask,
+            &viewport,
+            &regions,
+            Color::WHITE,
+        );
+        let mut expected = tiny_skia::Pixmap::new(size.width, size.height).unwrap();
+        r.draw(
+            &mut expected.as_mut(),
+            &mut mask,
+            &viewport,
+            &[full],
+            Color::WHITE,
+        );
+        assert_eq!(
+            changed_pixels(expected.data(), pix.data()),
+            0,
+            "moved at {scale}"
+        );
+        let area = Rectangle::new(Point::new(57., 33.), Size::new(12., 4.));
+        pix.data_mut().fill(255);
+        r.draw(
+            &mut pix.as_mut(),
+            &mut mask,
+            &viewport,
+            &[area],
+            Color::WHITE,
+        );
+        assert!(
+            pix.data().iter().any(|v| *v != 255),
+            "shadow-only clip at {scale}"
+        );
+        for (index, pixel) in pix.data().chunks_exact(4).enumerate() {
+            let x = (index % size.width as usize) as f32;
+            let y = (index / size.width as usize) as f32;
+            if x < (57. * scale).floor()
+                || x >= (69. * scale).ceil()
+                || y < (33. * scale).floor()
+                || y >= (37. * scale).ceil()
+            {
+                assert_eq!(pixel, [255; 4], "outside damage at {scale}");
+            } else {
+                assert_eq!(
+                    pixel,
+                    &expected.data()[index * 4..index * 4 + 4],
+                    "inside damage at {scale}"
+                );
+            }
+        }
+    }
+}

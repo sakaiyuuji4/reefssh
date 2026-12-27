@@ -521,8 +521,7 @@ impl Monitor {
         if !self.error.is_empty() {
             facts = facts.push(text(&self.error).color(AMBER).size(12));
         }
-        let mut top: Vec<_> = data.mini().iter().collect();
-        top.sort_unstable_by(|a, b| a.compare(b, self.mini_sort));
+        let top = data.mini();
         let sort = if loaded {
             self.mini_sort
         } else {
@@ -539,7 +538,8 @@ impl Monitor {
         if top.is_empty() {
             mini = mini.push(space().width(Fill).height(100));
         }
-        for (i, p) in top.into_iter().take(5).enumerate() {
+        for (i, &index) in self.mini_order.iter().enumerate() {
+            let p = &top[index];
             let row = row![
                 clip(&p.command, Fill, INK),
                 stack![
@@ -1138,6 +1138,18 @@ impl Monitor {
             editor
         };
         let pending = self.writing.contains_key(&id);
+        let copy = button(
+            row![icon("Copy", 14, MUTED), text("复制").size(13)]
+                .align_y(Alignment::Center)
+                .spacing(6),
+        )
+        .padding([5, 9])
+        .style(control);
+        let copy = if let Some(args) = args {
+            copy.on_press_with(move || Msg::Copy(args.to_owned()))
+        } else {
+            copy
+        };
         column![
             scrollable(facts).horizontal().width(Fill).height(27),
             row![
@@ -1152,14 +1164,7 @@ impl Monitor {
                 .horizontal()
                 .width(Fill)
                 .height(28),
-                button(
-                    row![icon("Copy", 14, MUTED), text("复制").size(13)]
-                        .align_y(Alignment::Center)
-                        .spacing(6)
-                )
-                .padding([5, 9])
-                .style(control)
-                .on_press_maybe(args.map(|s| Msg::Copy(s.to_owned())))
+                copy
             ]
             .align_y(Alignment::Center)
             .spacing(5),
@@ -1197,12 +1202,7 @@ impl Monitor {
             return None;
         }
         let data = self.frame();
-        let running = data.processes.iter().filter(|p| p.state == "R").count();
-        let threads = data
-            .processes
-            .iter()
-            .map(|p| p.threads.unwrap_or_default())
-            .fold(0, u64::saturating_add);
+        let (running, threads) = data.totals();
         let status = if !self.error.is_empty() {
             "采样失败"
         } else if self.paused() {

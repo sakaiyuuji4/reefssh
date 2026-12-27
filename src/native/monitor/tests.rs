@@ -2,6 +2,77 @@ use super::*;
 
 const HOST: &str = "dev@[example.com]:22";
 
+#[test]
+fn manager_reuses_order_and_revalidates_cached_selection_after_new_sample() {
+    let mut m = Monitor::default();
+    m.receive(&sample());
+    let order = m.normal.order.as_ptr();
+    assert!(m.live.totals.get().is_none());
+    m.update(Msg::Manage);
+    assert_eq!(m.manager.order.as_ptr(), order);
+    assert_eq!(m.current().unwrap().pid, 2);
+    assert_eq!(m.frame().totals(), (1, 4));
+    assert_eq!(m.frame().totals.get(), Some(&(1, 4)));
+
+    let mut next = sample();
+    let rows = next["data"]["processes"].as_array_mut().unwrap();
+    rows.swap(0, 1);
+    rows[0]["threads"] = json!(6);
+    rows[1]["state"] = json!("R");
+    m.receive(&next);
+    assert_eq!(m.frame().totals(), (2, 6));
+    assert_eq!(m.selected_index, Some(0));
+    assert_eq!(m.current().unwrap().pid, 2);
+    m.update(Msg::Select((120, 3, 32)));
+    m.update(Msg::Scroll(78.));
+    assert_eq!(m.current().unwrap().pid, 3);
+    m.dismiss();
+    assert_eq!(m.normal.order, [0, 1, 2]);
+    m.compact();
+    assert_eq!(m.frame().totals(), (0, 0));
+}
+
+#[test]
+fn filters_and_mini_rankings_use_their_own_rows() {
+    let mut m = Monitor::default();
+    let mut frame = sample();
+    frame["data"]["top"] = json!([]);
+    m.receive(&frame);
+    assert_eq!(m.mini_order, [1, 0, 2]);
+    m.update(Msg::MiniSort("command"));
+    assert_eq!(m.mini_order, [2, 0, 1]);
+    m.update(Msg::Filter("ROOT".into()));
+    m.update(Msg::Manage);
+    assert_eq!(m.manager.order, [1, 0, 2]);
+    m.update(Msg::Filter("3".into()));
+    assert_eq!(m.current().unwrap().pid, 3);
+    m.dismiss();
+    assert_eq!(m.normal.order, [0]);
+    m.compact();
+    assert!(m.mini_order.is_empty());
+}
+
+#[test]
+fn paused_note_update_preserves_shared_snapshot_and_borrows_text_cells() {
+    use std::borrow::Cow;
+    let mut m = Monitor::default();
+    m.configure(HOST, &json!({}), &json!({}));
+    m.update(Msg::Manage);
+    m.receive(&sample());
+    m.update(Msg::Pause);
+    let original = Arc::as_ptr(&m.live);
+    let key = json!([HOST, 120, 2, 31]).to_string();
+    m.receive(&json!({"type":"processNote","key":key,"note":"后台服务"}));
+    assert_eq!(original, Arc::as_ptr(&m.live));
+    assert!(Arc::ptr_eq(&m.live, m.frozen.as_ref().unwrap()));
+    m.update(Msg::Filter("服务".into()));
+    assert_eq!(m.manager.order, [1]);
+    let p = m.current().unwrap();
+    for field in ["command", "cmdline", "state", "user", "note"] {
+        assert!(matches!(p.cell(field), Cow::Borrowed(_)));
+    }
+}
+
 fn sample() -> Value {
     json!({
         "type":"metrics", "data":{
@@ -51,6 +122,25 @@ fn manager_sort_filter_and_command_collection_are_scoped_to_view() {
     assert!(m.live.summary);
     assert_eq!(m.live.processes.len(), 1);
     assert!(m.normal.order.is_empty());
+}
+
+#[test]
+fn other_tab_column_changes_keep_notes_selection_and_pause() {
+    let mut m = Monitor::default();
+    m.configure(HOST, &json!({}), &json!({}));
+    m.update(Msg::Manage);
+    m.receive(&sample());
+    m.update(Msg::Edit("worker".into()));
+    m.update(Msg::Pause);
+    m.sync_columns(&json!({"managerColumns":["pid","note"]}));
+    assert_eq!(m.manager.columns, ["pid", "note"]);
+    assert!(m.paused());
+    assert_eq!(m.current().unwrap().pid, 2);
+    assert!(m.dirty());
+    m.sync_columns(&json!({"processColumns":["command"]}));
+    assert_eq!(m.manager.columns, ["pid", "note"]);
+    m.dismiss();
+    assert_eq!(m.normal.columns, ["command"]);
 }
 
 #[test]
