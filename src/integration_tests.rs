@@ -338,80 +338,18 @@ async fn process_view_loads_arguments_only_on_demand() {
 
 #[tokio::test]
 #[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
-async fn component_actions_and_stale_targets() {
+async fn unregistered_plugin_cannot_execute_code() {
     let mut h = Harness::new().await;
     h.connect(PASSWORD, false);
     h.trust(None, true).await;
-    let docker_id = "ca8ef003ca3e13b4d26415ac01127af7e57f80f80e625f288e0590af699620cb";
-    for (tool, target, name, running, stopped) in [
-        ("pm2", "1", "api", "online", "stopped"),
-        ("docker", docker_id, "web", "running", "exited"),
-    ] {
-        let request = |action: &str, id: &str, expected: &str| json!({"op":"component","tool":tool,"action":action,"target":id,"name":expected});
-        let list = request("list", "", "");
-        let initial = h.request(list.clone(), "component").await;
-        assert_eq!(initial["ok"], true, "{initial}");
-        assert_eq!(initial["tool"], tool);
-        assert_eq!(initial["action"], "list");
-        let rows = initial["items"].as_array().unwrap();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0]["id"], target);
-        assert_eq!(rows[0]["name"], name);
-        assert_eq!(rows[0]["state"], running);
-
-        // A different name or a different ID must fail without changing any row.
-        for stale in [
-            request("stop", target, "renamed"),
-            request("stop", rows[1]["id"].as_str().unwrap(), name),
-        ] {
-            let error = h.request(stale, "component").await;
-            assert_eq!(error["tool"], tool);
-            assert_eq!(error["action"], "stop");
-            assert_eq!(error["ok"], false);
-            assert_eq!(error["items"], json!([]));
-            assert!(error["text"].as_str().unwrap().contains("目标"), "{error}");
-        }
-        assert_eq!(
-            h.request(list.clone(), "component").await["items"],
-            initial["items"]
-        );
-
-        let mut previous_pid = 0;
-        for action in ["stop", "start", "restart"] {
-            let reply = h.request(request(action, target, name), "component").await;
-            assert_eq!(reply["tool"], tool);
-            assert_eq!(reply["action"], action);
-            assert_eq!(reply["ok"], true, "{reply}");
-            let updated = reply["items"].as_array().unwrap();
-            assert_eq!(&updated[1..], &rows[1..]);
-            let item = &updated[0];
-            let stop = action == "stop";
-            assert_eq!(item["id"], target);
-            assert_eq!(item["name"], name);
-            assert_eq!(item["state"], if stop { stopped } else { running });
-            if tool == "pm2" {
-                let pid = item["pid"].as_u64().unwrap();
-                assert_eq!(pid == 0, stop);
-                assert_eq!(item["uptime"], 0);
-                if stop {
-                    assert_eq!(item["rss"], 0);
-                    assert_eq!(item["cpu"], 0.0);
-                } else {
-                    assert_ne!(pid, previous_pid);
-                    previous_pid = pid;
-                }
-                if action == "restart" {
-                    assert_eq!(item["restarts"], rows[0]["restarts"].as_u64().unwrap() + 1);
-                }
-            } else {
-                assert_eq!(item["ports"], "0.0.0.0:8080->80/tcp");
-                assert_ne!(item["detail"], rows[0]["detail"]);
-            }
-            let refreshed = h.request(list.clone(), "component").await;
-            assert_eq!(refreshed["items"], reply["items"]);
-        }
-    }
-    h.shell("whoami", "dev").await;
+    let reply = h
+        .request(
+            json!({"op":"component","tool":"external","action":"list","remoteSource":"unexpected"}),
+            "component",
+        )
+        .await;
+    assert_eq!(reply["ok"], false);
+    assert!(reply["text"].as_str().unwrap().contains("插件未加载"));
 }
 
 #[tokio::test]

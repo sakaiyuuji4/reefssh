@@ -97,7 +97,12 @@ fn run() -> Result<()> {
     let emit: Emit = Arc::new(move |data| {
         // Serialize large directory and process listings on their worker.
         // JSON.parse treats all remote filenames as data.
-        let event = if data["type"] == "quit" {
+        let event = if data["type"] == "localPlugin" {
+            let Ok(script) = components::install_script(&data) else {
+                return;
+            };
+            script
+        } else if data["type"] == "quit" {
             String::new()
         } else {
             let s = serde_json::to_string(&data.to_string()).expect("string serialization");

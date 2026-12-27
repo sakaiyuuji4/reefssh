@@ -9,6 +9,7 @@ use tokio::runtime::Handle;
 use zeroize::Zeroizing;
 
 pub struct Hub {
+    plugins: crate::components::Registry,
     sessions: HashMap<u64, Connection>,
     storage: Storage,
     emit: Emit,
@@ -17,6 +18,7 @@ pub struct Hub {
 impl Hub {
     pub fn new(storage: Storage, emit: Emit, rt: Handle) -> Self {
         Self {
+            plugins: Default::default(),
             storage,
             emit,
             rt,
@@ -61,7 +63,20 @@ impl Hub {
     fn route(&mut self, op: &str, id: u64, cmd: &mut Value) -> Result<()> {
         let emit = self.emit.clone();
         match op {
+            "choosePlugins" | "removePlugins" => {
+                let registry = self.plugins.clone();
+                let storage = self.storage.clone();
+                let remove = op == "removePlugins";
+                self.rt.spawn_blocking(move || {
+                    if let Err(e) = registry.choose(&storage, &emit, remove) {
+                        emit(json!({"type":"notice","text":format!("无法加载插件 · {e:#}")}));
+                    }
+                });
+            }
             "init" => {
+                if let Err(e) = self.plugins.restore(&self.storage, &emit) {
+                    emit(json!({"type":"notice","text":format!("插件未加载 · {e:#}")}));
+                }
                 let db = self.storage.lock().unwrap();
                 emit(json!({
                     "type":"init", "profiles":db.data.profiles, "options":db.data.options,
@@ -105,7 +120,9 @@ impl Hub {
                                 .filter_map(|v| v.as_str())
                                 .filter(|v| v.len() <= 40
                                     && v.starts_with("extra-")
-                                    && v.bytes().all(|c| c.is_ascii_lowercase() || c == b'-'))
+                                    && v.bytes().all(|c| c.is_ascii_lowercase()
+                                        || c.is_ascii_digit()
+                                        || c == b'-'))
                                 .take(24)
                                 .collect::<Vec<_>>()
                         );
@@ -206,11 +223,13 @@ impl Hub {
             "close" => {
                 self.sessions.remove(&id);
             }
-            "component" => self
-                .sessions
-                .get_mut(&id)
-                .context("会话未连接")?
-                .dispatch(cmd.clone())?,
+            "component" => {
+                self.plugins.authorize(cmd)?;
+                self.sessions
+                    .get_mut(&id)
+                    .context("会话未连接")?
+                    .dispatch(cmd.clone())?;
+            }
             _ => match self.sessions.get_mut(&id) {
                 Some(s) => s.dispatch(cmd.take())?,
                 None if op == "ack" || op == "resize" => {}

@@ -114,6 +114,7 @@ impl CommandGroup {
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub plugin_source: Option<crate::components::Source>,
     pub profiles: Vec<Profile>,
     pub hosts: BTreeMap<String, String>,
     pub commands: BTreeMap<String, Vec<String>>,

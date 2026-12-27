@@ -249,117 +249,6 @@ function sample(detailed) {
     '',
   ].join('\n');
 }
-// Only the first row of each list is mutable. Every test has its own fixture.
-const components = {
-  pm2: [
-    {
-      id: '1',
-      name: 'api',
-      state: 'online',
-      detail: 'fork_mode',
-      image: '/srv/apps/api/server.js',
-      pid: 4316,
-      cpu: 0.7,
-      rss: 78426112,
-      restarts: 3,
-      uptime: 10840,
-    },
-    {
-      id: '2',
-      name: 'worker',
-      state: 'online',
-      detail: 'cluster_mode',
-      image: '/srv/apps/worker.js',
-      pid: 4324,
-      cpu: 2.1,
-      rss: 99221504,
-      restarts: 0,
-      uptime: 86451,
-    },
-    {
-      id: '3',
-      name: 'report-job',
-      state: 'stopped',
-      detail: 'fork_mode',
-      image: '/srv/jobs/report.js',
-      pid: 0,
-      cpu: 0,
-      rss: 0,
-      restarts: 1,
-      uptime: 0,
-    },
-  ],
-  docker: [
-    {
-      id: 'ca8ef003ca3e13b4d26415ac01127af7e57f80f80e625f288e0590af699620cb',
-      name: 'web',
-      state: 'running',
-      detail: 'Up 3 hours',
-      image: 'nginx:alpine',
-      ports: '0.0.0.0:8080->80/tcp',
-    },
-    {
-      id: createHash('sha256').update('postgres').digest('hex'),
-      name: 'postgres',
-      state: 'running',
-      detail: 'Up 12 days (healthy)',
-      image: 'postgres:16',
-      ports: '5432/tcp',
-    },
-    {
-      id: createHash('sha256').update('cache').digest('hex'),
-      name: 'cache',
-      state: 'exited',
-      detail: 'Exited (0) 2 hours ago',
-      image: 'redis:7-alpine',
-      ports: '',
-    },
-  ],
-};
-let nextPid = 5400;
-// Check the generated target and name as plain text. Never run the SSH script.
-function changeComponent(cmd, tool, action, row) {
-  const stop = action === 'stop';
-  if (tool === 'pm2') {
-    const expected = Buffer.from(row.name).toString('base64');
-    const verb = stop ? 'stop' : 'restart';
-    if (
-      !cmd.includes('pm_rows ' + action + ' ' + row.id + " '" + expected + "' ") ||
-      !cmd.includes('pm2 ' + verb + ' ' + row.id + ' ') ||
-      (action === 'start' && row.state !== 'stopped')
-    )
-      return false;
-    row.state = stop ? 'stopped' : 'online';
-    row.pid = stop ? 0 : nextPid++;
-    row.cpu = 0;
-    row.rss = stop ? 0 : 48234496;
-    row.uptime = 0;
-    if (action === 'restart') row.restarts++;
-  } else {
-    const expected = Array.from(
-      Buffer.from(row.name),
-      (b) => '\\0' + b.toString(8).padStart(3, '0'),
-    ).join('');
-    if (
-      !cmd.includes("expected=$(printf '%b' '" + expected + "')") ||
-      !cmd.includes('docker ' + action + ' ' + row.id + ' ')
-    )
-      return false;
-    row.state = stop ? 'exited' : 'running';
-    row.detail = stop ? 'Exited (0) just now' : 'Up Less than a second';
-  }
-  return true;
-}
-function component(ch, cmd, tool, action) {
-  const rows = components[tool];
-  if (action !== 'list' && !changeComponent(cmd, tool, action, rows[0])) {
-    ch.exit(71);
-  } else {
-    for (const row of rows) ch.write(JSON.stringify(row) + '\n');
-    ch.exit(0);
-  }
-  ch.end();
-}
 function shell(ch, pty) {
   const prompt = '\x1b[1;32mdev@lab\x1b[0m:\x1b[1;34m~\x1b[0m$ ';
   ch.write(
@@ -460,8 +349,6 @@ function server(hostKey) {
         session.on('shell', (ok) => shell(ok(), pty));
         session.on('sftp', (ok) => sftpServer(ok()));
         session.on('exec', (ok, no, info) => {
-          const match = /^# REEF_COMPONENT (pm2|docker) (list|start|stop|restart)\n/.exec(info.command);
-          if (match) return component(ok(), info.command, match[1], match[2]);
           if (!info.command.includes('__RUST_SSH_METRICS_V1__')) return no();
           const ch = ok();
           ch.write(sample(info.command.includes('HARBOR_DETAIL=1')));

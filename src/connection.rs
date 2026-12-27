@@ -331,16 +331,14 @@ impl Worker {
             std::future::pending::<()>().await
         };
         let components_loop = async {
-            while let Some(cmd) = tools.recv().await {
+            while let Some(mut cmd) = tools.recv().await {
+                cmd["sshPort"] = json!(p.port);
                 let tool = cmd["tool"].as_str().unwrap_or_default();
                 let action = cmd["action"].as_str().unwrap_or_default();
-                let result = timeout(
-                    Duration::from_secs(45),
-                    run_component(&session, tool, action, &cmd),
-                )
-                .await
-                .context("请求超时，请刷新核实服务器的实际状态")
-                .and_then(|r| r);
+                let result = timeout(Duration::from_secs(45), run_component(&session, &cmd))
+                    .await
+                    .context("请求超时，请刷新核实服务器的实际状态")
+                    .and_then(|r| r);
                 let (ok, items, text) = match result {
                     Ok(items) => (true, items, String::new()),
                     Err(err) => (false, Vec::new(), err.to_string()),
@@ -362,20 +360,11 @@ impl Worker {
 type Session = client::Handle<Server>;
 // Each component command gets its own non-interactive SSH channel. Never
 // inject a management action into the terminal's current foreground program.
-async fn run_component(
-    session: &Session,
-    tool: &str,
-    action: &str,
-    cmd: &Value,
-) -> Result<Vec<Value>> {
-    let script = components::script(
-        tool,
-        action,
-        cmd["target"].as_str().unwrap_or_default(),
-        cmd["name"].as_str().unwrap_or_default(),
-    )?;
+async fn run_component(session: &Session, cmd: &Value) -> Result<Vec<Value>> {
+    let (script, source) = components::command(cmd)?;
     let mut channel = session.channel_open_session().await?;
     channel.exec(true, script).await?;
+    channel.data(source.as_bytes()).await?;
     channel.eof().await?;
     let mut buf = Vec::new();
     let mut status = None;
@@ -395,15 +384,9 @@ async fn run_component(
         }
     }
     match status {
-        Some(0) => components::parse(tool, &buf),
-        Some(127) => bail!("找不到 {tool}，请确认已安装且当前账号的非交互式 Shell 能访问它"),
-        Some(126) => bail!("找不到 Node.js，请检查 PM2 所用账号的 PATH"),
-        Some(70) => bail!("当前账号下的 PM2 守护进程未运行或不可访问"),
-        Some(71) => bail!("目标已变更或不存在，请刷新后再操作"),
-        Some(72) => bail!("读取列表失败，请检查服务状态与当前账号权限"),
-        Some(73) => bail!("操作失败，请检查当前账号权限并刷新列表"),
-        Some(74) => bail!("操作已完成，但刷新列表失败，请手动刷新"),
-        _ => bail!("未能确认执行结果，请刷新核实服务器状态"),
+        Some(0) => components::response(&buf),
+        Some(127) => bail!("服务器需要安装 Python 3，且当前账号可执行 python3"),
+        _ => bail!("远程插件运行失败，请检查 Python 3 版本和当前账号的权限"),
     }
 }
 async fn open_sftp(session: &Session) -> Result<SftpSession> {

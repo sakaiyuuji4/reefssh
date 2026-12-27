@@ -1,252 +1,341 @@
-//! Optional Linux service managers. Each request uses its own SSH exec channel.
-//! Only normalized, displayable fields leave the server, as one JSON object per line.
-use anyhow::{Result, bail, ensure};
+//! Local, explicitly trusted plugin directories. The webview can request
+//! only operations declared by a previously approved manifest.
+use crate::connection::{Emit, Storage};
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
-// No implicit daemon start on an idle account. The socket and PID checks also
-// cover stale state after a reboot. Do not read the daemon's environment.
-const PM2: &str = r#"command -v pm2 >/dev/null 2>&1 || exit 127
-command -v node >/dev/null 2>&1 || exit 126
-pm_home=${PM2_HOME:-"$HOME/.pm2"}
-[ -S "$pm_home/rpc.sock" ] && [ -r "$pm_home/pm2.pid" ] || exit 70
-pid=
-IFS= read -r pid < "$pm_home/pm2.pid" || [ -n "$pid" ] || exit 70
-case "$pid" in ""|0*|*[!0-9]*) exit 70 ;; esac
-kill -0 "$pid" 2>/dev/null || exit 70
-
-pm_rows() {
-    (pm2 jlist </dev/null 2>/dev/null && printf '\n__OK__') | node -e '
-try {
-    const raw = require("fs").readFileSync(0, "utf8");
-    if (!raw.endsWith("\n__OK__")) process.exit(72);
-    const rows = JSON.parse(raw.slice(0, -7));
-    if (!Array.isArray(rows)) process.exit(72);
-    const [action, id, expected] = process.argv.slice(1);
-    if (action !== "list") {
-        const matching = rows.filter(p => String(p.pm_id) === id);
-        if (matching.length !== 1 ||
-            matching[0].name !== Buffer.from(expected, "base64").toString("utf8")) {
-            process.exit(71);
-        }
-        if (action === "start" && !["stopped", "errored"].includes(matching[0].pm2_env.status)) {
-            process.exit(71);
-        }
-    } else {
-        const now = Date.now();
-        const text = v => typeof v === "string" ? v : "";
-        const n = v => Number.isFinite(v) && v >= 0 ? v : 0;
-        for (const p of rows) {
-            const e = p.pm2_env || {}, m = p.monit || {};
-            const since = n(e.pm_uptime);
-            process.stdout.write(JSON.stringify({
-                id: String(p.pm_id), name: text(p.name), state: text(e.status),
-                detail: text(e.exec_mode), image: text(e.pm_exec_path), pid: n(p.pid),
-                cpu: n(m.cpu), rss: n(m.memory), restarts: n(e.restart_time),
-                uptime: since && e.status === "online" ? Math.max(0, Math.floor((now-since)/1000)) : 0
-            }) + "\n");
-        }
-    }
-} catch (_) { process.exit(72); }
-' "$@" 2>/dev/null
-}
-"#;
-
-const DOCKER: &str = r#"command -v docker >/dev/null 2>&1 || exit 127
-docker_rows() {
-    docker ps -a --no-trunc --format '{"id":{{json .ID}},"name":{{json .Names}},"state":{{json .State}},"detail":{{json .Status}},"image":{{json .Image}},"ports":{{json .Ports}}}' </dev/null 2>/dev/null
-}
-"#;
-
-fn valid_id(tool: &str, id: &str) -> bool {
-    match tool {
-        "pm2" => id.parse::<u32>().is_ok_and(|n| n.to_string() == id),
-        "docker" => id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        _ => false,
-    }
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Source {
+    pub path: PathBuf,
+    pub sha256: String,
 }
 
-fn valid_name(tool: &str, name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 1024
-        && !name.chars().any(char::is_control)
-        && (tool != "docker"
-            || (name.as_bytes()[0].is_ascii_alphanumeric()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))))
-}
-
-pub fn script(tool: &str, action: &str, target: &str, name: &str) -> Result<String> {
-    let (setup, list) = match tool {
-        "pm2" => (PM2, "pm_rows list"),
-        "docker" => (DOCKER, "docker_rows"),
-        _ => bail!("未知组件"),
-    };
-    ensure!(
-        matches!(action, "list" | "start" | "stop" | "restart"),
-        "未知组件操作"
-    );
-    let mut out = format!("# REEF_COMPONENT {tool} {action}\n{setup}");
-    if action == "list" {
-        out.push_str(&format!("{list} || exit 72\n"));
-        return Ok(out);
-    }
-    ensure!(valid_id(tool, target), "组件 ID 无效，请刷新列表");
-    ensure!(valid_name(tool, name), "组件名称无效，请刷新列表");
-    if tool == "pm2" {
-        // Never pass a script name to PM2. Restart by numeric ID also starts
-        // stopped entries, without interpreting the ID as a filesystem path.
-        let verb = if action == "stop" { "stop" } else { "restart" };
-        let expected = STANDARD.encode(name);
-        out.push_str(&format!(
-            "pm_rows {action} {target} '{expected}' || exit $?\npm2 {verb} {target} </dev/null >/dev/null 2>&1 || exit 73\n"
-        ));
-    } else {
-        // Compare both full ID and current name. POSIX printf decodes octal
-        // bytes without interpolating a name into shell source.
-        use std::fmt::Write;
-        let mut encoded = String::new();
-        for byte in name.bytes() {
-            write!(encoded, "\\0{byte:03o}")?;
-        }
-        out.push_str(&format!(
-            "actual=$(docker inspect --type container --format '{{{{.Id}}}} {{{{.Name}}}}' {target} </dev/null 2>/dev/null) || exit 71\n\
-             expected=$(printf '%b' '{encoded}')\n\
-             [ \"$actual\" = \"{target} /$expected\" ] || exit 71\n\
-             docker {action} {target} </dev/null >/dev/null 2>&1 || exit 73\n"
-        ));
-    }
-    out.push_str(&format!("{list} || exit 74\n"));
-    Ok(out)
-}
-
-#[derive(Deserialize)]
-struct Row {
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    api: u8,
     id: String,
+    tab: String,
     name: String,
-    state: String,
-    detail: String,
-    image: String,
-    ports: Option<String>,
-    pid: Option<u32>,
-    cpu: Option<f64>,
-    rss: Option<u64>,
-    restarts: Option<u64>,
-    uptime: Option<u64>,
+    icon: String,
+    title: String,
+    description: String,
+    actions: Vec<String>,
+}
+struct Plugin {
+    meta: Manifest,
+    style: String,
+    view: String,
+    remote: String,
+}
+#[derive(Default)]
+struct Catalog {
+    source: Option<Source>,
+    plugins: BTreeMap<String, Plugin>,
+    restart_required: bool,
+}
+#[derive(Clone, Default)]
+pub struct Registry(Arc<Mutex<Catalog>>);
+
+fn read(dir: &Path, name: &str, hash: &mut Sha256) -> Result<String> {
+    let path = dir.join(name);
+    let attr = path
+        .symlink_metadata()
+        .with_context(|| format!("插件缺少 {name}"))?;
+    ensure!(
+        attr.is_file() && attr.len() <= 512 * 1024 && path.canonicalize()?.parent() == Some(dir),
+        "插件文件无效或超过 512 KiB"
+    );
+    let data = fs::read_to_string(&path)?;
+    hash.update((data.len() as u64).to_be_bytes());
+    hash.update(data.as_bytes());
+    Ok(data)
+}
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 30
+        && s.as_bytes()[0].is_ascii_lowercase()
+        && s.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+fn scan(path: &Path) -> Result<Catalog> {
+    ensure!(path.is_absolute() && path.is_dir(), "请选择本地插件目录");
+    let root = path.canonicalize()?;
+    let mut dirs = vec![];
+    if root.join("plugin.json").is_file() {
+        dirs.push(root.clone())
+    } else {
+        for (i, entry) in fs::read_dir(&root)?.enumerate() {
+            ensure!(i < 1024, "目录条目过多，请选择专用插件目录");
+            let entry = entry?;
+            if entry.file_type()?.is_dir() && entry.path().join("plugin.json").is_file() {
+                let dir = entry.path().canonicalize()?;
+                ensure!(dir.parent() == Some(&root), "插件目录不能指向外部路径");
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs.sort();
+    ensure!(
+        (1..=32).contains(&dirs.len()),
+        "请选含有 plugin.json 的插件文件夹或它们的上级目录（最多 32 个插件）"
+    );
+    let mut plugins = BTreeMap::new();
+    let mut tabs = HashSet::new();
+    let mut hash = Sha256::new();
+    let mut bytes = 0;
+    for dir in dirs {
+        let meta: Manifest = serde_json::from_str(&read(&dir, "plugin.json", &mut hash)?)
+            .context("无法读取 plugin.json")?;
+        ensure!(
+            meta.api == 1
+                && identifier(&meta.id)
+                && identifier(&meta.tab)
+                && tabs.insert(meta.tab.clone())
+                && meta.icon.bytes().all(|b| b.is_ascii_alphanumeric())
+                && meta.icon.len() <= 50
+                && [&meta.name, &meta.title, &meta.description]
+                    .iter()
+                    .all(|v| !v.is_empty() && v.len() <= 250 && !v.chars().any(char::is_control))
+                && (1..=32).contains(&meta.actions.len())
+                && meta.actions.iter().all(|s| identifier(s)),
+            "插件清单不规范、版本不支持或标签重复"
+        );
+        let view = read(&dir, "view.js", &mut hash)?;
+        let style = read(&dir, "view.css", &mut hash)?;
+        let remote = read(&dir, "remote.py", &mut hash)?;
+        bytes += view.len() + style.len() + remote.len();
+        ensure!(bytes <= 8 * 1024 * 1024, "插件目录超过 8 MiB");
+        ensure!(
+            plugins
+                .insert(
+                    meta.id.clone(),
+                    Plugin {
+                        meta,
+                        view,
+                        style,
+                        remote
+                    }
+                )
+                .is_none(),
+            "插件 ID 重复"
+        );
+    }
+    Ok(Catalog {
+        source: Some(Source {
+            path: path.to_owned(),
+            sha256: format!("{:x}", hash.finalize()),
+        }),
+        plugins,
+        restart_required: false,
+    })
 }
 
-pub fn parse(tool: &str, stdout: &[u8]) -> Result<Vec<Value>> {
-    ensure!(matches!(tool, "docker" | "pm2"), "未知组件");
-    let mut rows = Vec::new();
-    let mut seen = HashSet::new();
-    for line in stdout.split(|b| *b == b'\n') {
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
+impl Registry {
+    pub fn restore(&self, storage: &Storage, emit: &Emit) -> Result<()> {
+        let source = storage.lock().unwrap().data.plugin_source.clone();
+        if let Some(source) = source {
+            let catalog = scan(&source.path)?;
+            ensure!(
+                catalog.source.as_ref().unwrap().sha256 == source.sha256,
+                "插件内容已改变，已停用。请重新选择目录并核对来源"
+            );
+            self.activate(catalog, emit, false);
         }
-        // Neither errors nor replies should include any unexpected raw fields.
-        let r: Row =
-            serde_json::from_slice(line).map_err(|_| anyhow::anyhow!("组件列表格式异常"))?;
-        ensure!(
-            valid_id(tool, &r.id) && valid_name(tool, &r.name) && seen.insert(r.id.clone()),
-            "组件标识异常，请刷新列表"
-        );
-        let mut row =
-            json!({"id":r.id, "name":r.name, "state":r.state, "image":r.image, "detail":r.detail});
-        if tool == "docker" {
-            row["ports"] = json!(r.ports.unwrap_or_default());
-        } else {
-            row["pid"] = json!(r.pid.unwrap_or_default());
-            row["cpu"] = json!(r.cpu.unwrap_or_default().max(0.));
-            row["rss"] = json!(r.rss.unwrap_or_default());
-            row["restarts"] = json!(r.restarts.unwrap_or_default());
-            row["uptime"] = json!(r.uptime.unwrap_or_default());
-        }
-        rows.push(row);
+        Ok(())
     }
-    Ok(rows)
+    fn activate(&self, catalog: Catalog, emit: &Emit, interactive: bool) {
+        let mut current = self.0.lock().unwrap();
+        // Do not combine the previous JS runtime with a different set of
+        // remote scripts. An already loaded runtime is replaced on restart.
+        let changed = current.source.is_some() || current.restart_required;
+        *current = catalog;
+        if changed {
+            current.restart_required = true;
+            current.plugins.clear();
+        }
+        for plugin in current.plugins.values() {
+            emit(
+                json!({"type":"localPlugin","meta":plugin.meta,"view":plugin.view,"style":plugin.style}),
+            );
+        }
+        emit(
+            json!({"type":"pluginDirectory","path":current.source.as_ref().map(|s|&s.path),"interactive":interactive,"changed":changed}),
+        );
+    }
+    pub fn choose(&self, storage: &Storage, emit: &Emit, remove: bool) -> Result<()> {
+        ensure!(
+            !self.0.lock().unwrap().restart_required,
+            "插件目录已更改，请重启 ReefSSH"
+        );
+        let catalog = if remove {
+            Catalog::default()
+        } else {
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("选择插件目录")
+                .pick_folder()
+            else {
+                return Ok(());
+            };
+            let catalog = scan(&path)?;
+            let names = catalog
+                .plugins
+                .values()
+                .map(|p| p.meta.name.as_str())
+                .collect::<Vec<_>>()
+                .join("、");
+            let message = format!(
+                "目录：{}\n插件：{}\nSHA-256：{}\n\n插件代码可以访问终端、连接信息和远端服务器，拥有和应用界面相同的权限。仅加载你已核实的本地源码。目录内容改变后需要重新确认。",
+                path.display(),
+                names,
+                catalog.source.as_ref().unwrap().sha256
+            );
+            let answer = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("信任并加载这些插件？")
+                .set_description(message)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if answer != rfd::MessageDialogResult::Yes {
+                return Ok(());
+            }
+            catalog
+        };
+        storage
+            .lock()
+            .unwrap()
+            .change(|db| db.plugin_source = catalog.source.clone())?;
+        self.activate(catalog, emit, true);
+        Ok(())
+    }
+    pub fn authorize(&self, cmd: &mut Value) -> Result<()> {
+        let set = self.0.lock().unwrap();
+        let plugin = set
+            .plugins
+            .get(cmd["tool"].as_str().unwrap_or_default())
+            .context("插件未加载，请选择已信任的目录")?;
+        ensure!(
+            plugin
+                .meta
+                .actions
+                .iter()
+                .any(|a| cmd["action"] == a.as_str()),
+            "插件未声明此操作"
+        );
+        cmd["remoteSource"] = json!(plugin.remote);
+        Ok(())
+    }
+}
+
+// This trusted event only originates in Registry::activate. Remote messages
+// are always data, and never passed to this function as code.
+pub fn install_script(data: &Value) -> Result<String> {
+    let meta = serde_json::to_string(&data["meta"])?;
+    let css = serde_json::to_string(&data["style"])?;
+    let body = data["view"].as_str().context("无效的界面脚本")?;
+    Ok(format!(
+        "window.installLocalPlugin({meta},{css},function(registerPlugin,pluginId){{\n{body}\n}});"
+    ))
+}
+pub fn command(cmd: &Value) -> Result<(String, &str)> {
+    let tool = cmd["tool"].as_str().context("缺少插件 ID")?;
+    let action = cmd["action"].as_str().context("缺少插件操作")?;
+    ensure!(identifier(tool) && identifier(action), "无效的插件操作");
+    let code = cmd["remoteSource"].as_str().context("插件未授权")?;
+    let mut request = cmd.clone();
+    for key in ["id", "op", "remoteSource"] {
+        request.as_object_mut().unwrap().remove(key);
+    }
+    let encoded = STANDARD.encode(serde_json::to_vec(&request)?);
+    ensure!(encoded.len() <= 16384, "插件参数过长");
+    Ok((
+        format!("# REEF_COMPONENT {tool} {action}\npython3 -I -B - '{encoded}'"),
+        code,
+    ))
+}
+pub fn response(buf: &[u8]) -> Result<Vec<Value>> {
+    let line = buf
+        .rsplit(|b| *b == b'\n')
+        .find(|line| !line.iter().all(u8::is_ascii_whitespace))
+        .unwrap_or_default();
+    let mut response: Value = serde_json::from_slice(line).context("插件未返回有效数据")?;
+    if response["ok"] != true {
+        bail!(
+            "{}",
+            response["text"]
+                .as_str()
+                .unwrap_or("插件执行失败")
+                .chars()
+                .take(768)
+                .collect::<String>()
+        );
+    }
+    let items = response["items"].take();
+    ensure!(
+        items
+            .as_array()
+            .is_some_and(|list| list.iter().all(Value::is_object)),
+        "插件返回格式错误"
+    );
+    Ok(serde_json::from_value(items)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const ROW: &str = r#"{"id":"0","name":"网页","state":"online","detail":"fork_mode","image":"/srv/app.js","pid":55,"cpu":1.2,"rss":88000,"restarts":3,"uptime":824,"unexpected":"private"}"#;
-
     #[test]
-    fn lists_are_read_only_and_project_only_allowed_fields() {
-        let pm = script("pm2", "list", "", "").unwrap();
-        assert!(pm.starts_with("# REEF_COMPONENT pm2 list\n"));
-        assert!(pm.contains("pm2.pid") && pm.contains("rpc.sock"));
-        assert!(!pm.contains("pm2 restart") && !pm.contains("pm2 start"));
-        assert!(!pm.contains("process.env"));
-        let docker = script("docker", "list", "", "").unwrap();
-        assert!(docker.contains("docker ps -a --no-trunc --format"));
-        assert!(!docker.contains(".Command") && !docker.contains(".Labels"));
-        assert!(parse("docker", b"").unwrap().is_empty());
-        let rows = parse("pm2", format!("{ROW}\r\n").as_bytes()).unwrap();
-        assert_eq!(rows[0]["name"], "网页");
-        assert_eq!(rows[0]["pid"], 55);
-        assert_eq!(rows[0]["cpu"], 1.2);
-        assert_eq!(rows[0]["rss"], 88000);
-        assert_eq!(rows[0]["uptime"], 824);
-        assert_eq!(rows[0]["restarts"], 3);
-        assert!(rows[0].get("unexpected").is_none());
-        assert!(rows[0].get("ports").is_none());
-        let id = "a9".repeat(32);
-        let row = json!({
-            "id":id, "name":"frontend.1", "state":"running", "detail":"Up 2 hours",
-            "image":"nginx:alpine", "ports":"0.0.0.0:8080->80/tcp", "pid":123
-        });
-        let rows = parse("docker", row.to_string().as_bytes()).unwrap();
-        assert_eq!(rows[0]["id"], id);
-        assert_eq!(rows[0]["ports"], row["ports"]);
-        assert!(rows[0].get("pid").is_none());
+    fn loaded_plugins_are_scoped_to_a_trusted_snapshot() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("reef-plugins-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let plugin = dir.join("unit");
+        fs::create_dir(&plugin)?;
+        fs::write(plugin.join("plugin.json"),br#"{"api":1,"id":"unit","tab":"unit","name":"Unit","icon":"Box","title":"Unit","description":"Local","actions":["list"]}"#)?;
+        fs::write(plugin.join("view.js"), "registerPlugin({});")?;
+        fs::write(plugin.join("view.css"), "")?;
+        fs::write(plugin.join("remote.py"), "print('original')")?;
+        let initial = scan(&dir)?;
+        let mut db = crate::store::Store::load(dir.join("connections.json"))?;
+        db.data.plugin_source = initial.source.clone();
+        let db = Arc::new(Mutex::new(db));
+        let loader = Registry::default();
+        let emit: Emit = Arc::new(|_| {});
+        loader.restore(&db, &emit)?;
+        let mut request =
+            json!({"tool":"unit","action":"list","remoteSource":"override","zone":"x'\n"});
+        loader.authorize(&mut request)?;
+        let (shell, body) = command(&request)?;
+        assert_eq!(body, "print('original')");
+        assert_eq!(shell.lines().count(), 2);
+        assert!(!shell.contains("override"));
+        request["action"] = json!("delete");
+        assert!(loader.authorize(&mut request).is_err());
+        fs::write(plugin.join("remote.py"), "changed")?;
+        assert!(Registry::default().restore(&db, &emit).is_err());
+        loader.activate(Catalog::default(), &emit, true);
+        request["action"] = json!("list");
+        assert!(loader.authorize(&mut request).is_err());
+        drop(db);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
-
     #[test]
-    fn invalid_targets_or_ambiguous_rows_are_rejected() {
-        assert!(script("other", "list", "", "").is_err());
-        assert!(script("pm2", "delete", "0", "api").is_err());
-        for id in ["", "00", "42 ", "-1", "+1", "all", "2;3", "4294967296"] {
-            assert!(script("pm2", "restart", id, "api").is_err());
+    fn undeclared_actions_and_untrusted_scripts_are_denied() {
+        let registry = Registry::default();
+        let mut v = json!({"tool":"demo","action":"list","remoteSource":"injected"});
+        assert!(registry.authorize(&mut v).is_err());
+        for invalid in ["", "a;echo", "ABC", "tool\n1", "../x"] {
+            assert!(!identifier(invalid));
         }
-        for id in ["a".repeat(12), "x".repeat(64), "a".repeat(65)] {
-            assert!(script("docker", "restart", &id, "api").is_err());
-        }
-        assert!(script("pm2", "stop", "1", "").is_err());
-        assert!(script("docker", "stop", &"a".repeat(64), "bad container").is_err());
-        assert!(parse("pm2", format!("{ROW}\n{ROW}").as_bytes()).is_err());
-        assert!(parse("docker", ROW.as_bytes()).is_err());
-        assert!(
-            !parse("pm2", b"private raw log")
-                .unwrap_err()
-                .to_string()
-                .contains("private")
-        );
-    }
-
-    #[test]
-    fn mutations_verify_identity_before_execution_and_refresh_afterwards() {
-        let name = "Alice's 项目 (一) $main";
-        let id = "af".repeat(32);
-        for action in ["start", "stop", "restart"] {
-            let pm = script("pm2", action, "list", name);
-            assert!(pm.is_err());
-            let pm = script("pm2", action, "15", name).unwrap();
-            assert!(!pm.contains(name));
-            let check = pm.find(&STANDARD.encode(name)).unwrap();
-            let verb = if action == "stop" { "stop" } else { "restart" };
-            let change = pm.find(&format!("pm2 {verb} 15 ")).unwrap();
-            assert!(check < change && change < pm.rfind("pm_rows list").unwrap());
-            let docker = script("docker", action, &id, "api-v2").unwrap();
-            assert!(docker.contains("{{.Id}} {{.Name}}"));
-            assert!(!docker.contains("api-v2"));
-            let change = docker.find(&format!("docker {action} {id} ")).unwrap();
-            assert!(docker.find("docker inspect").unwrap() < change);
-            assert!(change < docker.rfind("docker_rows || exit 74").unwrap());
-        }
+        assert!(response(b"banner\n{\"ok\":true,\"items\":[{\"a\":1}]}\n").is_ok());
+        assert!(response(b"{\"ok\":false,\"text\":\"no\"}").is_err());
     }
 }

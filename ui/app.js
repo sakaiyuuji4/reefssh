@@ -680,6 +680,7 @@ function showPane(pane, unhide = true) {
   updateStatus(s);
 }
 function receive(m) {
+  if (m.type === 'pluginDirectory') return pluginDirectoryUpdated(m);
   switch (m.type) {
     case 'init':
       for (const [k, v] of Object.entries(m.notes || {})) processNotes.set(k, v);
