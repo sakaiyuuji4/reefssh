@@ -11,13 +11,19 @@ on:
         type: boolean
         required: false
         default: false
+      intel:
+        description: '改用 Intel Mac 测试和构建（仍生成双架构通用包）'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  # Never let a push interrupt the upload of a release in progress.
-  group: package-${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'publish' || github.ref }}
+  # A queued build for a superseded commit must not block the new release.
+  # The publish step also checks the live branch head and only creates new refs.
+  group: package-${{ github.event_name == 'workflow_dispatch' && inputs.publish && format('publish-{0}', github.sha) || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish }}
 
 env:
@@ -68,7 +74,7 @@ jobs:
 
   macos:
     name: macOS Universal (Apple Silicon + Intel)
-    runs-on: macos-15
+    runs-on: ${{ inputs.intel && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 45
     outputs:
       sha256: ${{ steps.hash.outputs.sha256 }}
@@ -84,8 +90,14 @@ jobs:
           rustup default stable
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           npm install --prefix .build --no-audit --no-fund --ignore-scripts --no-save ssh2@1.17.0
-      - name: Test on Apple Silicon
-        run: cargo test --release --locked --target aarch64-apple-darwin -- --include-ignored
+      - name: Test on the native Mac architecture
+        run: |
+          case "$(uname -m)" in
+            arm64) host=aarch64-apple-darwin ;;
+            x86_64) host=x86_64-apple-darwin ;;
+            *) echo "Unsupported macOS host"; exit 1 ;;
+          esac
+          cargo test --release --locked --target "$host" -- --include-ignored
       - name: Build and verify the universal disk image
         run: bash ./build-macos.sh
       - name: Hash macOS disk image

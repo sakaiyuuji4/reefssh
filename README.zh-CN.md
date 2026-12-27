@@ -167,7 +167,7 @@ open dist/ReefSSH-macOS-universal.dmg
 
 运行 `cargo test --release --locked` 执行单元测试。使用 Windows GNU 工具链时，先将生成的 `dist` 目录加入当前终端的 `PATH`，以便加载 WebView2。SSH/SFTP 回环、传输中断、二进制句柄、终端积压、插件授权、Windows 桌面联调及性能基准见[测试说明](tests/README.md)。文中截图来自隔离的本机测试环境。
 
-[自动打包工作流](.github/workflows/package.yml)配置了三种触发方式，包括推送到 `main`、推送以 `v` 开头的标签及手动运行。测试平台为 Windows x64 和 Apple 芯片的 macOS，macOS 通用包同时支持 Intel。
+[自动打包工作流](.github/workflows/package.yml)在推送到 `main`、推送以 `v` 开头的标签或手动运行时触发。默认在 Windows x64 和 Apple 芯片的 Mac 上测试。手动运行时可勾选 `intel` 改用 Intel Mac 测试。两种 Mac 都会构建并校验双架构通用安装包。
 
 **维护者发布版本**　在 `main` 上手动运行工作流时勾选 `publish` 才会发布。两端测试、构建和 SHA-256 校验均通过后，工作流按 `Cargo.toml` 中的版本创建 `vX.Y.Z` 标签并发布两个安装包。请使用未占用的版本号，发布期间保持 `main` 指向已测试的提交。
 

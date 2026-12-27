@@ -152,7 +152,7 @@ open dist/ReefSSH-macOS-universal.dmg
 
 Run `cargo test --release --locked` for unit tests. With Windows GNU, first add the build’s `dist` directory to this shell’s `PATH` for the WebView2 loader. The [test guide in Chinese](tests/README.md) covers SSH/SFTP loopback, stalled transfers, opaque binary handles, terminal input under load, plugin authorization, Windows UI tests, and the monitor benchmark. Screenshots use isolated local fixtures.
 
-The [packaging workflow](.github/workflows/package.yml) is configured for pushes to `main`, `v*` tags, and manual dispatch. It tests on Windows x64 and Apple silicon and builds a universal macOS package that also supports Intel.
+The [packaging workflow](.github/workflows/package.yml) runs on pushes to `main`, `v*` tags, and manual dispatch. It tests on Windows x64 and Apple silicon by default. Select `intel` for a manual run to test on an Intel Mac instead. Both Mac runners build and verify the same universal package.
 
 **For maintainers** · Publishing requires a manual run on `main` with `publish` enabled. Both builds must pass and match their SHA-256 digests. The workflow creates a new `vX.Y.Z` tag from the version in `Cargo.toml` and publishes both installers. Use an unused version and keep `main` on the tested commit until publication finishes.
 
