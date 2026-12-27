@@ -1,6 +1,63 @@
 use super::*;
 
 #[test]
+fn queued_dialog_events_cannot_answer_the_next_authentication_prompt() {
+    let (mut app, rx) = client();
+    let first = connect(&mut app);
+    let second = connect(&mut app);
+    app.receive(json!({"type":"needSecret","id":first}));
+    app.receive(json!({"type":"hostKey","id":second}));
+    let id = app.prompt_id;
+    let from_first = |msg| Msg::Dialog(id, Box::new(msg));
+    step(&mut app, from_first(Msg::Submit));
+    step(
+        &mut app,
+        from_first(Msg::Field(Field::Secret, "late".into())),
+    );
+    step(&mut app, from_first(Msg::Submit));
+    assert!(matches!(app.prompt, Some(Prompt::Trust(i, _)) if i == second));
+    assert!(app.login.secret.is_empty());
+    assert!(!rx.try_iter().any(|m| m["op"] == "trust"));
+    let id = app.prompt_id;
+    step(&mut app, Msg::Dialog(id, Box::new(Msg::Submit)));
+    let trust = rx.try_recv().unwrap();
+    assert_eq!(trust["op"], "trust");
+    assert_eq!(trust["id"], second);
+}
+
+#[test]
+fn private_key_picker_only_updates_its_original_unchanged_form() {
+    let (mut app, rx) = client();
+    let browse = |app: &mut App| {
+        step(app, Msg::Browse("selectKey"));
+        let command = rx.try_recv().unwrap();
+        assert_eq!(command["op"], "selectKey");
+        command["request"].as_u64().unwrap()
+    };
+    let picked = |request| json!({"type":"key","request":request,"path":"selected"});
+    step(&mut app, Msg::New);
+    step(&mut app, Msg::Auth(AuthMethod::PrivateKey));
+    let first = browse(&mut app);
+    step(&mut app, Msg::Cancel);
+    step(&mut app, Msg::New);
+    step(&mut app, Msg::Auth(AuthMethod::PrivateKey));
+    let second = browse(&mut app);
+    app.receive(picked(first));
+    assert!(app.login.key_path.is_empty());
+    step(&mut app, Msg::Field(Field::KeyPath, "manual".into()));
+    app.receive(picked(second));
+    assert_eq!(app.login.key_path, "manual");
+    let third = browse(&mut app);
+    step(&mut app, Msg::Auth(AuthMethod::Password));
+    step(&mut app, Msg::Auth(AuthMethod::PrivateKey));
+    app.receive(picked(third));
+    assert_eq!(app.login.key_path, "manual");
+    let latest = browse(&mut app);
+    app.receive(picked(latest));
+    assert_eq!(app.login.key_path, "selected");
+}
+
+#[test]
 fn login_modes_clear_secrets_and_keep_the_selected_method_on_duplicate() {
     let (mut app, rx) = client();
     step(&mut app, Msg::New);

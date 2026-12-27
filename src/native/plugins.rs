@@ -2,10 +2,12 @@
 use crate::components::{Command, Filter, View};
 use crate::i18n::{english, tr};
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
 
 mod blocks;
 mod display;
+mod edit;
 #[cfg(test)]
 mod tests;
 
@@ -24,11 +26,16 @@ struct Panel {
     name: String,
     title: String,
     view: View,
+    // Render the local layout before the first visible-session tick sends "list".
+    initial: Board,
 }
 
 #[derive(Default)]
 struct Board {
     rows: Vec<Value>,
+    // Queries search formatted cells, which can vary with the UI language.
+    visible: [OnceCell<Vec<usize>>; 2],
+    filter_counts: OnceCell<Vec<usize>>,
     header: Value,
     attempted: bool,
     pending: Option<String>,
@@ -48,6 +55,7 @@ struct Board {
     source: bool,
     summary: Option<usize>,
     editor: Option<Editor>,
+    draft: Option<edit::Draft>,
     generation: u64,
 }
 
@@ -82,6 +90,9 @@ pub enum Event {
     Page(usize),
     Select(usize),
     Block(Option<usize>),
+    EditBlock(usize, usize, u64),
+    EditText(iced::widget::text_editor::Action),
+    SaveBlock,
     Source(bool),
     Copy,
     CopyId(usize, u64),
@@ -129,7 +140,7 @@ fn available(c: &Command, row: &Value) -> bool {
         && c.bind.values().all(|k| !row[k].is_null())
 }
 
-fn log_path<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
+fn remote_path<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
     row[key].as_str().filter(|s| {
         s.starts_with('/')
             && s.len() <= 16_384
@@ -168,6 +179,15 @@ impl Plugins {
             return;
         };
         for board in boards.values_mut() {
+            if let Some(draft) = &mut board.draft {
+                draft.editor.pending = false;
+                draft.editor.blocked = true;
+                board.error = tr(
+                    "连接已断开，请重连后核对配置",
+                    "Disconnected. Reconnect to verify the configuration.",
+                )
+                .into();
+            }
             board.sampling = None;
             board.requested_scope = None;
             board.preferred_name = None;
@@ -232,6 +252,7 @@ impl Plugins {
                     // Keep pending requests associated with the original snapshot.
                     if let Some(b) = group.get_mut(&key) {
                         b.editor = None;
+                        b.draft = None;
                         b.sampling = None;
                     }
                 }
@@ -264,6 +285,7 @@ impl Plugins {
                         name: scalar(&meta["name"]),
                         title: scalar(&meta["title"]),
                         view,
+                        initial: Board::default(),
                     },
                 );
             }
@@ -308,6 +330,13 @@ impl Plugins {
                     b.receive(p, m);
                 }
             }
+            "saved" | "savedCopy" | "fileError" if m["blockEdit"].is_u64() => {
+                if let Some(boards) = self.sessions.get_mut(&id) {
+                    for b in boards.values_mut() {
+                        b.finish_edit(m);
+                    }
+                }
+            }
             _ => {}
         }
         vec![]
@@ -340,7 +369,7 @@ impl Plugins {
             .or_default()
             .entry(pane.to_owned())
             .or_default();
-        if board.pending.is_some() {
+        if board.pending.is_some() || board.draft.is_some() {
             return vec![];
         }
         if !board.attempted {
@@ -359,17 +388,28 @@ impl Plugins {
 }
 
 impl Board {
+    fn loading(&self) -> bool {
+        !self.attempted || self.pending.is_some()
+    }
+
+    fn rows_changed(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.visible = Default::default();
+        self.filter_counts.take();
+    }
+
     fn dirty(&self, p: &Panel) -> bool {
-        self.editor.as_ref().is_some_and(|ed| {
-            let c = &p.view.commands[ed.index];
-            c.result != "text"
-                && (ed.preview.is_some()
-                    || self.pending.as_deref() == Some(c.action.as_str())
-                    || c.fields
-                        .iter()
-                        .zip(&ed.values)
-                        .any(|(field, value)| field.default != *value))
-        })
+        self.draft.as_ref().is_some_and(|d| d.editor.changed)
+            || self.editor.as_ref().is_some_and(|ed| {
+                let c = &p.view.commands[ed.index];
+                c.result != "text"
+                    && (ed.preview.is_some()
+                        || self.pending.as_deref() == Some(c.action.as_str())
+                        || c.fields
+                            .iter()
+                            .zip(&ed.values)
+                            .any(|(field, value)| field.default != *value))
+            })
     }
 
     fn request(&mut self, p: &Panel, action: &str, mut args: Value) -> Value {
@@ -425,20 +465,35 @@ impl Board {
 
     fn update(&mut self, p: &Panel, event: Event, port: u16) -> Option<Value> {
         let v = &p.view;
+        if self.draft.is_some() {
+            return self.edit_event(v, event);
+        }
         let idle = self.pending.is_none() && self.sampling.is_none();
         match event {
+            Event::EditBlock(index, selected, generation)
+                if idle
+                    && self.attempted
+                    && self.editor.is_none()
+                    && generation == self.generation
+                    && selected == self.selected =>
+            {
+                return self.begin_edit(v, index);
+            }
             Event::Query(s) => {
                 self.query = s;
+                self.visible = Default::default();
                 self.page = 0;
             }
             Event::Filter(s) => {
                 self.filter = s;
+                self.visible = Default::default();
                 self.page = 0;
             }
             Event::Page(i) => self.page = i,
             Event::Sort(key) => {
                 self.descending = self.sort == key && !self.descending;
                 self.sort = key;
+                self.visible = Default::default();
                 self.page = 0;
             }
             Event::Refresh if idle && self.editor.is_none() => return Some(self.list(p, None)),
@@ -480,7 +535,7 @@ impl Board {
                     && self.error.is_empty()
                     && self.editor.is_none() =>
             {
-                let path = log_path(self.rows.get(index)?, &v.live_logs.get(source)?.key)?;
+                let path = remote_path(self.rows.get(index)?, &v.live_logs.get(source)?.key)?;
                 return Some(json!({"op":"previewLog","path":path}));
             }
             Event::CopyId(index, generation) if generation == self.generation => {
@@ -730,6 +785,7 @@ impl Board {
                     if c.result == "refresh" {
                         self.attempted = false;
                         self.rows.clear();
+                        self.rows_changed();
                         self.select_document(v, 0);
                     }
                     self.editor = None;
@@ -739,7 +795,6 @@ impl Board {
             }
         }
         self.editor = None;
-        self.generation = self.generation.wrapping_add(1);
         self.page = 0;
         let prior = self
             .preferred_name
@@ -777,6 +832,7 @@ impl Board {
             self.error = tr("列表格式无效", "Invalid list format").into();
             return;
         }
+        self.rows_changed();
         let selected = self
             .rows
             .iter()
@@ -819,7 +875,7 @@ impl Board {
         }
         retained.sort_by(|a, b| a[&v.sample_key].as_str().cmp(&b[&v.sample_key].as_str()));
         self.rows.extend(retained);
-        self.generation = self.generation.wrapping_add(1);
+        self.rows_changed();
     }
 }
 

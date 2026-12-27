@@ -96,12 +96,17 @@ fn files() -> Value {
 }
 
 // Hit the actual card, without binding the test to the exact panel or toolbar height.
-fn click_first_card(app: &App, renderer: &mut iced::Renderer) -> Msg {
+fn click_first_card(app: &App, renderer: &mut iced::Renderer, edit: bool) -> Msg {
     let mut ui = UserInterface::build(app.view(), app.size, Cache::new(), renderer);
     let top = app.size.height - app.bottom_height();
-    for x in [300., 380., 475.] {
-        for y in (60..app.bottom_height() as usize).step_by(12) {
-            let position = Point::new(app.side_width() + x, top + y as f32);
+    let xs = if edit {
+        (420..680).step_by(9)
+    } else {
+        (300..420).step_by(30)
+    };
+    for x in xs {
+        for y in (80..210).step_by(9) {
+            let position = Point::new(app.side_width() + x as f32, top + y as f32);
             let mut out = Vec::new();
             let _ = ui.update(
                 &[
@@ -117,15 +122,21 @@ fn click_first_card(app: &App, renderer: &mut iced::Renderer) -> Msg {
             );
             if let Some(msg) = out.into_iter().find(|m| {
                 matches!(
-                    m,
-                    Msg::Plugin(_, plugins::Msg::Local(_, _, Action::Block(Some(0))))
+                    (edit, m),
+                    (
+                        false,
+                        Msg::Plugin(_, plugins::Msg::Local(_, _, Action::Block(Some(0))))
+                    ) | (
+                        true,
+                        Msg::Plugin(_, plugins::Msg::Local(_, _, Action::EditBlock(0, 0, _)))
+                    )
                 )
             }) {
                 return msg;
             }
         }
     }
-    panic!("No clickable global settings card");
+    panic!("No clickable global settings card (edit = {edit})");
 }
 
 #[test]
@@ -159,7 +170,21 @@ fn portable_nginx_cards_open_details_and_switch_files_without_server_requests() 
         app.size = Size::new(1675., 1068.);
         app.bottom = 646.;
         draw(&mut app, &mut renderer, &mut cache, "nginx-wide");
-        let click = click_first_card(&app, &mut renderer);
+        let edit = click_first_card(&app, &mut renderer, true);
+        step(&mut app, edit);
+        draw(&mut app, &mut renderer, &mut cache, "nginx-edit");
+        use iced::widget::text_editor;
+        step(
+            &mut app,
+            action(Action::EditText(text_editor::Action::Edit(
+                text_editor::Edit::Insert(' '),
+            ))),
+        );
+        assert!(app.plugins.dirty(id));
+        step(&mut app, action(Action::Cancel));
+        step(&mut app, action(Action::Cancel));
+        assert!(!app.plugins.dirty(id));
+        let click = click_first_card(&app, &mut renderer, false);
         step(&mut app, click);
         step(&mut app, action(Action::Block(None)));
         step(&mut app, action(Action::Block(Some(5))));

@@ -14,13 +14,15 @@ use std::{
 
 mod dialogs;
 mod events;
+mod export;
 mod highlight;
 mod incoming;
 mod model;
 #[cfg(test)]
 mod tests;
 mod view;
-use dialogs::{Dialog, Editor, Preview, SyncState};
+pub(super) use dialogs::Editor;
+use dialogs::{Dialog, Preview, SyncState};
 use model::{Entry, Folder, Target, basename, display, join, within};
 
 const ROW: f32 = 27.0;
@@ -62,6 +64,7 @@ pub enum Msg {
     Save,
     CancelSegment,
     CopyDraft,
+    Export,
     Discard,
     Preview(&'static str),
     StreamLines(u64),

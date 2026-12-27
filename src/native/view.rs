@@ -589,7 +589,11 @@ impl App {
             .width(Fill)
             .height(Fill);
         if let Some(prompt) = &self.prompt {
-            ui = ui.push(overlay(self.dialog(prompt)));
+            let prompt_id = self.prompt_id;
+            let dialog = self
+                .dialog(prompt)
+                .map(move |msg| Msg::Dialog(prompt_id, Box::new(msg)));
+            ui = ui.push(overlay(dialog));
         } else if let Some(panel) = self.panel {
             ui = ui.push(dismiss_area());
             if let Some(layer) = self.panel_view(panel) {

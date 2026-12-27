@@ -1,8 +1,8 @@
-//! A read-only card layout for brace-delimited configuration readers.
+//! Card layout and inline editing for brace-delimited configuration readers.
 use super::grid::{elide, hint};
 use super::*;
 use crate::native::view::{bold, rail};
-use iced::widget::{Row, column, keyed_column};
+use iced::widget::{Row, column, keyed_column, text_editor};
 use iced::{Border, Color, Font, Padding, Shadow, Vector};
 
 const INK: Color = color!(0x1b3755);
@@ -105,8 +105,105 @@ fn scroller<'a>(body: impl Into<Cell<'a>>) -> Cell<'a> {
 }
 
 impl Board {
+    fn edit_button(&self, i: usize) -> Cell<'_> {
+        let enabled = !self.loading()
+            && self
+                .rows
+                .get(self.selected)
+                .and_then(|row| remote_path(row, "name"))
+                .is_some();
+        hint(
+            button(icon("SquarePen", 15, if enabled { BLUE } else { DIM }))
+                .style(button::text)
+                .padding(4)
+                .on_press_maybe(enabled.then_some(Event::EditBlock(
+                    i,
+                    self.selected,
+                    self.generation,
+                ))),
+            tr("编辑模块", "Edit block"),
+        )
+    }
+
+    fn block_editor<'a>(&'a self, draft: &'a edit::Draft, w: f32) -> Cell<'a> {
+        use iced::keyboard::{Key, key::Named};
+        let ed = &draft.editor;
+        let title = module_title(&self.blocks[draft.index]);
+        let title = elide(&title, (w * 0.25).min(230.));
+        let cancel = if ed.discard {
+            tr("放弃更改", "Discard changes")
+        } else {
+            tr("取消", "Cancel")
+        };
+        let save = if ed.pending {
+            tr("保存中…", "Saving…")
+        } else if ed.as_copy {
+            tr("另存副本", "Save a copy")
+        } else {
+            tr("保存", "Save")
+        };
+        let head = row![
+            icon("SquarePen", 16, BLUE),
+            text(title)
+                .font(bold())
+                .size(14)
+                .color(INK)
+                .wrapping(text::Wrapping::None),
+            hint(
+                container(
+                    text(&ed.path)
+                        .size(12)
+                        .color(DIM)
+                        .wrapping(text::Wrapping::None)
+                )
+                .width(Fill)
+                .clip(true),
+                &ed.path
+            ),
+            line(cancel, Event::Cancel, !ed.pending),
+            bar(
+                save,
+                Event::SaveBlock,
+                ed.changed && !ed.pending && !ed.blocked
+            )
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Fill);
+        let mut panel = column![head]
+            .spacing(7)
+            .padding([8, 12])
+            .width(Fill)
+            .height(Fill);
+        if !self.error.is_empty() {
+            panel = panel.push(text(&self.error).size(13).color(color!(0xbf3730)));
+        }
+        panel
+            .push(
+                text_editor(&ed.content)
+                    .font(Font::MONOSPACE)
+                    .size(14)
+                    .padding(9)
+                    .height(Fill)
+                    .on_action(Event::EditText)
+                    .key_binding(|key| match key.key.as_ref() {
+                        Key::Character(ch)
+                            if key.modifiers.command() && ch.eq_ignore_ascii_case("s") =>
+                        {
+                            Some(text_editor::Binding::Custom(Event::SaveBlock))
+                        }
+                        Key::Named(Named::Tab) => Some(text_editor::Binding::Insert('\t')),
+                        _ => text_editor::Binding::from_key_press(key),
+                    }),
+            )
+            .into()
+    }
+
     pub(super) fn cards<'a>(&'a self, p: &'a Panel, w: f32) -> Cell<'a> {
-        let idle = self.pending.is_none();
+        if let Some(draft) = &self.draft {
+            return self.block_editor(draft, w);
+        }
+        let idle = !self.loading();
         let enabled = idle && self.error.is_empty() && self.attempted;
         let mut tools = row![
             icon("Network", 17, BLUE),
@@ -150,12 +247,12 @@ impl Board {
         if !notice.0.is_empty() {
             panel = panel.push(container(text(notice.0).size(13).color(notice.1)).padding([4, 12]));
         }
-        if let Some(item) = self.rows.get(self.selected) {
-            let sidebar = if w < 810. {
-                152.
-            } else {
-                (w * 0.17).clamp(190., 235.)
-            };
+        let sidebar = if w < 810. {
+            152.
+        } else {
+            (w * 0.17).clamp(190., 235.)
+        };
+        let page: Cell<'a> = if let Some(item) = self.rows.get(self.selected) {
             let area = (w - sidebar - 1.).max(100.);
             let key = (
                 self.generation,
@@ -164,21 +261,34 @@ impl Board {
                 self.source,
                 self.page,
             );
-            let page = keyed_column([(key, self.reader(p, item, area))])
+            keyed_column([(key, self.reader(p, item, area))])
                 .width(Fill)
-                .height(Fill);
-            panel = panel.push(
-                row![
-                    self.file_list(sidebar),
-                    container(space())
-                        .width(1)
-                        .height(Fill)
-                        .style(|_| container::background(LINE)),
-                    page
-                ]
-                .height(Fill),
-            );
-        }
+                .height(Fill)
+                .into()
+        } else {
+            column![
+                container(text(tr("配置内容", "Configuration")).size(13).color(DIM))
+                    .padding([0, 11])
+                    .width(Fill)
+                    .center_y(39),
+                divider(),
+                space().height(Fill)
+            ]
+            .width(Fill)
+            .height(Fill)
+            .into()
+        };
+        panel = panel.push(
+            row![
+                self.file_list(sidebar),
+                container(space())
+                    .width(1)
+                    .height(Fill)
+                    .style(|_| container::background(LINE)),
+                page
+            ]
+            .height(Fill),
+        );
         panel.height(Fill).width(Fill).into()
     }
 
@@ -327,7 +437,10 @@ impl Board {
                     .border(Border::default().rounded(5.))
             }));
         }
-        let copy = if selected.is_some_and(|b| !b.name.is_empty()) {
+        if let Some(i) = self.block {
+            head = head.push(self.edit_button(i));
+        }
+        let copy = if selected.is_some() {
             tr("复制模块原文", "Copy module source")
         } else {
             tr("复制文件原文", "Copy file source")
@@ -397,7 +510,7 @@ impl Board {
                     .border(Border::default().rounded(6.))
             });
         let caption = module_title(b);
-        let short = elide(&caption, w - 84.);
+        let short = elide(&caption, w - 116.);
         let head = row![
             mark,
             container(
@@ -409,6 +522,7 @@ impl Board {
             )
             .clip(true)
             .width(Fill),
+            self.edit_button(i),
             icon("ChevronRight", 14, DIM)
         ]
         .align_y(Alignment::Center)

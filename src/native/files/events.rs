@@ -287,7 +287,7 @@ impl Files {
                     p.offset = p.max_scroll();
                     return vec![scroll(PREVIEW, p.offset)];
                 }
-                Msg::CopyDraft | Msg::PreviewScroll(..) => {}
+                Msg::Export | Msg::PreviewScroll(..) => {}
                 _ => return vec![],
             }
         }
@@ -308,6 +308,7 @@ impl Files {
                     | Msg::Save
                     | Msg::CancelSegment
                     | Msg::CopyDraft
+                    | Msg::Export
                     | Msg::Discard
             )
         {
@@ -437,25 +438,10 @@ impl Files {
                 }
             }
             Msg::Edit(action) => {
-                if let Some(ed) = self.dialog.as_mut().and_then(Dialog::editor_mut) {
-                    if action.is_edit() {
-                        if ed.pending || ed.blocked {
-                            return vec![];
-                        }
-                        if let text_editor::Action::Edit(text_editor::Edit::Paste(content)) =
-                            &action
-                            && !Editor::fits(content, ed.content.line_count())
-                        {
-                            return vec![toast(tr(
-                                "粘贴内容过大",
-                                "Clipboard content is too large",
-                            ))];
-                        }
-                        ed.changed = true;
-                        ed.discard = false;
-                        self.error.clear();
-                    }
-                    ed.content.perform(action);
+                if let Some(ed) = self.dialog.as_mut().and_then(Dialog::editor_mut)
+                    && let Some(message) = ed.apply(action, &mut self.error)
+                {
+                    return vec![message];
                 }
             }
             Msg::Save => {
@@ -477,20 +463,11 @@ impl Files {
                     return vec![json!({"op":"cancelSegment","path":p.path,"token":p.token})];
                 }
             }
+            Msg::Export => return vec![json!({"op":"exportPreview"})],
             Msg::CopyDraft => {
-                let draft = match &self.dialog {
-                    Some(Dialog::Editor(ed) | Dialog::Preview(Preview { edit: Some(ed), .. })) => {
-                        ed.content.text()
-                    }
-                    Some(Dialog::Preview(p)) => p
-                        .rows
-                        .iter()
-                        .map(|line| dialogs::displayed_line(line))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    _ => return vec![],
-                };
-                return vec![json!({"op":"copy","text":draft})];
+                if let Some(ed) = self.dialog.as_ref().and_then(Dialog::editor) {
+                    return vec![json!({"op":"copy","text":ed.content.text()})];
+                }
             }
             Msg::Discard => {
                 if self
@@ -585,8 +562,8 @@ impl Files {
                 {
                     let mut out = self.start_preview(p.path.clone(), "live");
                     out.push(toast(tr(
-                        "已跳过较早记录，读取最新 20 行",
-                        "Skipped older entries. Loading the latest 20 lines.",
+                        "已跳过较早记录，正在读取最新内容",
+                        "Skipped older entries. Loading the latest content.",
                     )));
                     return out;
                 }

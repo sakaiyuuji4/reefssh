@@ -209,6 +209,7 @@ struct Login {
     port: String,
     user: String,
     key_path: String,
+    key_request: Option<u64>,
     auth_method: AuthMethod,
     save: bool,
     remember: bool,
@@ -282,6 +283,8 @@ enum Toggle {
 #[derive(Clone)]
 enum Msg {
     Events(Arc<Vec<Value>>),
+    PreviewExported(Option<String>),
+    Dialog(u64, Box<Msg>),
     Tick,
     Resize(Size),
     Key(keyboard::Event, bool),
@@ -350,12 +353,14 @@ struct App {
     cursor: iced::Point,
     filter: String,
     prompt: Option<Prompt>,
+    prompt_id: u64,
     prompts: VecDeque<Prompt>,
     login: Login,
     settings: Settings,
     error: String,
     checking: Option<(Close, Vec<u64>, Instant, u64)>,
     toast: Option<(String, Instant)>,
+    exporting: bool,
     term_focus: bool,
     size: Size,
     sidebar: f32,
@@ -395,12 +400,14 @@ impl App {
             cursor: iced::Point::ORIGIN,
             filter: String::new(),
             prompt: None,
+            prompt_id: 0,
             prompts: Default::default(),
             login: Default::default(),
             settings: Default::default(),
             error: String::new(),
             checking: None,
             toast: None,
+            exporting: false,
             term_focus: false,
             size: Size::new(1340., 854.),
             sidebar: 282.,
@@ -736,6 +743,7 @@ impl App {
                 }
                 _ => self.focus("dismiss-focus"),
             }
+            self.prompt_id = self.next();
             self.prompt = Some(p);
             break;
         }
@@ -1033,6 +1041,17 @@ impl App {
         for mut cmd in out {
             match cmd["op"].as_str().unwrap_or_default() {
                 "toast" => self.notify(val(&cmd, "text")),
+                "exportPreview" => {
+                    if id == self.active
+                        && !self.exporting
+                        && let Some(snapshot) =
+                            self.current().and_then(|s| s.files.export_preview())
+                    {
+                        self.exporting = true;
+                        self.tasks
+                            .push(Task::perform(snapshot.run(), Msg::PreviewExported));
+                    }
+                }
                 "fileFocus" | "fileScroll" if id != self.active => {}
                 "tree" if self.low() => {}
                 "fileFocus" => {
@@ -1143,8 +1162,15 @@ impl App {
                 self.init["downloadPath"] = m["downloadPath"].clone();
                 self.init["customDownload"] = m["customDownload"].clone();
             }
-            "key" if matches!(self.prompt, Some(Prompt::Login)) => {
-                self.login.key_path = val(&m, "path")
+            "key" => {
+                if let Some(request) = self.login.key_request
+                    && m["request"].as_u64() == Some(request)
+                    && matches!(self.prompt, Some(Prompt::Login))
+                    && self.login.auth_method == AuthMethod::PrivateKey
+                {
+                    self.login.key_request = None;
+                    self.login.key_path = val(&m, "path");
+                }
             }
             "notice" => {
                 if m["op"] == "options"
@@ -1159,6 +1185,9 @@ impl App {
                     .sessions
                     .get(&id)
                     .is_none_or(|s| s.phase == Phase::Closed) => {}
+            "saved" | "savedCopy" | "fileError" if m["blockEdit"].is_u64() => {
+                out.extend(self.plugins.receive(id, &m))
+            }
             "pluginDirectory" | "localPlugin" | "component" => {
                 out.extend(self.plugins.receive(id, &m))
             }
@@ -1510,10 +1539,18 @@ impl App {
         }
     }
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        // A batch can still contain input or a second submit from a dialog
+        // which has already closed and yielded to another session's prompt.
+        let msg = match msg {
+            Msg::Dialog(id, action) if self.prompt.is_some() && id == self.prompt_id => *action,
+            Msg::Dialog(..) => return Task::none(),
+            msg => msg,
+        };
         if self.prompt.is_some()
             && !matches!(
                 &msg,
                 Msg::Events(..)
+                    | Msg::PreviewExported(_)
                     | Msg::Tick
                     | Msg::Key(..)
                     | Msg::Resize(..)
@@ -1539,6 +1576,12 @@ impl App {
             .filter(|s| self.bottom_visible() && s.pane.starts_with("extra-"))
             .map(|s| s.pane.clone());
         match msg {
+            Msg::PreviewExported(notice) => {
+                self.exporting = false;
+                if let Some(text) = notice {
+                    self.notify(text);
+                }
+            }
             Msg::Events(batch) => {
                 for m in Arc::unwrap_or_clone(batch) {
                     self.receive(m)
@@ -1615,6 +1658,15 @@ impl App {
                 self.ask(Prompt::Prefs);
             }
             Msg::SetLanguage(language) => self.settings.language = language,
+            Msg::Browse("selectKey") => {
+                if matches!(self.prompt, Some(Prompt::Login))
+                    && self.login.auth_method == AuthMethod::PrivateKey
+                {
+                    let request = self.next();
+                    self.login.key_request = Some(request);
+                    self.send(0, json!({"op":"selectKey","request":request}));
+                }
+            }
             Msg::Browse(op) => self.send(0, json!({"op":op})),
             Msg::Panel(p) => self.toggle_panel(p),
             Msg::HidePanel => {
@@ -1630,7 +1682,10 @@ impl App {
                     Field::Host => self.login.host = v,
                     Field::Port => self.login.port = v,
                     Field::User => self.login.user = v,
-                    Field::KeyPath => self.login.key_path = v,
+                    Field::KeyPath => {
+                        self.login.key_request = None;
+                        self.login.key_path = v;
+                    }
                     Field::Secret => self.login.secret = Zeroizing::new(v),
                     Field::Font => self.settings.font = v,
                     Field::Scrollback => self.settings.scrollback = v,
@@ -1642,6 +1697,7 @@ impl App {
             Msg::Auth(method) => {
                 if matches!(self.prompt, Some(Prompt::Login)) && method != self.login.auth_method {
                     self.login.auth_method = method;
+                    self.login.key_request = None;
                     self.login.secret = Zeroizing::default();
                     self.login.remember = false;
                     self.error.clear();

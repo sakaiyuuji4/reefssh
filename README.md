@@ -88,6 +88,7 @@ Enable SFTP on the server to use **Files**. **User / Group** shows numeric UIDs 
 | --- | --- |
 | Browse | Dimmed folders in the tree have not yet been read. Click to load one. Only folders with known subfolders have an arrow. Double-click a folder in the list to open it, or enter an absolute path with Alt+D on Windows or Option+D on macOS. |
 | Preview | Right-click a UTF-8 file and choose **Preview**. Scroll past the bottom in **From start** or past the top in **From end** to load ten more lines from the opening snapshot. **Live** follows the last 20 lines, then polls about once a second until paused or closed. It reads in larger batches when behind. **Jump to latest** skips the backlog and reads the last 20 lines. The viewer hides terminal color codes and blocks detected binary files. |
+| Export content | Exports the text currently held in the preview. Up to 10,000 characters go to the clipboard. For longer text, choose a file location. The suggested name includes the line range, counted from the end in reverse mode or from the start of the current live session. |
 | Edit visible lines | In a static preview, click **Edit visible lines**, then **Save visible lines**. Only the displayed lines are editable. Logs containing terminal controls are read-only in this mode. |
 | Syntax highlighting | The built-in editor highlights YAML, JSON, JSONC, properties, INI, TOML and .env files. |
 | Edit full file | Click **Edit full file** to open a temporary UTF-8 copy (up to 256 MiB) in Notepad or TextEdit. Saving that copy updates the server until you choose **Stop sync** or close the preview. A remote conflict stops sync and keeps your draft. |
@@ -157,7 +158,7 @@ The native client uses **plugin API 2**. Each plugin folder contains a `plugin.j
 | --- | --- |
 | PM2 | Manage projects, check CPU and memory, and follow the output or error log using **Live**. Right-click a row to open the first available log. Requires readable log files, `pm2`, `node` and a running PM2 daemon. |
 | Docker | Inspect and control containers. Right-click a container to follow logs, starting with the last 200 lines. You can pause, resume or change the line count. Requires Docker CLI access. Check logs for secrets before sharing. |
-| Nginx | Choose a file to see a card for each module. Click a card for its directives and child modules. **Source** shows the original text. Browse the main configuration and supported `include` files. Detection covers standard installations, BaoTa, OpenResty and common custom prefixes. Nonstandard or ambiguous instances are read-only. New sites require a directory enabled in the `http` context. |
+| Nginx | Browse the main configuration and supported `include` files. Click the pencil on a card to edit that block, including its children. Saving checks the file version and leaves the running service alone. Validate before reloading. Nonstandard installations such as BaoTa and OpenResty can limit validation, site creation and reload. New sites require a directory enabled in the `http` context. |
 | Caddy | Switch between `/etc/caddy/Caddyfile` and supported `import` files. Review any proposed addition to the main file. |
 | firewalld | Inspect zones, services, and runtime TCP/UDP rules. Start monitoring to see inbound and outbound traffic, available process names, and PIDs per local port. Requires `firewall-cmd` and `ss`. |
 
@@ -222,7 +223,7 @@ open dist/ReefSSH-macOS-universal.dmg
 
 ### Tests and packaging
 
-Run `cargo test --release --locked` for unit tests. The [test guide in Chinese](tests/README.md) covers SSH/SFTP loopback, stalled transfers, opaque binary handles, terminal input under load, plugin authorization, manual desktop checks, and the monitor benchmark.
+Run `cargo test --release --locked` for the main suite and `cargo test --release --locked -p russh-sftp --lib` for the SFTP client. The [test guide in Chinese](tests/README.md) covers SSH/SFTP loopback, stalled transfers, opaque binary handles, terminal input under load, plugin authorization, manual desktop checks, and the monitor benchmark.
 
 Start the [packaging workflow](.github/workflows/package.yml) manually from **Actions → Package ReefSSH → Run workflow**. Branch and tag pushes skip packaging. It tests on Windows x64 and Apple silicon by default. Select `intel` to test on an Intel Mac. Both Mac runners build and verify the same universal package.
 

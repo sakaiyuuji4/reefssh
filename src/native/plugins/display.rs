@@ -213,9 +213,11 @@ impl Plugins {
         let Some(p) = self.catalog.get(pane) else {
             return text(tr("组件未加载", "Plugin not loaded")).into();
         };
-        let Some(b) = self.sessions.get(&id).and_then(|s| s.get(pane)) else {
-            return text(tr("正在读取…", "Loading…")).into();
-        };
+        let b = self
+            .sessions
+            .get(&id)
+            .and_then(|s| s.get(pane))
+            .unwrap_or(&p.initial);
         let host = self.hosts.get(&id).map_or("", |(s, _)| s.as_str());
         let key = pane.to_owned();
         let content = if let Some(e) = &b.editor {
@@ -236,7 +238,7 @@ impl Board {
         if !v.block_icons.is_empty() {
             return iced::widget::responsive(move |size| self.cards(p, size.width)).into();
         }
-        let idle = self.pending.is_none() && self.sampling.is_none();
+        let idle = !self.loading() && self.sampling.is_none();
         let mut tools = row![
             text(format!("{} · {}", p.name, p.title))
                 .size(14)
@@ -277,7 +279,7 @@ impl Board {
                 });
             }
         }
-        if self.pending.is_some() {
+        if self.loading() {
             tools = tools.push(
                 text(tr("读取中…", "Loading…"))
                     .size(12)
@@ -317,31 +319,48 @@ impl Board {
                         }),
                 );
             }
-            if let Some(item) = self.rows.get(self.selected) {
-                let path = scalar(&item["name"]);
-                let content = item[&v.reader].as_str().unwrap_or_default();
-                let title = row![
-                    text(path).size(13).width(Fill),
-                    line(tr("复制", "Copy"), Event::Copy, true)
-                ]
-                .align_y(Alignment::Center);
-                form = form.push(
-                    row![
-                        scrollable(files).width(205).height(Fill),
-                        column![title, read(content, self.page, false)]
-                            .spacing(4)
-                            .width(Fill)
-                            .height(Fill)
+            let item = self.rows.get(self.selected);
+            let path = item.map_or_else(
+                || tr("配置内容", "Configuration").into(),
+                |r| scalar(&r["name"]),
+            );
+            let content = item.and_then(|r| r[&v.reader].as_str());
+            let title = row![
+                text(path).size(13).width(Fill),
+                line(tr("复制", "Copy"), Event::Copy, content.is_some())
+            ]
+            .align_y(Alignment::Center);
+            let body = if content.is_none() && self.loading() {
+                container(space())
+                    .width(Fill)
+                    .height(Fill)
+                    .style(|_| container::background(color!(0x122c41)))
+                    .into()
+            } else {
+                read(content.unwrap_or_default(), self.page, false)
+            };
+            form = form.push(
+                row![
+                    column![
+                        text(tr("配置文件", "Files")).size(13),
+                        scrollable(files).height(Fill)
                     ]
-                    .spacing(12)
-                    .height(Fill),
-                );
-            }
+                    .width(205)
+                    .spacing(4),
+                    column![title, body].spacing(4).width(Fill).height(Fill)
+                ]
+                .spacing(12)
+                .height(Fill),
+            );
         }
         form.width(Fill).height(Fill).padding([6, 10]).into()
     }
-    fn table<'a>(&'a self, p: &'a Panel) -> Element<'a, Event> {
-        let v = &p.view;
+    pub(super) fn table_rows(&self, v: &View) -> &[usize] {
+        let localized = !self.query.is_empty() && english();
+        self.visible[usize::from(localized)].get_or_init(|| self.ordered_rows(v))
+    }
+
+    fn ordered_rows(&self, v: &View) -> Vec<usize> {
         let query = self.query.trim().to_lowercase();
         let filter = v.filters.iter().find(|f| f.title == self.filter);
         let mut ids: Vec<_> = self
@@ -360,18 +379,23 @@ impl Board {
             .map(|(i, _)| i)
             .collect();
         if let Some(col) = v.columns.iter().find(|c| c.key == self.sort) {
+            let integer = |value: &Value| value.as_u64().or_else(|| value.as_str()?.parse().ok());
             ids.sort_by(|a, b| {
                 let x = &self.rows[*a][&col.key];
                 let y = &self.rows[*b][&col.key];
                 let ordering = if col.format == "integer" {
-                    scalar(x)
-                        .parse::<u64>()
-                        .ok()
-                        .cmp(&scalar(y).parse::<u64>().ok())
-                } else if let (Some(x), Some(y)) = (x.as_f64(), y.as_f64()) {
-                    x.partial_cmp(&y).unwrap_or(Ordering::Equal)
+                    integer(x).cmp(&integer(y))
                 } else {
-                    scalar(x).cmp(&scalar(y))
+                    // Keep numbers together so mixed columns have a transitive order.
+                    match (x.as_f64(), y.as_f64()) {
+                        (Some(a), Some(b)) => a.total_cmp(&b),
+                        (None, Some(_)) => Ordering::Less,
+                        (Some(_), None) => Ordering::Greater,
+                        (None, None) => match (x, y) {
+                            (Value::String(a), Value::String(b)) => a.cmp(b),
+                            _ => scalar(x).cmp(&scalar(y)),
+                        },
+                    }
                 };
                 if self.descending {
                     ordering.reverse()
@@ -380,11 +404,16 @@ impl Board {
                 }
             });
         }
+        ids
+    }
+
+    fn table<'a>(&'a self, p: &'a Panel) -> Element<'a, Event> {
+        let ids = self.table_rows(&p.view);
         let pages = ids.len().div_ceil(PAGE).max(1);
         let page = self.page.min(pages - 1);
         let count = ids.len();
         let mut result = column![iced::widget::responsive(move |size| {
-            self.grid(p, &ids, page, size.width)
+            self.grid(p, ids, page, size.width)
         })];
         if pages > 1 {
             result = result.push(

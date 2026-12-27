@@ -1,13 +1,17 @@
 use super::*;
 
 const KEY: &str = "extra-unit";
-fn plugin(view: Value) -> Plugins {
+fn installed(view: Value) -> Plugins {
     let mut host = Plugins::default();
     host.identify(1, "a", 22);
     host.identify(2, "b", 2200);
     host.receive(0,&json!({"type":"localPlugin","meta":{"id":"unit","tab":"unit","name":"Unit","title":"Demo"},"view":view}));
     host.receive(0, &json!({"type":"init","options":{"components":[KEY]}}));
     assert_eq!(host.tabs().len(), 1);
+    host
+}
+fn plugin(view: Value) -> Plugins {
+    let mut host = installed(view);
     assert_eq!(host.tick(1, KEY)[0]["action"], "list");
     host
 }
@@ -22,6 +26,163 @@ fn reply(p: &mut Plugins, action: &str, items: Value) {
 }
 fn board(p: &Plugins) -> &Board {
     &p.sessions[&1][KEY]
+}
+fn table_rows(p: &Plugins) -> &[usize] {
+    board(p).table_rows(&p.catalog[KEY].view)
+}
+
+#[test]
+fn layouts_fill_the_pane_before_first_tick_without_prefetching() {
+    for view in [
+        json!({"columns":[{"key":"id","width":100,"title":"ID"}]}),
+        json!({"reader":"content"}),
+        json!({"reader":"content","blockIcons":{"http":"Box"}}),
+    ] {
+        let mut p = installed(view);
+        let full = iced::Size::new(iced::Fill, iced::Fill);
+        assert_eq!(p.view(1, KEY).as_widget().size(), full);
+        assert!(p.sessions.is_empty());
+        assert!(p.tick(1, "files").is_empty());
+        assert_eq!(p.tick(1, KEY)[0]["action"], "list");
+        assert_eq!(p.view(1, KEY).as_widget().size(), full);
+        assert!(p.tick(1, KEY).is_empty());
+        reply(&mut p, "list", json!([{"id":1,"content":"ready"}]));
+        assert!(p.tick(1, "files").is_empty());
+        assert!(p.tick(1, KEY).is_empty());
+        assert_eq!(board(&p).rows[0]["id"], 1);
+        assert!(!p.sessions.contains_key(&2));
+    }
+}
+
+#[test]
+fn table_order_tracks_filter_sort_language_and_replacement_rows() {
+    use crate::i18n::Language;
+    let mut p = plugin(json!({
+        "columns":[{"key":"value"},{"key":"id","format":"integer"},{"key":"age","format":"time"}],
+        "filters":[{"title":"Active","key":"state","values":["up"]}]
+    }));
+    reply(
+        &mut p,
+        "list",
+        json!([
+            {"value":2,"id":"10","state":"up"},
+            {"value":10,"id":2,"state":"up","age":86400},
+            {"value":"15","id":"3"},
+            {"value":null,"id":"4"}
+        ]),
+    );
+    event(&mut p, Event::Sort("value".into()));
+    assert_eq!(table_rows(&p), &[3, 2, 0, 1]);
+    assert!(std::ptr::eq(table_rows(&p), table_rows(&p)));
+    event(&mut p, Event::Sort("id".into()));
+    assert_eq!(table_rows(&p), &[1, 2, 3, 0]);
+    event(&mut p, Event::Filter("Active".into()));
+    assert_eq!(table_rows(&p), &[1, 0]);
+    event(&mut p, Event::Sort("id".into()));
+    assert_eq!(table_rows(&p), &[0, 1]);
+    event(&mut p, Event::Query("天".into()));
+    assert_eq!(table_rows(&p), &[1]);
+    Language::English.activate();
+    assert!(table_rows(&p).is_empty());
+    Language::Chinese.activate();
+    assert_eq!(table_rows(&p), &[1]);
+    event(&mut p, Event::Refresh);
+    reply(&mut p, "list", json!([{"state":"up","age":3600}]));
+    assert_eq!(table_rows(&p), &[0]);
+}
+
+#[test]
+fn block_save_targets_the_selected_sibling_and_refreshes_only_after_ack() {
+    use iced::widget::text_editor::{Action, Edit};
+    let mut p = plugin(json!({"reader":"content","blockIcons":{"server":"Server"}}));
+    let source = "http {\r\n  server {listen 80;}\r\n  server {listen 80;} # two\r\n}";
+    let path = "/etc/nginx/nginx.conf";
+    reply(&mut p, "list", json!([{"name":path,"content":source}]));
+    // A validation error is exactly when the user needs the edit button.
+    p.sessions.get_mut(&1).unwrap().get_mut(KEY).unwrap().error = "validation failed".into();
+    let generation = board(&p).generation;
+    event(&mut p, Event::EditBlock(2, 0, generation - 1));
+    assert!(board(&p).draft.is_none());
+    event(&mut p, Event::EditBlock(2, 0, generation));
+    assert!(board(&p).error.is_empty());
+    assert!(board(&p).draft.is_some() && !p.dirty(1));
+    assert!(event(&mut p, Event::Refresh).is_empty());
+    event(&mut p, Event::EditText(Action::SelectAll));
+    event(
+        &mut p,
+        Event::EditText(Action::Edit(Edit::Paste(
+            "server {listen 443 ssl;}".to_owned().into(),
+        ))),
+    );
+    let save = event(&mut p, Event::SaveBlock).pop().unwrap();
+    assert_eq!(save["op"], "save");
+    assert_eq!(
+        save["token"],
+        crate::files::version(path, source.as_bytes())
+    );
+    assert_eq!(
+        save["text"],
+        source.replace("80;} # two", "443 ssl;} # two")
+    );
+    assert!(event(&mut p, Event::SaveBlock).is_empty());
+    event(&mut p, Event::Cancel);
+    let mut ack = json!({"type":"saved","path":path,"blockEdit":0});
+    p.receive(1, &ack);
+    ack["blockEdit"] = save["blockEdit"].clone();
+    p.receive(2, &ack);
+    assert!(p.dirty(1));
+    assert!(p.tick(1, KEY).is_empty());
+    assert!(p.receive(1, &ack).is_empty());
+    assert!(!p.dirty(1));
+    assert!(p.tick(1, "files").is_empty());
+    assert_eq!(p.tick(1, KEY)[0]["action"], "list");
+    assert!(p.tick(1, KEY).is_empty());
+}
+
+#[test]
+fn block_edit_keeps_a_failed_draft_and_never_retries_an_uncertain_write() {
+    use iced::widget::text_editor::{Action, Edit};
+    let mut p = plugin(json!({"reader":"content","blockIcons":{"http":"Box"}}));
+    let path = "/etc/nginx/nginx.conf";
+    reply(
+        &mut p,
+        "list",
+        json!([{"name":path,"content":"user www;\nhttp {}"}]),
+    );
+    let generation = board(&p).generation;
+    event(&mut p, Event::EditBlock(0, 0, generation));
+    for input in ["http {", "user nginx;"] {
+        event(&mut p, Event::EditText(Action::SelectAll));
+        event(
+            &mut p,
+            Event::EditText(Action::Edit(Edit::Paste(input.to_owned().into()))),
+        );
+        if input == "http {" {
+            assert!(event(&mut p, Event::SaveBlock).is_empty());
+            assert!(!board(&p).error.is_empty());
+        }
+    }
+    let save = event(&mut p, Event::SaveBlock).pop().unwrap();
+    assert_eq!(save["text"], "user nginx;\nhttp {}");
+    p.receive(
+        1,
+        &json!({"type":"fileError","path":path, "blockEdit":save["blockEdit"],
+        "copyAvailable":true, "text":"copy only"}),
+    );
+    assert_eq!(board(&p).error, "copy only");
+    let copy = event(&mut p, Event::SaveBlock).pop().unwrap();
+    assert_eq!(copy["asCopy"], true);
+    assert_ne!(copy["blockEdit"], save["blockEdit"]);
+    p.receive(
+        1,
+        &json!({"type":"fileError","path":path,"blockEdit":copy["blockEdit"],
+        "unconfirmed":true,"text":"unknown"}),
+    );
+    assert!(event(&mut p, Event::SaveBlock).is_empty());
+    event(&mut p, Event::Cancel);
+    assert!(p.dirty(1));
+    event(&mut p, Event::Cancel);
+    assert!(!p.dirty(1));
 }
 
 #[test]
@@ -101,6 +262,7 @@ fn sampling_is_manual_single_flight_and_retains_metadata_until_hidden() {
         ]}]),
     );
     assert!(p.tick(1, KEY).is_empty());
+    assert_eq!(table_rows(&p), &[0, 1]);
     let sample = event(&mut p, Event::Run(0, None, 1));
     assert_eq!(sample[0]["zone"], "demo");
     assert_eq!(sample[0]["action"], "sample");
@@ -114,6 +276,7 @@ fn sampling_is_manual_single_flight_and_retains_metadata_until_hidden() {
     assert_eq!(board(&p).rows[0]["class"], "open");
     assert_eq!(board(&p).rows[0]["process"], "svc (23)");
     assert_eq!(board(&p).rows[0]["rx"], 4);
+    assert!(board(&p).visible.iter().all(|cell| cell.get().is_none()));
     assert_eq!(board(&p).rows[0]["tx"], 9);
     assert_eq!(p.tick(1, KEY)[0]["action"], "sample");
     p.tick(0, "");

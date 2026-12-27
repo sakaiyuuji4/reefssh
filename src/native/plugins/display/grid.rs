@@ -238,7 +238,7 @@ fn pick(_: &iced::Theme, _: pick_list::Status) -> pick_list::Style {
 impl Board {
     fn toolbar<'a>(&'a self, p: &'a Panel, width: f32) -> Cell<'a> {
         let v = &p.view;
-        let busy = self.pending.is_some();
+        let busy = self.loading();
         let idle = !busy && self.sampling.is_none();
         let mut tools = Row::new().align_y(Alignment::Center).spacing(9);
         let compact = width < 800.;
@@ -266,13 +266,14 @@ impl Board {
                 .flatten()
                 .map(scalar)
                 .collect();
-            if !choices.is_empty() {
+            if !choices.is_empty() || busy {
                 tools = tools.push(
                     pick_list(
                         choices,
-                        Some(scalar(&self.header[&v.selector])),
+                        self.header[&v.selector].as_str().map(str::to_owned),
                         Event::Scope,
                     )
+                    .placeholder("—")
                     .style(pick)
                     .text_size(13)
                     .padding([5, 8]),
@@ -293,16 +294,25 @@ impl Board {
         if !v.filters.is_empty() {
             if v.filters.len() <= 2 && width > 740. {
                 let mut choices = row![].spacing(2);
-                for opt in std::iter::once(None).chain(v.filters.iter().map(Some)) {
+                let counts = self.filter_counts.get_or_init(|| {
+                    std::iter::once(self.rows.len())
+                        .chain(
+                            v.filters
+                                .iter()
+                                .map(|f| self.rows.iter().filter(|r| matches(f, r)).count()),
+                        )
+                        .collect()
+                });
+                for (opt, count) in std::iter::once(None)
+                    .chain(v.filters.iter().map(Some))
+                    .zip(counts)
+                {
                     let key = opt.map_or("", |f| &f.title);
                     let title = if key.is_empty() {
                         tr("全部", "All")
                     } else {
                         key
                     };
-                    let count = opt.map_or(self.rows.len(), |f| {
-                        self.rows.iter().filter(|r| matches(f, r)).count()
-                    });
                     let selected = self.filter == key;
                     choices = choices.push(
                         button(text(format!("{title}  {count}")).size(12))
@@ -426,6 +436,8 @@ impl Board {
                     .width(Fill),
                     note,
                 ));
+            } else if self.loading() {
+                line = line.push(text(format!("{}  —", col.title)).size(12).color(DIM));
             }
         }
         let mut stats = column![line].width(Fill).padding([3, 10]);
@@ -476,7 +488,7 @@ impl Board {
             };
             body = body.push(container(text(msg).size(13).color(tint)).padding([3, 10]));
         }
-        if !v.summary.is_empty() && !self.header.is_null() {
+        if !v.summary.is_empty() && (self.loading() || !self.header.is_null()) {
             body = body.push(self.stats(v, width));
         }
 
@@ -616,11 +628,8 @@ impl Board {
                 buttons = buttons.push(tool_button(&c.title, glyph, color, small, event));
             }
             for (i, log) in v.live_logs.iter().enumerate() {
-                let event = (enabled && log_path(item, &log.key).is_some()).then_some(Event::Log(
-                    index,
-                    i,
-                    self.generation,
-                ));
+                let event = (enabled && remote_path(item, &log.key).is_some())
+                    .then_some(Event::Log(index, i, self.generation));
                 if context.is_none() {
                     context = event.clone();
                 }
@@ -650,7 +659,7 @@ impl Board {
                 rows.push(block)
             };
         }
-        if ids.is_empty() && self.pending.is_none() && self.error.is_empty() {
+        if ids.is_empty() && !self.loading() && self.error.is_empty() {
             rows = rows.push(
                 container(text(tr("暂无记录", "No records")).size(13).color(DIM))
                     .padding(14)

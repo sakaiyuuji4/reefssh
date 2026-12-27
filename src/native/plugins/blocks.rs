@@ -1,11 +1,11 @@
-//! Read-only index of brace-delimited modules in a plugin's display text.
+//! Byte ranges for brace-delimited modules and runs of top-level directives.
 
 const MAX_SOURCE: usize = 512 * 1024;
 const MAX_BLOCKS: usize = 512;
 const MAX_ENTRIES: usize = 16_384;
 const MAX_DEPTH: usize = 32;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Block {
     pub name: String,
     pub args: String,
@@ -14,6 +14,12 @@ pub(super) struct Block {
     pub entries: Vec<(String, String)>,
     pub start: usize,
     pub end: usize,
+}
+
+impl Block {
+    pub fn editable_range(&self) -> std::ops::Range<usize> {
+        self.start..self.end
+    }
 }
 
 // A repetition in an unquoted pattern such as ^/v[0-9]{1,3}/ is part of
@@ -116,6 +122,8 @@ pub(super) fn parse(source: &str) -> Option<Vec<Block>> {
                 }
                 let value = std::mem::take(&mut args);
                 if byte == b'{' {
+                    // A single global card must never span another module.
+                    global = None;
                     let depth = current.map_or(0, |n| blocks[n].depth + 1);
                     if depth >= MAX_DEPTH {
                         return None;
@@ -137,12 +145,15 @@ pub(super) fn parse(source: &str) -> Option<Vec<Block>> {
                     let index = current.or(global).unwrap_or_else(|| {
                         let index = blocks.len();
                         blocks.push(Block {
-                            end: source.len(),
+                            start,
                             ..Block::default()
                         });
                         global = Some(index);
                         index
                     });
+                    if current.is_none() {
+                        blocks[index].end = i + 1;
+                    }
                     blocks[index].entries.push((name.to_owned(), value));
                 }
                 if blocks.len() > MAX_BLOCKS {
@@ -172,6 +183,41 @@ pub(super) fn parse(source: &str) -> Option<Vec<Block>> {
     (current.is_none() && name.is_empty() && !blocks.is_empty()).then_some(blocks)
 }
 
+/// Validate the original selection and the resulting document by offset. A
+/// replacement must still cover exactly one card, even among identical siblings.
+pub(super) fn edited(source: &str, block: &Block, replacement: &str) -> Option<String> {
+    let original = source.get(block.editable_range())?;
+    if replacement.len() > MAX_SOURCE || !parse(source)?.contains(block) {
+        return None;
+    }
+    // The surrounding indentation and trailing comment belong to the file.
+    // Editors can append a newline or normalize CRLF while loading the text.
+    let text = replacement.trim_ascii().replace("\r\n", "\n");
+    if original.replace("\r\n", "\n") == text {
+        return Some(source.to_owned());
+    }
+    let text = if original
+        .split_once('\n')
+        .or_else(|| source.split_once('\n'))
+        .is_some_and(|(line, _)| line.ends_with('\r'))
+    {
+        text.replace('\n', "\r\n")
+    } else {
+        text
+    };
+    let mut output = String::with_capacity(source.len() - original.len() + text.len());
+    output.push_str(&source[..block.start]);
+    output.push_str(&text);
+    output.push_str(&source[block.end..]);
+    let valid = parse(&output)?.iter().any(|next| {
+        next.start == block.start
+            && next.end == block.start + text.len()
+            && next.name == block.name
+            && next.parent == block.parent
+    });
+    valid.then_some(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,16 +226,13 @@ mod tests {
     fn modules_keep_repeated_directives_and_their_exact_source_ranges() {
         let source = "\u{feff}# 主配置\r\nuser www www;\nevents{}\nhttp {\n  server {listen 80;listen 443 ssl;location /目录 {internal;}}\n  server {}\n}\npid a.pid;";
         let cards = parse(source).unwrap();
-        assert_eq!(cards.len(), 6);
+        assert_eq!(cards.len(), 7);
         assert!(cards[0].name.is_empty());
-        assert_eq!(&source[cards[0].start..cards[0].end], source);
-        assert_eq!(
-            cards[0].entries,
-            [
-                ("user".into(), "www www".into()),
-                ("pid".into(), "a.pid".into())
-            ]
-        );
+        assert_eq!(&source[cards[0].editable_range()], "user www www;");
+        assert_eq!(cards[0].entries, [("user".into(), "www www".into())]);
+        assert!(cards[6].name.is_empty());
+        assert_eq!(&source[cards[6].editable_range()], "pid a.pid;");
+        assert_eq!(cards[6].entries, [("pid".into(), "a.pid".into())]);
         assert_eq!(&source[cards[1].start..cards[1].end], "events{}");
         assert!(cards[2].entries.is_empty());
         assert_eq!(cards[2].parent, None);
@@ -210,6 +253,64 @@ mod tests {
         assert_eq!(cards[4].entries, [("internal".into(), String::new())]);
         assert_eq!(cards[5].parent, Some(2));
         assert_eq!(cards[5].depth, 1);
+    }
+
+    #[test]
+    fn editing_global_runs_preserves_modules_comments_and_line_endings() {
+        let source = "\u{feff}# 配置\r\n  user www;\r\n  pid app.pid; # keep\r\nevents{}\r\n  daemon off; # end\r\n";
+        let cards = parse(source).unwrap();
+        assert_eq!(cards.len(), 3);
+        assert_eq!(
+            &source[cards[0].editable_range()],
+            "user www;\r\n  pid app.pid;"
+        );
+        assert_eq!(
+            edited(source, &cards[0], "user nginx;\n  pid new.pid;\n"),
+            Some(source.replace(
+                "user www;\r\n  pid app.pid;",
+                "user nginx;\r\n  pid new.pid;"
+            ))
+        );
+        assert_eq!(
+            edited(source, &cards[2], "daemon on;\n  worker_processes 4;"),
+            Some(source.replace("daemon off;", "daemon on;\r\n  worker_processes 4;"))
+        );
+        assert!(edited(source, &cards[0], "user nginx; events {}").is_none());
+        assert!(edited(source, &cards[2], "http {}").is_none());
+    }
+
+    #[test]
+    fn editing_one_of_identical_nested_blocks_keeps_its_siblings() {
+        let source = "http {server {location / {return 200;}  # first\n  location / {return 200;} # second\n}}";
+        let cards = parse(source).unwrap();
+        let replacement = "location /中文 {\n    # }\n    if ($ok) { return 301 'a;}'; }\n  }";
+        assert_eq!(
+            edited(source, &cards[3], replacement),
+            Some(format!(
+                "http {{server {{location / {{return 200;}}  # first\n  {replacement} # second\n}}}}"
+            ))
+        );
+    }
+
+    #[test]
+    fn edits_reject_invalid_ranges_and_changes_outside_the_selected_card() {
+        let source = "http {server {} server {}}";
+        let mut block = parse(source).unwrap().remove(1);
+        for invalid in [
+            "",
+            "server {",
+            "server {} server {}",
+            "server {} # swallow sibling",
+            "server {} listen 80;",
+            "listen 80;",
+            "events {}",
+        ] {
+            assert!(edited(source, &block, invalid).is_none(), "{invalid:?}");
+        }
+        block.end = source.len() - 1;
+        assert!(edited(source, &block, "server {}").is_none());
+        block.end = usize::MAX;
+        assert!(edited(source, &block, "server {}").is_none());
     }
 
     #[test]

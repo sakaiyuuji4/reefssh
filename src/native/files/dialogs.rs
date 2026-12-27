@@ -10,6 +10,7 @@ use iced::{
 
 const LINE: f32 = 21.;
 const MAX_LOG: usize = 2 * 1024 * 1024;
+const MAX_LOG_ROWS: usize = 2000;
 // A poll and up to three follow-up pages. The server caps each response at
 // 256 KiB, so a burst advances by at most 1 MiB before yielding to the timer.
 const LIVE_BURST_PAGES: u8 = 4;
@@ -96,7 +97,7 @@ impl Permissions {
     }
 }
 
-pub(super) struct Editor {
+pub(in crate::native) struct Editor {
     pub path: String,
     pub token: String,
     pub content: text_editor::Content,
@@ -110,6 +111,24 @@ pub(super) struct Editor {
 }
 
 impl Editor {
+    pub fn apply(&mut self, action: text_editor::Action, error: &mut String) -> Option<Value> {
+        if action.is_edit() {
+            if self.pending || self.blocked {
+                return None;
+            }
+            if let text_editor::Action::Edit(text_editor::Edit::Paste(content)) = &action
+                && !Self::fits(content, self.content.line_count())
+            {
+                return Some(toast(tr("粘贴内容过大", "Clipboard content is too large")));
+            }
+            self.changed = true;
+            self.discard = false;
+            error.clear();
+        }
+        self.content.perform(action);
+        None
+    }
+
     // The native editor allocates a layout object for each line. A 2 MiB
     // file consisting of newlines can cost much more than its size on disk.
     pub fn fits(text: &str, existing_lines: usize) -> bool {
@@ -121,10 +140,18 @@ impl Editor {
     }
 
     pub fn new(m: &Value) -> Self {
+        Self::from_text(
+            field(m, "path"),
+            field(m, "token").to_owned(),
+            field(m, "text"),
+        )
+    }
+
+    pub fn from_text(path: &str, token: String, text: &str) -> Self {
         Self {
-            path: field(m, "path").to_owned(),
-            token: field(m, "token").to_owned(),
-            content: text_editor::Content::with_text(field(m, "text")),
+            path: path.to_owned(),
+            token,
+            content: text_editor::Content::with_text(text),
             pending: false,
             changed: false,
             discard: false,
@@ -201,6 +228,8 @@ pub(super) struct Preview {
     pub follow: bool,
     pub offset: f32,
     pub rows: VecDeque<String>,
+    // Head/live drop the oldest rows; reverse pages drop rows nearest EOF.
+    pub dropped_rows: u64,
     pub edit: Option<Box<Editor>>,
     pub sync: Option<SyncState>,
     pub local_path: String,
@@ -229,6 +258,7 @@ impl Preview {
             follow: true,
             offset: 0.,
             rows: VecDeque::new(),
+            dropped_rows: 0,
             edit: None,
             sync: None,
             local_path: String::new(),
@@ -293,6 +323,7 @@ impl Preview {
         self.more = m["more"] == true;
         if m["reset"] == true {
             self.rows.clear();
+            self.dropped_rows = 0;
             self.follow = true;
             self.size = 0;
             self.partial = false;
@@ -302,10 +333,30 @@ impl Preview {
     }
 
     pub fn append(&mut self, m: &Value) -> Vec<Value> {
-        let raw = field(m, "text");
-        let first = self.rows.is_empty();
+        let mut raw = field(m, "text");
         let tail = self.mode == "tail";
         let live = self.mode == "live";
+        // A burst of short lines can replace the whole live window. Skip
+        // discarded lines before allocating strings or growing the deque.
+        if live
+            && raw.len() > MAX_LOG_ROWS
+            && let Some((cut, _)) = raw
+                .strip_suffix('\n')
+                .unwrap_or(raw)
+                .rmatch_indices('\n')
+                .nth(MAX_LOG_ROWS - 1)
+        {
+            let discarded = self.rows.len().saturating_sub(usize::from(self.partial))
+                + raw[..=cut].bytes().filter(|&b| b == b'\n').count();
+            self.dropped_rows = self.dropped_rows.saturating_add(discarded as u64);
+            raw = &raw[cut + 1..];
+            self.rows.clear();
+            self.size = 0;
+            self.offset = 0.;
+            self.partial = false;
+            self.trimmed = true;
+        }
+        let first = self.rows.is_empty();
         // Keep the original bytes of static rows, including CRLF and BOM.
         // Display-only lines in a live stream never become editable.
         if !live {
@@ -364,7 +415,7 @@ impl Preview {
             }
             added += 1;
         }
-        while self.rows.len() > 1 && (self.rows.len() > 2000 || self.size > MAX_LOG) {
+        while self.rows.len() > 1 && (self.rows.len() > MAX_LOG_ROWS || self.size > MAX_LOG) {
             let old = if tail {
                 self.rows.pop_back()
             } else {
@@ -379,6 +430,7 @@ impl Preview {
                 self.trimmed = true;
             }
         }
+        self.dropped_rows = self.dropped_rows.saturating_add(removed);
         if (tail && first) || (live && self.follow) {
             self.offset = self.max_scroll();
         } else if tail {
@@ -642,20 +694,12 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
         tr("读取中…", "Loading…")
     } else if p.mode == "live" {
         tr("实时", "Live")
-    } else if !p.more {
-        tr("已读完", "Complete")
-    } else {
-        tr("已读取", "Loaded")
-    };
-    let lines = line_count(p.rows.len());
-    let info = if p.trimmed && english() {
-        format!("{label} · {lines} kept")
     } else if p.trimmed {
-        format!("{label} · 保留 {lines}")
+        tr("仅保留部分内容", "Partial preview")
     } else {
-        format!("{label} · {lines}")
+        ""
     };
-    let mut footer = row![text(info).size(13), space().width(Fill)]
+    let mut footer = row![text(label).size(13), space().width(Fill)]
         .spacing(5)
         .align_y(Alignment::Center);
     if p.sync.is_none()
@@ -665,21 +709,18 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
     {
         footer = footer.push(button(tr("回到最新", "Jump to latest")).on_press(Msg::Follow));
     }
-    if p.sync.is_none() && !p.failed && (p.mode == "live" || p.more) {
-        let title = match p.mode {
-            "live" if p.paused => tr("继续", "Resume"),
-            "live" => tr("暂停", "Pause"),
-            "head" => tr("后 10 行", "Next 10 lines"),
-            _ => tr("前 10 行", "Previous 10 lines"),
+    if p.sync.is_none() && !p.failed && p.mode == "live" {
+        let title = if p.paused {
+            tr("继续", "Resume")
+        } else {
+            tr("暂停", "Pause")
         };
-        footer = footer.push(
-            button(title).on_press_maybe((p.mode == "live" || !p.pending).then_some(Msg::More)),
-        );
+        footer = footer.push(button(title).on_press(Msg::More));
     }
     footer = footer.push(
-        button(tr("复制内容", "Copy text"))
+        button(tr("导出内容", "Export content"))
             .style(button::text)
-            .on_press(Msg::CopyDraft),
+            .on_press_maybe((!p.rows.is_empty()).then_some(Msg::Export)),
     );
     let framed = container(body).width(Fill).padding(7).style(|_| {
         container::Style::default()

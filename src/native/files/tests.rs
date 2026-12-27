@@ -20,6 +20,68 @@ fn open_preview(mode: &'static str, raw: &str, offset: u64, more: bool) -> (File
     (f, token)
 }
 
+fn exported(f: &mut Files) -> String {
+    assert_eq!(f.update(Msg::Export), [json!({"op":"exportPreview"})]);
+    f.export_preview().unwrap().text()
+}
+
+#[test]
+fn export_threshold_counts_displayed_unicode_including_newlines() {
+    let exact = format!("\x1b[32m{}\x1b[0m\n🙂", "中".repeat(9998));
+    let (mut f, _) = open_preview("head", &exact, 0, false);
+    let text = exported(&mut f);
+    assert_eq!(text.chars().count(), 10_000);
+    assert!(export::Snapshot::fits_clipboard(&text));
+    assert!(!export::Snapshot::fits_clipboard(&format!("{text}界")));
+    let (empty, _) = open_preview("tail", "", 0, false);
+    assert!(empty.export_preview().is_none());
+}
+
+#[test]
+fn preview_export_is_local_single_flight_and_cancel_is_silent() {
+    use crate::native::{App, Msg as AppMsg, Session};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = App::new(tx);
+    let profile =
+        serde_json::from_value(json!({"host":"example.org","port":22,"user":"admin"})).unwrap();
+    let mut session = Session::new(profile, &app.init);
+    let (mut preview, _) = open_preview("head", &"a".repeat(10_001), 0, false);
+    let out = preview.update(Msg::Export);
+    session.files = preview;
+    app.sessions.insert(app.active, session);
+    // Leave the native task unpolled and simulate the picker's cancellation.
+    app.dispatch(app.active, out.clone());
+    app.dispatch(app.active, out);
+    assert_eq!(app.tasks.len(), 1);
+    assert!(app.exporting && rx.try_recv().is_err());
+    app.tasks.clear();
+    let _ = app.update(AppMsg::PreviewExported(None));
+    assert!(!app.exporting && app.toast.is_none());
+}
+
+#[test]
+fn export_names_describe_retained_lines_and_preserve_the_snapshot() {
+    let rows = "content\n".repeat(2003);
+    for (mode, suffix) in [
+        ("head", "第4-2003行"),
+        ("tail", "倒数第4-2003行"),
+        ("live", "已加载第4-2003行"),
+    ] {
+        let (mut f, token) = open_preview(mode, &rows, 0, false);
+        let snapshot = f.export_preview().unwrap();
+        assert_eq!(snapshot.name, format!("file-{suffix}.log"));
+        if mode == "live" {
+            f.tick();
+            f.receive(
+                &json!({"type":"preview","path":"/srv/file.log","mode":"live",
+                "token":token,"reset":true,"text":"new\n"}),
+            );
+            assert_eq!(f.export_preview().unwrap().name, "file-已加载第1-1行.log");
+        }
+        assert_eq!(snapshot.text().lines().count(), 2000);
+    }
+}
+
 #[test]
 fn streamed_logs_reuse_the_live_reader_without_file_io() {
     let mut f = files();
@@ -51,7 +113,11 @@ fn streamed_logs_reuse_the_live_reader_without_file_io() {
     assert!(matches!(&f.dialog, Some(Dialog::Preview(p)) if !p.pending && p.rows.is_empty()));
     f.receive(&chunk("ab"));
     f.receive(&chunk("c\r\n\x1b[32mgreen\x1b[0m\n"));
-    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "abc\ngreen");
+    assert_eq!(exported(&mut f), "abc\ngreen");
+    assert_eq!(
+        f.export_preview().unwrap().name,
+        "Docker · app-已加载第1-2行.log"
+    );
     f.receive(&chunk(&"row\n".repeat(2100)));
     assert!(matches!(&f.dialog, Some(Dialog::Preview(p)) if p.rows.len()==2000 && p.offset > 0.));
     f.update(Msg::PreviewScroll(500., 300.));
@@ -63,12 +129,12 @@ fn streamed_logs_reuse_the_live_reader_without_file_io() {
         [json!({"op":"stopStream","streamId":id})]
     );
     assert!(f.pause_stream().is_empty());
-    let paused = f.update(Msg::CopyDraft);
+    let paused = exported(&mut f);
     assert_eq!(
         f.receive(&chunk("late")),
         [json!({"op":"stopStream","streamId":id})]
     );
-    assert_eq!(f.update(Msg::CopyDraft), paused);
+    assert_eq!(exported(&mut f), paused);
     let mut current = id;
     for msg in [Msg::More, Msg::Preview("live"), Msg::StreamLines(500)] {
         let next = f.update(msg);
@@ -85,7 +151,7 @@ fn streamed_logs_reuse_the_live_reader_without_file_io() {
         [json!({"op":"stopStream","streamId":id})]
     );
     f.receive(&json!({"type":"streamData","streamId":current,"text":"latest","done":false}));
-    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "latest");
+    assert_eq!(exported(&mut f), "latest");
     assert!(f.tick().is_empty());
     let stop = f.key(keyboard::Event::KeyPressed {
         key: Key::Named(Named::Escape),
@@ -98,6 +164,31 @@ fn streamed_logs_reuse_the_live_reader_without_file_io() {
     });
     assert_eq!(stop, [json!({"op":"stopStream","streamId":current})]);
     assert!(!f.overlay_open());
+}
+
+#[test]
+fn dense_live_bursts_keep_only_visible_history_and_join_partial_lines() {
+    for ending in ["", "\n"] {
+        let mut p = Preview::new("/logs".into(), 1, "live");
+        p.append(&json!({"text":"unfinished"}));
+        p.follow = false;
+        p.offset = 400.;
+        let burst = format!(
+            "{}first\n{}last{ending}",
+            "\n".repeat(32_000),
+            "中\n".repeat(1998)
+        );
+        p.append(&json!({"text":burst}));
+        assert_eq!(p.rows.len(), 2000);
+        assert_eq!(p.dropped_rows, 32_000);
+        assert!(p.rows.capacity() < 32_000);
+        assert_eq!(p.rows.front().map(String::as_str), Some("first"));
+        assert_eq!(p.rows.back().map(String::as_str), Some("last"));
+        assert_eq!(p.offset, 0.);
+        p.append(&json!({"text":"!\n"}));
+        let last = if ending.is_empty() { "last!" } else { "!" };
+        assert_eq!(p.rows.back().map(String::as_str), Some(last));
+    }
 }
 
 #[test]
@@ -116,12 +207,9 @@ fn docker_log_controls_are_decoded_after_joining_frames() {
     ] {
         f.receive(&frame(part));
     }
-    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "启动\t");
+    assert_eq!(exported(&mut f), "启动\t");
     f.receive(&frame("\x07ok\u{202e}!\nplain\x00line\n"));
-    assert_eq!(
-        f.update(Msg::CopyDraft)[0]["text"],
-        "启动\tok !\nplain line"
-    );
+    assert_eq!(exported(&mut f), "启动\tok !\nplain line");
     let Some(Dialog::Preview(p)) = &f.dialog else {
         panic!("missing live preview");
     };
@@ -141,7 +229,7 @@ fn stream_errors_stop_delivery_and_refresh_can_retry() {
     );
     f.receive(&json!({"type":"streamData","streamId":id,"text":"late"}));
     assert_eq!(f.error, "failed");
-    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "last");
+    assert_eq!(exported(&mut f), "last");
     let next = f.update(Msg::Preview("live"));
     assert!(f.error.is_empty());
     assert_eq!(
@@ -189,14 +277,19 @@ fn preview_native_wheel_requests_one_page_even_without_a_scrollbar() {
     use iced_runtime::user_interface::{Cache, UserInterface};
     let mut renderer = iced::Renderer::new(crate::native::ui_font(), iced::Pixels(14.));
     let cursor = mouse::Cursor::Available(Point::new(140., 160.));
-    let wheel = Event::Mouse(mouse::Event::WheelScrolled {
-        delta: mouse::ScrollDelta::Lines { x: 0., y: -1. },
-    });
-    for count in [3, 10] {
+    for (mode, count, y) in [
+        ("head", 3, -1.),
+        ("head", 10, -1.),
+        ("tail", 3, 1.),
+        ("tail", 10, 1.),
+    ] {
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0., y },
+        });
         let raw = (1..=count)
             .map(|i| format!("item {i}\n"))
             .collect::<String>();
-        let (mut f, _) = open_preview("head", &raw, 0, true);
+        let (mut f, _) = open_preview(mode, &raw, 0, true);
         let mut ui = UserInterface::build(
             f.overlay().unwrap(),
             Size::new(900., 598.),
@@ -227,7 +320,7 @@ fn preview_native_wheel_requests_one_page_even_without_a_scrollbar() {
             .flat_map(|m| f.update(m))
             .filter(|v| v["op"] == "preview")
             .count();
-        assert_eq!(requests, 1, "wheel at {count} lines");
+        assert_eq!(requests, 1, "{mode} wheel at {count} lines");
     }
 }
 
@@ -339,7 +432,7 @@ fn external_disconnect_reports_the_recovery_path_and_does_not_drop_pending_edits
 fn log_preview_strips_ansi_but_preserves_raw_bytes_and_rejects_binary() {
     let raw = "\x1b[1;34m中文\x1b[0m\tok\n";
     let (mut f, _) = open_preview("head", raw, 0, false);
-    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "中文\tok");
+    assert_eq!(exported(&mut f), "中文\tok");
     assert!(matches!(&f.dialog, Some(Dialog::Preview(p)) if p.rows.front().unwrap() == raw));
     assert!(f.update(Msg::EditSegment).is_empty());
     f.dismiss();
@@ -528,7 +621,7 @@ fn preview_keeps_only_the_current_cursor_and_stops_following_when_closed() {
     assert_eq!(f.update(Msg::More)[0]["start"], false);
     assert!(f.update(Msg::More).is_empty());
     f.receive(&json!({"type":"preview","path":"/srv/file.log","mode":"tail","token":new,"text":"1\n2\n","more":false}));
-    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "1\n2\n3\n4");
+    assert_eq!(exported(&mut f), "1\n2\n3\n4");
     let token = f.update(Msg::Preview("live"))[0]["token"].clone();
     assert!(f.following() && f.tick().is_empty());
     f.receive(
@@ -536,12 +629,12 @@ fn preview_keeps_only_the_current_cursor_and_stops_following_when_closed() {
     );
     assert_eq!(f.tick()[0]["op"], "preview");
     f.receive(&json!({"type":"preview","path":"/srv/file.log","mode":"live","token":token,"text":"def\n"}));
-    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "abcdef");
+    assert_eq!(exported(&mut f), "abcdef");
     f.update(Msg::More);
     assert!(!f.following());
     f.update(Msg::More);
     f.receive(&json!({"type":"preview","path":"/srv/file.log","mode":"live","token":token,"text":"new\n","reset":true}));
-    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "new");
+    assert_eq!(exported(&mut f), "new");
     f.dismiss();
     assert!(!f.following());
     assert!(f.tick().is_empty());
@@ -617,7 +710,7 @@ fn live_preview_bounds_follow_up_requests_and_jumps_to_the_remote_tail() {
     f.receive(&page);
     assert!(f.catch_up(&page).is_empty());
     f.receive(&json!({"type":"preview","path":"/srv/file.log","token":jump[0]["token"],"mode":"live","more":false,"text":"latest\n"}));
-    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "latest");
+    assert_eq!(exported(&mut f), "latest");
 }
 
 #[test]
