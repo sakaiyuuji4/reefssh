@@ -15,20 +15,20 @@ ReefSSH 是一款适用于 **Windows 和 macOS** 的 SSH 客户端。连接 Linu
 
 ## 界面语言
 
-ReefSSH **v0.5.1** 支持命令栏 `cd` 联动文件目录、右键停止任务和配置文件语法高亮。新版 Docker 插件可在实时预览窗口查看容器日志。
+ReefSSH **v0.5.2** 支持插件界面即时显示、Nginx 配置分块编辑和预览内容导出，并改进了并发保存保护与传输中断处理。
 
 首次启动默认使用简体中文。点击右上角齿轮打开「设置」，在顶部「语言」一栏选择语言，点右下角「保存」后立即切换。下次启动沿用上次选择。服务器输出和插件提供的内容保留原文。
 
 ## 下载和启动
 
-在 [GitHub 发布页](https://github.com/sakaiyuuji4/reefssh/releases/latest)下载对应系统的安装包。下表以 v0.4.0 为例。需要某次提交的构建时，请登录 GitHub，在[打包记录](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml)中打开对应任务，下载构建产物。从 v0.5.1 起，工作流产物的文件名包含版本号。[本地构建](#从源码构建)仍使用短文件名。
+在 [GitHub 发布页](https://github.com/sakaiyuuji4/reefssh/releases/latest)下载对应系统的安装包。下表以 v0.5.2 为例。需要某次提交的构建时，请登录 GitHub，在[打包记录](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml)中打开对应任务，下载构建产物。从 v0.5.1 起，工作流产物的文件名包含版本号。[本地构建](#从源码构建)仍使用短文件名。
 
 | 系统 | 安装包 | 安装位置 |
 | --- | --- | --- |
-| Windows x64 | `ReefSSH-v0.4.0-Windows-x64-Setup.exe` | 双击运行，默认仅为当前用户安装，路径限于用户目录。选择「所有用户」时，路径限于本地固定磁盘的 `Program Files` 或 `Program Files (x86)` 下，需通过 UAC 授权。浏览选择 `C:\Program Files` 或 `D:\Program Files` 等父目录后，会自动添加 `ReefSSH` 子目录。 |
-| macOS 13 或更高版本，Apple 芯片及 Intel | `ReefSSH-v0.4.0-macOS-universal.dmg` | 打开磁盘映像，运行 `安装 ReefSSH.app`。默认安装到 `~/Applications`，可在个人主目录内更改。选择「所有用户」时需管理员授权，可选 `/Applications`、`/Volumes/卷名/Applications` 或其子目录。 |
+| Windows x64 | `ReefSSH-v0.5.2-Windows-x64-Setup.exe` | 双击运行，默认仅为当前用户安装，路径限于用户目录。选择「所有用户」时，路径限于本地固定磁盘的 `Program Files` 或 `Program Files (x86)` 下，需通过 UAC 授权。浏览选择 `C:\Program Files` 或 `D:\Program Files` 等父目录后，会自动添加 `ReefSSH` 子目录。 |
+| macOS 13 或更高版本，Apple 芯片及 Intel | `ReefSSH-v0.5.2-macOS-universal.dmg` | 打开磁盘映像，运行 `安装 ReefSSH.app`。默认安装到 `~/Applications`，可在个人主目录内更改。选择「所有用户」时需管理员授权，可选 `/Applications`、`/Volumes/卷名/Applications` 或其子目录。 |
 
-两个系统均可在安装完成后选择启动 ReefSSH。两版均无正式发布者签名，macOS 版使用本地临时签名，未经 Apple 公证。请先核对来源与构建记录。发布页如附 SHA-256 摘要，可在下载目录中运行 PowerShell 命令 `Get-FileHash .\ReefSSH-v0.4.0-Windows-x64-Setup.exe -Algorithm SHA256` 或 macOS 终端命令 `shasum -a 256 ReefSSH-v0.4.0-macOS-universal.dmg`，对照摘要。
+两个系统均可在安装完成后选择启动 ReefSSH。两版均无正式发布者签名，macOS 版使用本地临时签名，未经 Apple 公证。请先核对来源与构建记录。发布页如附 SHA-256 摘要，可在下载目录中运行 PowerShell 命令 `Get-FileHash .\ReefSSH-v0.5.2-Windows-x64-Setup.exe -Algorithm SHA256` 或 macOS 终端命令 `shasum -a 256 ReefSSH-v0.5.2-macOS-universal.dmg`，对照摘要。
 
 **重新安装**　先卸载旧版。如需沿用原有设置，卸载时保留本地数据。
 

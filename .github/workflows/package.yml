@@ -248,11 +248,13 @@ jobs:
             [[ "$(gh api "$repo/git/ref/heads/main" --jq '.object.sha')" == "$GITHUB_SHA" ]] ||
               { echo "main changed during this run"; exit 1; }
           }
+          changelog=""
           check_tag() {
             local ref
             ref="$(gh api "$repo/git/ref/tags/$tag")"
             if [[ "$(jq -r '.object.type' <<< "$ref")" == tag ]]; then
               ref="$(gh api "$repo/git/tags/$(jq -er '.object.sha' <<< "$ref")")"
+              changelog="$(jq -r '.message // ""' <<< "$ref")"
             fi
             jq -e --arg sha "$GITHUB_SHA" '.object.type == "commit" and .object.sha == $sha' <<< "$ref" >/dev/null ||
               { echo "Expected a tag pointing to $GITHUB_SHA"; exit 1; }
@@ -268,6 +270,9 @@ jobs:
             gh api --method POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
           fi
           check_tag
+          if [[ -n "$changelog" ]]; then
+            notes="$(printf '## 更新日志\n\n%s\n\n%s' "$changelog" "$notes")"
+          fi
           if [[ -z "$rid" ]]; then
             rid="$(gh api --method POST "$repo/releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" \
               -f name="$title" -f body="$notes" -F draft=true --jq '.id')"
