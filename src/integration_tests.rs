@@ -959,21 +959,24 @@ async fn terminal_resize_and_input_survive_a_stalled_renderer() {
     h.connect(PASSWORD, false);
     h.trust(None, true).await;
 
-    // The fixture echoes one SSH packet per character. Bypass Harness::event
-    // (which normally returns every display credit) to stall the renderer.
-    h.send(json!({"op":"input","data":format!("{}\r","x".repeat(128))}));
+    // An SSH channel transports bytes, not write boundaries. A burst of
+    // character echoes may be coalesced into far fewer than 32 data packets.
+    // Wait for a reply before sending the next byte and withhold every ACK.
     timeout(WAIT, async {
-        let mut unacknowledged = 0;
-        while unacknowledged < 32 {
-            let event = h.rx.recv().await.unwrap();
-            if event["type"] == "output" && event["ack"] == true {
-                unacknowledged += 1;
+        for _ in 0..32 {
+            h.send(json!({"op":"input","data":"x"}));
+            loop {
+                let event = h.rx.recv().await.unwrap();
+                if event["type"] == "output" && event["ack"] == true {
+                    break;
+                }
             }
         }
     })
     .await
     .expect("the test must fill the terminal output window");
-    // Make sure a further packet has reached the blocked output path.
+    // Finish the echoed line while there are no free display credits.
+    h.send(json!({"op":"input","data":"\r"}));
     tokio::time::sleep(Duration::from_millis(120)).await;
     h.send(json!({"op":"resize","cols":113,"rows":41}));
     h.send(json!({"op":"input","data":"probe-input\r"}));
@@ -990,7 +993,11 @@ async fn terminal_resize_and_input_survive_a_stalled_renderer() {
         assert_ne!(event["type"], "output", "output must remain throttled");
     }
     h.send(json!({"op":"ack"}));
-    h.event("output").await;
+    timeout(WAIT, async {
+        while h.rx.recv().await.unwrap()["type"] != "output" {}
+    })
+    .await
+    .expect("the pending output must resume after an ACK");
 }
 
 #[tokio::test]
