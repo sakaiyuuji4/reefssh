@@ -12,12 +12,26 @@ export MACOSX_DEPLOYMENT_TARGET=13.0
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/.build/target}"
 mkdir -p .build dist
 stage="$(mktemp -d "$PWD/.build/macos.XXXXXXXX")"
-trap 'rm -rf -- "$stage"' EXIT
-app="$stage/ReefSSH.app"
+mounted=0
+mount="$stage/mounted"
+cleanup() {
+  if [[ "$mounted" = 1 ]]; then
+    hdiutil detach "$mount" || return 1
+  fi
+  rm -rf -- "$stage"
+}
+trap cleanup EXIT
+image="$stage/image"
+installer="$image/安装 ReefSSH.app"
+uninstaller="$image/卸载 ReefSSH.app"
+app="$installer/Contents/Helpers/ReefSSH.app"
 binary="$app/Contents/MacOS/ReefSSH"
 resources="$app/Contents/Resources"
-archive=ReefSSH-macOS-universal.zip
-mkdir -p "$app/Contents/MacOS" "$resources"
+archive=ReefSSH-macOS-universal.dmg
+mkdir -p "$app/Contents/MacOS" "$resources" "$mount"
+for bundle in "$installer" "$uninstaller"; do
+  mkdir -p "$bundle/Contents/"{MacOS,Helpers,Resources}
+done
 
 cargo build --release --locked --bin ReefSSH \
   --target aarch64-apple-darwin --target x86_64-apple-darwin
@@ -27,6 +41,7 @@ xcrun lipo -create \
   -output "$binary"
 chmod 755 "$binary"
 cp LICENSE THIRD-PARTY-NOTICES.txt "$resources/"
+printf '%s\n' 'io.github.sakaiyuuji4.reefssh/installation-v1' > "$resources/ReefSSH.install"
 
 # Convert the same application icon used by the Windows executable.
 icons="$stage/ReefSSH.iconset"
@@ -40,22 +55,23 @@ iconutil -c icns "$icons" -o "$resources/ReefSSH.icns"
 
 # Keep the bundle version synchronized with the crate, including on local builds.
 cargo metadata --no-deps --locked --format-version 1 > "$stage/metadata.json"
-python3 - "$stage/metadata.json" "$app/Contents/Info.plist" <<'PY'
+python3 - "$stage/metadata.json" "$app" "$installer" "$uninstaller" <<'PY'
 import json, os, plistlib, sys
 
 with open(sys.argv[1], encoding="utf-8") as manifest:
     packages = json.load(manifest)["packages"]
 version = next(p["version"] for p in packages if p["name"] == "reefssh")
 version = version.split("+")[0].split("-")[0]
-with open(sys.argv[2], "wb") as out:
-    plistlib.dump({
+for bundle, title, suffix in zip(sys.argv[2:], ("ReefSSH", "安装 ReefSSH", "卸载 ReefSSH"),
+                                 ("", ".install", ".uninstall")):
+    info = {
         "CFBundleDevelopmentRegion": "zh_CN",
-        "CFBundleDisplayName": "ReefSSH",
-        "CFBundleExecutable": "ReefSSH",
+        "CFBundleDisplayName": title,
+        "CFBundleExecutable": "ReefWizard" if suffix else "ReefSSH",
         "CFBundleIconFile": "ReefSSH.icns",
-        "CFBundleIdentifier": "io.github.sakaiyuuji4.reefssh",
+        "CFBundleIdentifier": "io.github.sakaiyuuji4.reefssh" + suffix,
         "CFBundleInfoDictionaryVersion": "6.0",
-        "CFBundleName": "ReefSSH",
+        "CFBundleName": title,
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": version,
         "CFBundleVersion": version,
@@ -63,19 +79,84 @@ with open(sys.argv[2], "wb") as out:
         "LSMinimumSystemVersion": os.environ["MACOSX_DEPLOYMENT_TARGET"],
         "NSHighResolutionCapable": True,
         "NSPrincipalClass": "NSApplication",
-    }, out)
+    }
+    with open(os.path.join(bundle, "Contents", "Info.plist"), "wb") as out:
+        plistlib.dump(info, out)
 PY
 plutil -lint "$app/Contents/Info.plist"
 
 # Ad-hoc signing needs no Apple credentials. Developer ID / notarization is separate.
 codesign --force --sign - --timestamp=none "$app"
-ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/$archive"
+# The helper accepts only this signed payload, never a directory supplied as code.
+python3 - "$app" > "$stage/Manifest.h" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
 
-# Verify the extracted archive so bad modes or missing resources fail the job.
-ditto -x -k "$stage/$archive" "$stage/check"
-check="$stage/check/ReefSSH.app"
+root = Path(sys.argv[1])
+files = {"Contents/Info.plist", "Contents/MacOS/ReefSSH", "Contents/_CodeSignature/CodeResources"}
+files.update("Contents/Resources/" + file for file in (
+    "LICENSE", "THIRD-PARTY-NOTICES.txt", "ReefSSH.icns", "ReefSSH.install"))
+dirs = {"Contents", "Contents/MacOS", "Contents/_CodeSignature", "Contents/Resources"}
+items = list(root.rglob("*"))
+if any(item.is_symlink() for item in items) or {p.relative_to(root).as_posix() for p in items} != files | dirs:
+    raise SystemExit("Unexpected file in ReefSSH.app")
+print("static const char *const directories[] = {" + ",".join(map(json.dumps, sorted(dirs))) + "};")
+print("static const size_t directoryCount =", len(dirs), ";")
+print("static const Asset assets[] = {")
+for name in sorted(files):
+    data = (root / name).read_bytes()
+    digest = ",".join(map(str, hashlib.sha256(data).digest()))
+    print("  {%s, %d, {%s}}," % (json.dumps(name), len(data), digest))
+print("  {NULL, 0, {0}} };")
+PY
+flags=(-arch arm64 -arch x86_64 -mmacosx-version-min=13.0 -O2 -Wall)
+tool="$stage/ReefInstallTool"
+xcrun clang "${flags[@]}" -I"$stage" packaging/macos/InstallTool.c -o "$tool"
+codesign --force --sign - --timestamp=none "$tool"
+digest="$(shasum -a 256 "$tool" | cut -d' ' -f1)"
+xcrun clang "${flags[@]}" -fobjc-arc -framework Cocoa "-DTOOL_SHA256=\"$digest\"" \
+  packaging/macos/Wizard.m -o "$stage/ReefWizard"
+for bundle in "$installer" "$uninstaller"; do
+  cp "$resources/ReefSSH.icns" "$bundle/Contents/Resources/"
+  cp "$tool" "$bundle/Contents/Helpers/"
+  cp "$stage/ReefWizard" "$bundle/Contents/MacOS/"
+  plutil -lint "$bundle/Contents/Info.plist"
+  codesign --force --sign - --timestamp=none "$bundle"
+done
+
+hdiutil create -quiet -fs HFS+ -format UDZO -volname ReefSSH -srcfolder "$image" "$stage/$archive"
+hdiutil verify "$stage/$archive"
+hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$stage/$archive"
+mounted=1
+for name in "安装 ReefSSH.app" "卸载 ReefSSH.app"; do
+  bundle="$mount/$name"
+  codesign --verify --strict --deep --all-architectures --verbose=2 "$bundle"
+  xcrun lipo "$bundle/Contents/MacOS/ReefWizard" -verify_arch arm64 x86_64
+  xcrun lipo "$bundle/Contents/Helpers/ReefInstallTool" -verify_arch arm64 x86_64
+  cmp "$tool" "$bundle/Contents/Helpers/ReefInstallTool"
+done
+check="$mount/安装 ReefSSH.app/Contents/Helpers/ReefSSH.app"
 test -x "$check/Contents/MacOS/ReefSSH"
 xcrun lipo "$check/Contents/MacOS/ReefSSH" -verify_arch arm64 x86_64
 codesign --verify --strict --all-architectures --verbose=2 "$check"
+
+# Exercise the actual install and removal helper without elevation or user data.
+if [[ "$(id -u)" != 0 && "$stage" == "$HOME/"* ]]; then
+  testdir="$stage/测试 ' 用户"
+  mkdir "$testdir"
+  "$tool" install "$testdir" "$check"
+  codesign --verify --strict --all-architectures "$testdir/ReefSSH.app"
+  if "$tool" install "$testdir" "$check"; then exit 1; fi
+  ln -s "$stage" "$testdir/ReefSSH.app/unexpected"
+  if "$tool" uninstall "$testdir"; then exit 1; fi
+  unlink "$testdir/ReefSSH.app/unexpected"
+  "$tool" uninstall "$testdir"
+  test ! -e "$testdir/ReefSSH.app"
+else
+  echo "Installer smoke test requires a non-root build in the user's home directory." >&2
+  if [[ "${CI:-}" = true ]]; then exit 1; fi
+fi
+hdiutil detach "$mount"
+mounted=0
 mv "$stage/$archive" "dist/$archive"
 echo "Built $PWD/dist/$archive"

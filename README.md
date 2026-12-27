@@ -1,86 +1,161 @@
 # ReefSSH
 
-Windows x64 上的中文 SSH 客户端。连接 Linux 服务器后，可以在同一个窗口里操作终端、编辑远程文件、查看进程和网速，按需加载独立插件。
+**English** · [简体中文](README.zh-CN.md)　|　[Download](#download-and-launch) · [Plugins](#external-plugins) · [Build](#build-from-source)
 
-Rust 负责 SSH、SFTP、主机指纹校验和指标采集。界面由系统 WebView2 绘制，终端使用 xterm.js。界面资源随程序打包，监控无需在服务器安装代理。
+[![Build](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml/badge.svg?branch=main)](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml)
+[![GitHub Stars](https://img.shields.io/github/stars/sakaiyuuji4/reefssh?style=flat&logo=github&label=Stars&color=e3a008)](https://github.com/sakaiyuuji4/reefssh/stargazers)
+[![GitHub Forks](https://img.shields.io/github/forks/sakaiyuuji4/reefssh?style=flat&logo=github&label=Forks&color=1877ed)](https://github.com/sakaiyuuji4/reefssh/forks)
+[![MIT License](https://img.shields.io/badge/License-MIT-0c9883)](LICENSE)
 
-![ReefSSH 终端、系统监控与远程文件管理](docs/files.png)
+ReefSSH is a **Windows and macOS SSH client for Linux servers**. Use a terminal and SFTP in one window. Inspect CPU and memory use per process, disk space, and traffic on each network interface. The desktop interface is currently in Simplified Chinese.
 
-## 启动和连接
+The Rust backend handles SSH, host verification, file transfers, and Linux metrics. The UI runs locally in WebView2 on Windows or WKWebView on macOS, with xterm.js for the terminal. Monitoring uses standard Linux tools and needs no server agent.
 
-已有 Windows 便携包时，先解压到可写目录，保留 `ReefSSH.exe` 和随附的 `WebView2Loader.dll`，双击 `ReefSSH.exe` 即可。电脑需要 Microsoft Edge WebView2 运行时。下载的是 GitHub 源码时，请先[从源码构建](#从源码构建)。
+![Terminal, system monitor, and SFTP file browser](docs/files.png)
 
-1. 点击右上角「新建连接」，输入名称、主机 IP 或域名、端口和 Linux 用户名。默认端口为 22。
-2. 选择密码或本地私钥，按需输入私钥口令。勾选「保存连接信息」，下次启动可从[快速连接列表](docs/home.png)选择服务器。程序不会保存登录密码、私钥内容或私钥口令。
-3. 第一次连接请核对主机指纹。若指纹变化，程序会显示新旧指纹，请向管理员核实后再决定是否信任。
-4. 通过顶部标签切换服务器，拖动分隔条调整面板大小，双击分隔条恢复默认。关闭最后一个标签会回到快速连接列表。
+## Download and launch
 
-## 进程和资源
+Use the [source build instructions](#build-from-source) for this checkout. Check [Releases](https://github.com/sakaiyuuji4/reefssh/releases) for published versions. For a particular build, sign in to GitHub and look for a successful [Package ReefSSH](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml) run for **the same commit**. Check the **Artifacts** section for the files below. Earlier runs may use a different packaging format. GitHub’s **Code → Download ZIP** contains source code.
 
-点击左侧「进程」旁的 **更多** 打开进程管理器。也可以点左侧或下方表格中的某个进程，直接查看它的命令行、父 PID、线程数、内存和运行时间。
+| Platform | Installer | Install location |
+| --- | --- | --- |
+| Windows x64 | `ReefSSH-Windows-x64-Setup.exe` | The default installs for your account inside your user profile. All-user installations require UAC approval and a directory under `Program Files` or `Program Files (x86)` on a local fixed drive. Browse to a parent such as `C:\Program Files` or `D:\Program Files` to append the `ReefSSH` subfolder. Requires the Microsoft Edge WebView2 Runtime. |
+| macOS 13+ · Apple silicon and Intel | `ReefSSH-macOS-universal.dmg` | Open the disk image and run `安装 ReefSSH.app`. The default is `~/Applications`, with custom paths inside your home folder. All-user installs require administrator privileges and use `/Applications` or `/Volumes/<volume>/Applications`, including their subfolders. |
 
-- 点表头排序，再点一次反向排序。右键表头可隐藏当前列、勾选其他列或恢复默认。两张进程表分别记住列设置，列宽超出窗口时可横向滚动。
-- 支持 21 个字段，包括常驻内存、虚拟内存、CPU 时间、优先级、Nice 值、最近使用的 CPU 核心、UID、进程组和缺页次数。按进程名、PID、用户、备注或已加载的命令行搜索，可筛选状态和暂停刷新。
-- 在详情底部填写最多 50 字的备注。按 Enter、Ctrl+S 或点「保存」，切换行或关闭管理器时也会尝试保存。清空后保存即可删除。备注按连接、系统启动时间、PID 与进程启动时刻关联，仅属于该次运行的进程。重连仍能看到，进程重启后需重新填写。
-- 左侧可切换网卡，下方「网络」可对比各接口的收发速率与累计流量。磁盘列表显示已用量和总量，点挂载点会打开对应目录。
+Both installers let you open ReefSSH when installation finishes. Neither has a verified publisher signature. The macOS build uses ad hoc signing and has no Apple notarization. Verify the build source before running it. If the release lists SHA-256 digests, compare your file using `Get-FileHash .\ReefSSH-Windows-x64-Setup.exe -Algorithm SHA256` in PowerShell or `shasum -a 256 ReefSSH-macOS-universal.dmg` in Terminal.
 
-![进程管理器中的排序、资源使用量、命令行与备注](docs/tasks.png)
+**Reinstalling?** Uninstall the old version first and keep your data to preserve settings.
 
-监控需要服务器允许 SSH 执行命令，并提供 Linux `/proc`、`sh`、`awk` 与 `df`。默认两秒采样一次，可在设置中调整。CPU 和网速需要相邻两次采样。进程 CPU 以一个逻辑核心为 100%，多线程进程可以超过 100%。
+**Uninstall** using Windows Settings or the Windows uninstaller, or open `卸载 ReefSSH.app` in the macOS disk image. Both keep [local data](#local-data) by default. Removing data takes a second confirmation and affects only the current account. Downloads and external plugin directories are left in place.
 
-## 远程文件
+### First connection
 
-| 操作 | 使用方法 |
+1. Start from **欢迎来到 ReefSSH** if your server list is empty and choose **新建 SSH 连接**. Subsequent launches show [your saved Linux servers](docs/home.png) with their names, addresses, and usernames. The installer contains no test servers, saved profiles, credentials, or plugins.
+2. Enter a name, host or IP address, SSH port (default `22`), and Linux username. Use a password or a local private key. Select **保存连接信息** to save the profile. Passwords, private key contents, and passphrases are never saved.
+3. Verify the server fingerprint through a trusted channel before accepting it. If the key changes, ReefSSH shows both fingerprints so you can investigate.
+4. Open one tab per session. Drag a divider to resize a pane, or double-click it to restore the default. Closing the last session returns to the start page.
+
+## Monitoring
+
+Click **更多** beside the process list to open the task manager. Select a process for its full command line, parent PID, threads, memory, and runtime.
+
+- Sort by any visible column. Right-click a heading to select from 21 fields, including RSS, virtual memory, priority, nice value, CPU time, CPU core, UID, process group, and page faults. Scroll horizontally to see more columns. Each table saves its own column selection.
+- Filter by name, PID, user, state, note, or loaded command line. Save a local note of up to 50 characters with Enter or Ctrl+S. The note follows that process across reconnects until the process restarts.
+- Select an interface for a live graph, compare rates and totals across interfaces, or click a disk mount to open it in the file browser.
+- **Low-load mode (低负载)** applies to all sessions. It keeps the terminal and current transfers available, defers new file browser sessions, and replaces regular monitoring with one short load-average check per connection every 30 seconds. Toggle it off to restore the panels.
+
+![Process details and local notes](docs/tasks.png)
+
+Regular monitoring requires SSH command execution, Linux `/proc`, `sh`, `awk`, and `df`. Foreground sampling defaults to two seconds and can be set to 1–30 seconds. Rates need two samples. A process using one logical core registers as 100% CPU. Background sessions and sessions with no visible monitor check the load average at most once every 15 seconds.
+
+**On a 5 Mbps link**, try low-load mode for terminal work. With 260 processes, 22 interfaces, and 20 mounts, a two-second sidebar refresh costs an estimated 1.5% of outbound bandwidth before protocol overhead. A Windows Release benchmark processed a synthetic 32-byte low-load response in about 1–2 µs. This measures client processing only. See the [benchmark, bandwidth estimates, and limitations](docs/server-load.zh-CN.md) (Chinese). Set download limits separately to leave room for other traffic.
+
+## SFTP and file transfers
+
+Double-click folders to browse. Press Alt+D to enter a path. Double-click a UTF-8 text file up to 2 MiB to edit it in memory and press Ctrl+S to write it back. ReefSSH checks for conflicts before writing and reopens the original path to verify the result. If the path changes or a write goes unacknowledged for 12 seconds, copy your draft, reconnect if needed, and verify the remote contents. In-place edits can leave partial data after interruption.
+
+| Action | How it works |
 | --- | --- |
-| 浏览 | 双击文件夹或使用目录树。按 Alt+D 输入绝对路径，可后退、前进、回到上级或主目录。 |
-| 编辑 | 双击文件，通过 SFTP 下载到内存。在内置编辑器中修改，按 Ctrl+S 保存回服务器。支持不超过 2 MiB 的 UTF-8 文本。 |
-| 处理冲突 | 保存前会校验远端文件是否已变化。出现冲突时先复制编辑内容，再重新打开文件合并。写入期间断网可能留下不完整内容，重连后请核对。 |
-| 上传与下载 | 选择文件后点「下载」保存到 Windows。在目标目录点「上传」选择本地文件。同名上传会被拒绝。 |
+| Download | Select files and folders together with Ctrl or Command, or select a range with Shift. The default folder is `ReefSSH` under the system Downloads directory. Choose another folder under **设置 → 下载目录**. New items receive numbered names on conflicts. On macOS the destination must support hard links. |
+| Upload | Navigate to the destination, then use **上传** for files or its dropdown for folders. Existing remote files and folders are never silently replaced or merged. |
+| Limit speed | Set a default in KiB/s or change a running batch in the transfer manager using KiB/s or MiB/s. Each download batch has an independent limit. Zero means unlimited. Uploads are unaffected. |
+| Pause or retry | Open **传输管理器** to pause or continue a batch. Transient transfer errors get up to three retries by default. Choose 0–6 in settings. A disconnected SSH session requires a new login. |
+| Recover | Reconnect to the same account, endpoint, and verified host key, review the waiting task, and choose **继续**. A restart never triggers an automatic login or upload. |
 
-文件区需要 SFTP。所有者与组使用数字 UID、GID，修改时间按本机时区显示。
+Directory browsing uses bounded batches and a limited tree cache. A listing stops at 50,000 entries or the 16 MiB metadata budget. Independent files can transfer in parallel. A single file uses sequential blocks. Folder transfers skip links and special files, with a limit of 100,000 entries and 128 directory levels per batch. Owners are numeric UID/GID and timestamps use local time.
 
-## 历史命令和命令组
+Uploads write to a temporary file first and rename it after successful completion. Keep the source and `.reefssh-*.part` files intact for recovery. Resuming checks metadata, length, and selected byte ranges. Sampling cannot detect every possible change. If validation fails, inspect the files and start a fresh task. Removing a record keeps completed and partial files. The text editor saves in place outside the transfer queue.
 
-底部「命令」分为[历史命令与保存的命令组](docs/groups.png)。命令栏提交的指令可填回、直接执行或保存为组。直接在终端中键入的历史由远端 Shell 管理。
+## Commands
 
-新建命令组时填写名称和多行命令，执行目录可以使用文件面板路径，留空则沿用终端当前目录。命令组在独立的 `sh` 中按顺序执行，切换目录失败会停止，结束后不改变原终端目录。每个连接最多保存 100 组，每组命令最多 8192 字节。
+The [commands pane](docs/groups.png) separates command-bar history from saved groups. Save up to 100 groups per connection with an optional working directory and 8,192 bytes of commands per group. Each group runs in a separate `sh` and leaves the interactive shell’s directory unchanged. Failure to enter the requested directory stops the group.
 
-**请在终端显示空闲命令提示符时点击「执行」。** 客户端会拦截全屏程序中的执行操作，但无法判断所有远端程序的输入状态。
+**Only send commands at an idle shell prompt.** The command bar, history, and saved groups block execution when a full-screen terminal app is detected. Other programs may still be waiting for input.
 
-## 外部插件
+## External plugins
 
-主程序不捆绑插件或演示连接。连接后点击下方「＋」选择插件目录。可以选择单个插件或包含多个插件的上级目录。系统会显示本地路径、插件名和内容指纹。仅信任核实过的目录，插件可访问终端、会话数据并以登录用户的权限运行远程命令。修改插件后需要重新确认，切换目录后请重启。
+ReefSSH ships with the terminal, monitoring, file browser, and commands. The five plugins below are maintained in a separate source repository. Obtain the plugin folders separately and keep them on your computer.
 
-## 快捷键
+1. Connect to a server and turn off **低负载**. Choose **＋ → 选择插件目录** in the lower pane.
+2. Select one plugin folder containing `plugin.json`, `view.js`, `view.css`, and `remote.py`, or select its parent to load up to 32 plugins together. For example, `D:\plugin\docker` loads Docker alone, while `D:\plugin` loads all plugins directly under it.
+3. Verify the source, path, plugin names, and SHA-256 digest. Confirm trust and click **添加** for the desired tab. Removing a tab leaves the service running.
+4. After editing plugin files, select the directory again and confirm trust. Restart ReefSSH when replacing the active directory or choosing **断开目录** to disconnect it.
 
-| 快捷键 | 操作 |
+**Plugins have full access to the app’s UI, terminal contents, connection details, and remote sessions.** The digest detects changes but cannot authenticate the author. Only use reviewed code in a directory writable by trusted users. The plugins below run Python 3 over SSH under your login account. They require the corresponding tools in the non-interactive shell.
+
+| Plugin | Use |
 | --- | --- |
-| Ctrl+Shift+C / Ctrl+Shift+V | 复制终端选区 / 粘贴，含换行或控制字符时会提示确认 |
-| Ctrl+Shift+F | 搜索终端回滚内容 |
-| Ctrl+Shift+O | 打开连接管理器 |
-| Alt+H | 搜索命令栏历史 |
-| F11 | 终端专注模式 |
+| PM2 | List and control existing projects, check paths, restarts, memory, and CPU. Requires `pm2`, `node`, and a running PM2 daemon. |
+| Docker | Inspect and control containers. Right-click a container and choose **查看日志** for the latest 200 lines by default. Log output is capped at 256 KiB and may contain secrets. Requires Docker CLI access. |
+| Nginx | Switch between `/etc/nginx/nginx.conf` and supported `include` files. New sites require a directory enabled in the `http` context. |
+| Caddy | Switch between `/etc/caddy/Caddyfile` and supported `import` files. Review any proposed addition to the main file. |
+| firewalld | Inspect zones, services, and runtime TCP/UDP rules. Click **监控** to see inbound and outbound traffic, available process names, and PIDs per local port. Requires `firewall-cmd` and `ss`. |
 
-## 本地数据
+**HTTP proxies** · Choose **＋** inside Nginx or Caddy, enter the domain, listening port, and upstream, and review the proposed changes. The plugin validates the configuration and attempts rollback on failure. A separate reload applies all pending disk changes. Set up DNS and TLS separately.
 
-- 配置、已信任指纹、连接信息、命令组和进程备注保存在程序旁的 `HarborData/connections.json`。此路径兼容早期版本。请保护整个 `HarborData` 文件夹，不要随程序一起分发。
-- 备注和命令组以明文保存在本机，请勿填写密码、密钥或令牌。命令栏历史默认只在本次运行中保留，可选择按连接保留最多 200 条。命令前加空格可跳过本地历史。关闭历史持久化并保存会清除已存历史，命令组与备注单独保留。
-- 只有打开进程管理器或显示底部「命令行」列时才请求进程参数。可见范围取决于服务器权限。每条命令行最多采集约 4 KiB，每次采样参数总量限制为 3 MiB。程序会遮盖部分常见敏感参数，无法识别所有秘密。分享截图或复制前请自行核对。
-- 当前支持密码和私钥认证，暂未提供跳板机与交互式多因素认证。
+**Port monitoring** · Traffic is host-wide. Zone selection affects rules only. Full TCP/UDP estimates require `ip` and `CAP_NET_RAW`. The fallback estimates ongoing TCP connections from socket counters. A dash means unavailable. Visibility of other users’ processes depends on permissions. Stop monitoring when finished.
 
-## 从源码构建
+## Keyboard shortcuts
 
-使用 Windows x64 Rust 工具链。GNU 工具链还需要 MinGW-w64 的 GCC 和 windres，MSVC 工具链需要对应的 C++ 构建工具。打开 PowerShell 执行以下命令。
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+Shift+C / Ctrl+Shift+V | Copy / paste |
+| Ctrl+Shift+F | Search terminal scrollback |
+| Ctrl+Shift+O | Open the connection manager |
+| Alt+H / Alt+D | Search command history / edit remote path |
+| F11 | Focus the terminal |
+
+On macOS, Ctrl means Control and Alt means Option. Toolbar buttons are also available.
+
+## Local data
+
+| Build | Data directory |
+| --- | --- |
+| Windows installer | `%LOCALAPPDATA%\ReefSSH` |
+| Windows development executable | `HarborData\` beside `dist\ReefSSH.exe` |
+| macOS | `~/Library/Application Support/ReefSSH/` |
+
+Keep the entire data folder private. A single instance holds the configuration lock for that folder. Open another tab in the existing window to avoid conflicts.
+
+- `connections.json` stores profiles, trusted host keys, preferences, notes, and saved groups. Recovery records in `transfers/` contain local and remote paths. Do not distribute these files.
+- Notes and groups are plain text. History is session-only by default. Opt in to save up to 200 command-bar entries per connection, or start a command with a space to skip local history. Disabling persistent history clears its saved entries. The client skips common credentials in curl, MySQL, and authenticated URLs, but filters can miss secrets. Keep credentials out of saved commands.
+- History writes are batched. On macOS, the app restricts configuration and new download temporary files to the current account.
+- Process arguments are fetched only for a visible command-line column or the task manager. Access depends on server permissions. Some common secrets are masked, but others can remain visible.
+- Authentication supports passwords and private keys. Jump hosts and interactive MFA are not yet supported.
+
+## Build from source
+
+Use stable Rust with Cargo. Assets in `ui/` are embedded at build time. No frontend development server is required.
+
+### Windows x64
+
+In PowerShell, use the MSVC toolchain with the C++ build tools, or the GNU toolchain with MinGW-w64 GCC and windres. The installer build uses `csc.exe` from .NET Framework 4.
 
 ```powershell
-git clone https://github.com/sakaiyuuji4/reefssh.git
-Set-Location reefssh
 .\build-windows.ps1
-.\dist\ReefSSH.exe
+.\dist\ReefSSH-Windows-x64-Setup.exe
 ```
 
-`src/` 是 Rust 实现，`ui/` 是随二进制打包的本地界面，不需要单独运行前端服务。运行 `cargo test --release --locked` 执行单元测试。SSH、SFTP、组件回环测试和桌面联调见[测试说明](tests/README.md)。文中截图来自独立的本机测试服务，示例连接不随程序预置。
+For a development run, open `.\dist\ReefSSH.exe` and keep the generated `WebView2Loader.dll` beside it when present. Distribute only the installer.
 
-## 许可证
+### macOS universal
 
-项目代码使用 [MIT 许可证](LICENSE)。第三方组件保留各自的许可证，详见[第三方声明](THIRD-PARTY-NOTICES.txt)与 [ui/vendor](ui/vendor)。
+Install Xcode Command Line Tools, Python 3, and Rust via rustup.
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+bash ./build-macos.sh
+open dist/ReefSSH-macOS-universal.dmg
+```
+
+### Tests and packaging
+
+Run `cargo test --release --locked` for unit tests. With Windows GNU, first add the build’s `dist` directory to this shell’s `PATH` for the WebView2 loader. The [test guide in Chinese](tests/README.md) covers SSH/SFTP loopback, stalled transfers, opaque binary handles, terminal input under load, plugin authorization, Windows UI tests, and the monitor benchmark. Screenshots use isolated local fixtures.
+
+The [packaging workflow](.github/workflows/package.yml) is configured for pushes to `main`, `v*` tags, and manual dispatch. It tests on Windows x64 and Apple silicon and builds a universal macOS package that also supports Intel.
+
+**For maintainers** · Publishing requires a manual run on `main` with `publish` enabled. Both builds must pass and match their SHA-256 digests. The workflow creates a new `vX.Y.Z` tag from the version in `Cargo.toml` and publishes both installers. Use an unused version and keep `main` on the tested commit until publication finishes.
+
+## License
+
+[MIT](LICENSE). See [third-party notices](THIRD-PARTY-NOTICES.txt) and [vendored licenses](ui/vendor) for bundled components.

@@ -1,4 +1,4 @@
-# Build the portable Windows x64 client with a preinstalled Rust toolchain.
+# Build the Windows x64 client, then verify and publish the local EXE installer.
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 $originalTarget = $env:CARGO_TARGET_DIR
@@ -29,6 +29,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release\ReefSSH.exe') -Destination $output.FullName -Force
     Copy-Item -LiteralPath 'LICENSE','THIRD-PARTY-NOTICES.txt' -Destination $output.FullName -Force
     Write-Output "Built $($output.FullName)\ReefSSH.exe"
+    & "$PSScriptRoot\packaging\windows\package.ps1" -WithLoader:($triple -eq 'x86_64-pc-windows-gnu')
 } finally {
     $env:CARGO_TARGET_DIR = $originalTarget
     $env:RUSTFLAGS = $originalFlags

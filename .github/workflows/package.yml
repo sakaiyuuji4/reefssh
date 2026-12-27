@@ -5,13 +5,20 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      publish:
+        description: '在 main 上测试成功后，创建新版本标签并发布两个安装包'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: package-${{ github.ref }}
-  cancel-in-progress: true
+  # Never let a push interrupt the upload of a release in progress.
+  group: package-${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'publish' || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -22,6 +29,8 @@ jobs:
     name: Windows x64
     runs-on: windows-2025
     timeout-minutes: 35
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,24 +46,23 @@ jobs:
             if (Test-Path -LiteralPath "$bin\windres.exe") { $bin >> $env:GITHUB_PATH; break }
           }
           npm install --prefix .build --no-audit --no-fund --ignore-scripts --no-save ssh2@1.17.0
-      - name: Build, test and package the portable client
+      - name: Build and check the installer, then run the GNU test suite
         shell: pwsh
         run: |
           .\build-windows.ps1
           $env:PATH = "$PWD\dist;$env:PATH"
           cargo test --release --locked -- --include-ignored
           if ($LASTEXITCODE) { throw 'Tests failed' }
-          $files = 'ReefSSH.exe','WebView2Loader.dll','LICENSE','THIRD-PARTY-NOTICES.txt'
-          Push-Location dist
-          foreach ($name in $files) {
-            if (!(Test-Path -LiteralPath $name -PathType Leaf)) { throw "Missing $name" }
-          }
-          Compress-Archive -LiteralPath $files -DestinationPath ReefSSH-Windows-x64.zip
-          Pop-Location
-      - name: Upload Windows ZIP
+      - name: Hash Windows installer
+        id: hash
+        shell: pwsh
+        run: |
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath 'dist\ReefSSH-Windows-x64-Setup.exe').Hash
+          "sha256=$($digest.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - name: Upload Windows installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: dist/ReefSSH-Windows-x64.zip
+          path: dist/ReefSSH-Windows-x64-Setup.exe
           archive: false
           if-no-files-found: error
 
@@ -62,6 +70,8 @@ jobs:
     name: macOS Universal (Apple Silicon + Intel)
     runs-on: macos-15
     timeout-minutes: 45
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
@@ -76,11 +86,93 @@ jobs:
           npm install --prefix .build --no-audit --no-fund --ignore-scripts --no-save ssh2@1.17.0
       - name: Test on Apple Silicon
         run: cargo test --release --locked --target aarch64-apple-darwin -- --include-ignored
-      - name: Build, sign and verify universal app
+      - name: Build and verify the universal disk image
         run: bash ./build-macos.sh
-      - name: Upload macOS ZIP
+      - name: Hash macOS disk image
+        id: hash
+        shell: bash
+        run: |
+          digest="$(shasum -a 256 dist/ReefSSH-macOS-universal.dmg)"
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Upload macOS disk image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: dist/ReefSSH-macOS-universal.zip
+          path: dist/ReefSSH-macOS-universal.dmg
           archive: false
           if-no-files-found: error
+
+  release:
+    name: Publish verified installers
+    needs: [windows, macos]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # No checkout or execution of repository code in the write-enabled job.
+      - name: Fetch Windows installer from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ReefSSH-Windows-x64-Setup.exe
+          path: assets
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Fetch macOS disk image from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ReefSSH-macOS-universal.dmg
+          path: assets
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Check both files against the build jobs
+        shell: bash
+        env:
+          WINDOWS_SHA256: ${{ needs.windows.outputs.sha256 }}
+          MACOS_SHA256: ${{ needs.macos.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          cd assets
+          verify() {
+            [[ "$1" =~ ^[0-9a-f]{64}$ && -f "$2" && -s "$2" && ! -L "$2" ]] || exit 1
+            printf '%s  %s\n' "$1" "$2" | sha256sum --check --strict
+          }
+          verify "$WINDOWS_SHA256" ReefSSH-Windows-x64-Setup.exe
+          verify "$MACOS_SHA256" ReefSSH-macOS-universal.dmg
+      - name: Create a new tag and publish both installers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINDOWS_SHA256: ${{ needs.windows.outputs.sha256 }}
+          MACOS_SHA256: ${{ needs.macos.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          version="$(gh api -H 'Accept: application/vnd.github.raw+json' "$repo/contents/Cargo.toml?ref=$GITHUB_SHA" |
+            python3 -I -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a stable Cargo version"; exit 1; }
+          tag="v$version"
+          releases="$(gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -Fxq -- "$tag" <<< "$releases"; then
+            echo "A release or draft already exists for $tag"
+            exit 1
+          fi
+          head="$(gh api "$repo/git/ref/heads/main" --jq '.object.sha')"
+          [[ "$head" == "$GITHUB_SHA" ]] || { echo "main has changed since this run started"; exit 1; }
+
+          # POST creates a new ref atomically and fails if it already exists.
+          gh api --method POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "ReefSSH $tag · Windows 与 macOS 安装包" --notes-file - \
+            assets/ReefSSH-Windows-x64-Setup.exe assets/ReefSSH-macOS-universal.dmg <<EOF
+          ## 安装说明
+
+          - Windows x64 请运行 ReefSSH-Windows-x64-Setup.exe。安装包未做代码签名，系统可能提示发布者未知。
+          - macOS 13 或更新版本请打开 ReefSSH-macOS-universal.dmg，支持 Apple Silicon 和 Intel。应用仅做临时签名，未经 Apple Developer ID 签名或公证。
+          - 插件独立分发。两个安装包都只包含主程序及其运行所需文件，插件需在应用内另行添加。
+
+          ## SHA-256
+
+              $WINDOWS_SHA256  ReefSSH-Windows-x64-Setup.exe
+              $MACOS_SHA256  ReefSSH-macOS-universal.dmg
+          EOF
