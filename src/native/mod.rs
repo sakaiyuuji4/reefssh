@@ -754,7 +754,8 @@ impl App {
             self.focus_terminal();
         } else if let Some(s) = self.sessions.get_mut(&self.active) {
             if s.files.overlay_open() {
-                s.files.dismiss()
+                let out = s.files.update(files::Msg::Cancel);
+                self.dispatch(self.active, out);
             } else if s.monitor.overlay_open() {
                 let out = s.monitor.update(monitor::Msg::Close);
                 self.dispatch(self.active, out);
@@ -1029,7 +1030,7 @@ impl App {
         }
     }
     fn dispatch(&mut self, id: u64, out: Vec<Value>) {
-        for cmd in out {
+        for mut cmd in out {
             match cmd["op"].as_str().unwrap_or_default() {
                 "toast" => self.notify(val(&cmd, "text")),
                 "fileFocus" | "fileScroll" if id != self.active => {}
@@ -1051,6 +1052,17 @@ impl App {
                 )),
                 "showTransfers" if id == self.active => self.panel = Some(Panel::Transfers),
                 "showTransfers" => {}
+                "previewStream" => {
+                    if id == self.active
+                        && self.bottom_visible()
+                        && let Some(s) = self.sessions.get_mut(&id)
+                        && s.phase == Phase::Ready
+                    {
+                        cmd["op"] = json!("componentStream");
+                        let events = s.files.preview_stream(cmd);
+                        self.dispatch(id, events);
+                    }
+                }
                 "previewLog" if id == self.active && !self.low() => {
                     if let Some(s) = self.sessions.get_mut(&id)
                         && s.phase == Phase::Ready
@@ -1236,6 +1248,7 @@ impl App {
                 let s = self.sessions.get_mut(&id).unwrap();
                 match kind {
                     "cdOrigin" | "cdTarget" if low => {}
+                    "streamData" => out.extend(s.files.receive(&m)),
                     "output" => {
                         if let Some(data) = m["base64"].as_str() {
                             if let Ok(bytes) = STANDARD.decode(data) {
@@ -1767,6 +1780,10 @@ impl App {
                 || !self.bottom_visible()
                 || self.current().is_none_or(|s| s.pane != before))
         {
+            if let Some(s) = self.sessions.get_mut(&sid) {
+                let events = s.files.pause_stream();
+                self.dispatch(sid, events);
+            }
             self.plugins.tick(0, "");
         }
         self.sampling();

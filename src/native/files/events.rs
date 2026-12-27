@@ -263,6 +263,34 @@ impl Files {
     }
 
     pub(super) fn handle(&mut self, msg: Msg) -> Vec<Value> {
+        if let Some(Dialog::Preview(p)) = &mut self.dialog
+            && let Some(request) = &p.stream
+        {
+            match msg {
+                Msg::Cancel => {
+                    let out = self.pause_stream();
+                    self.dismiss();
+                    return out;
+                }
+                Msg::More if !p.paused => return self.pause_stream(),
+                Msg::More | Msg::Preview("live") => {
+                    let request = request.clone();
+                    return self.start_stream(request);
+                }
+                Msg::StreamLines(lines) if STREAM_LINES.contains(&lines) => {
+                    let mut request = request.clone();
+                    request["lines"] = json!(lines);
+                    return self.start_stream(request);
+                }
+                Msg::Follow => {
+                    p.follow = true;
+                    p.offset = p.max_scroll();
+                    return vec![scroll(PREVIEW, p.offset)];
+                }
+                Msg::CopyDraft | Msg::PreviewScroll(..) => {}
+                _ => return vec![],
+            }
+        }
         if matches!(&self.dialog, Some(Dialog::Preview(_)))
             && !matches!(
                 &msg,
@@ -477,6 +505,7 @@ impl Files {
                     self.dialog = None;
                 }
             }
+            Msg::StreamLines(_) => {}
             Msg::Preview(mode) => {
                 if let Some(Dialog::Preview(p)) = &self.dialog
                     && p.edit.is_none()

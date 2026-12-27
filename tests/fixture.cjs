@@ -690,6 +690,21 @@ function server(hostKey) {
           sftpServer(ok());
         });
         session.on('exec', (ok, no, info) => {
+          if (info.command.startsWith('# REEF_COMPONENT unitlogs logs\n')) {
+            if (!info.command.includes('\nsh -s -- logs follow=1 ') ||
+                !info.command.includes(' lines=200 name=api target=abc')) return no();
+            const ch = ok();
+            let source = '';
+            ch.on('data', (buf) => { source += buf; });
+            ch.once('end', () => {
+              if (source !== '# unitlogs fixture\n') return ch.end();
+              const data = Buffer.from('REEF_TEXT\n容器启动 🐳\r\n');
+              ch.write(data.subarray(0, 11)); // Split the first UTF-8 character.
+              ch.write(data.subarray(11));
+              ch.once('close', () => console.log('stream-closed'));
+            });
+            return;
+          }
           if (info.command.startsWith('# REEFSSH_CWD\n')) {
             if (rejectCwdOnce) {
               rejectCwdOnce = false;

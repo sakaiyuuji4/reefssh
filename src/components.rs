@@ -142,6 +142,7 @@ fn argument(key: &str) -> bool {
                 | "token"
                 | "remoteSource"
                 | "remoteRuntime"
+                | "streamId"
                 | "sshPort"
         )
 }
@@ -194,11 +195,18 @@ fn validate_view(view: &View, meta: &Manifest) -> Result<()> {
                         && !action.confirm.is_empty()))
                 && matches!(
                     action.result.as_str(),
-                    "table" | "sample" | "text" | "notice" | "refresh"
+                    "table" | "sample" | "text" | "notice" | "refresh" | "stream"
                 )
                 && (!matches!(action.result.as_str(), "table" | "refresh")
                     || !action.confirm.is_empty())
-                && (!action.right_click || (action.row && action.result == "text"))
+                && (!action.right_click
+                    || (action.row && matches!(action.result.as_str(), "text" | "stream")))
+                && (action.result != "stream"
+                    || (matches!(meta.runtime, Runtime::Sh)
+                        && action.action == "logs"
+                        && action.row
+                        && action.confirm.is_empty()
+                        && action.preview.is_empty()))
                 && (action.result != "sample"
                     || (action.fields.is_empty()
                         && !action.row
@@ -232,9 +240,9 @@ struct Catalog {
 #[derive(Clone, Default)]
 pub struct Registry(Arc<Mutex<Catalog>>);
 
-// Digest of the external API 2 collection at ce2a3d1. No plugin code is
+// Digest of the external API 2 collection at 0e196b8. No plugin code is
 // embedded. Unknown or edited collections still need explicit approval.
-const COMPANION_SHA256: &str = "9713a63c58e3a29b2183e0281ab7037ea3c897945f89b6c11f2ce7b2a6798958";
+const COMPANION_SHA256: &str = "46a72660f6e4933c56498567d6b2fb3812de79526621b2ada9454eb9c8c8067d";
 
 fn companion_directory(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
@@ -520,6 +528,21 @@ impl Registry {
                 "This plugin does not declare the requested action"
             )
         );
+        if cmd["op"] == "componentStream" {
+            ensure!(
+                cmd["streamId"].is_u64()
+                    && plugin
+                        .view
+                        .commands
+                        .iter()
+                        .any(|c| c.result == "stream" && cmd["action"] == c.action.as_str()),
+                tr(
+                    "插件不支持实时日志",
+                    "The plugin does not support live logs."
+                )
+            );
+            cmd["follow"] = json!(1);
+        }
         cmd["remoteSource"] = json!(plugin.remote);
         cmd["remoteRuntime"] = json!(plugin.meta.runtime);
         Ok(())
@@ -585,11 +608,11 @@ pub fn command(cmd: &Value) -> Result<(String, &str)> {
 }
 
 const LOG_LIMIT: usize = 256 * 1024;
-const TEXT_HEADER: &[u8] = b"REEF_TEXT\n";
+pub(crate) const TEXT_HEADER: &[u8] = b"REEF_TEXT\n";
 const ROWS_HEADER: &[u8] = b"REEF_ROWS\n";
 
 // Skip login banners, stopping at the first header so log text stays opaque.
-fn shell_payload(mut buf: &[u8]) -> &[u8] {
+pub(crate) fn shell_payload(mut buf: &[u8]) -> &[u8] {
     let banner = &buf[..buf.len().min(8192)];
     for line in banner.split_inclusive(|b| *b == b'\n') {
         if line == TEXT_HEADER || line == ROWS_HEADER {
@@ -610,7 +633,7 @@ pub fn log_overflow(buf: &[u8]) -> bool {
             .is_some_and(|log| log.len() > LOG_LIMIT)
 }
 
-fn unsafe_char(c: char) -> bool {
+pub(crate) fn unsafe_char(c: char) -> bool {
     (c.is_control() && !matches!(c, '\t' | '\n'))
         || matches!(c, '\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
 }

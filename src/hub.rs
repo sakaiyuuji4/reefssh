@@ -197,6 +197,12 @@ impl Hub {
                 );
                 return;
             }
+            if op == "componentStream" {
+                (self.emit)(
+                    json!({"type":"streamData","id":id,"streamId":cmd["streamId"],"done":true,"error":e.to_string()}),
+                );
+                return;
+            }
             if op == "component" {
                 (self.emit)(
                     json!({"type":"component","id":id,"tool":cmd["tool"],"action":cmd["action"],"items":[],"ok":false,"text":e.to_string()}),
@@ -629,7 +635,7 @@ impl Hub {
                     .link
                     .dispatch(cmd.clone())?;
             }
-            "component" => {
+            "component" | "componentStream" => {
                 // Keep routing fields for dispatch errors without cloning the script.
                 let mut request = cmd.clone();
                 self.plugins.authorize(&mut request)?;

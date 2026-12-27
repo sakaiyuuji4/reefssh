@@ -67,6 +67,7 @@ async fn endpoint(control: &mut Control) -> Endpoint {
 
 struct Harness {
     hub: Hub,
+    storage: crate::connection::Storage,
     rx: mpsc::UnboundedReceiver<Value>,
     pending: VecDeque<Value>,
     child: Child,
@@ -109,9 +110,10 @@ impl Harness {
         fs::create_dir(scratch.0.join("settings")).unwrap();
         let mut store = Store::load(scratch.0.join("settings/connections.json")).unwrap();
         store.data.download_dir = Some(scratch.0.join("downloads"));
+        let storage = Arc::new(Mutex::new(store));
         let (tx, rx) = mpsc::unbounded_channel();
         let hub = Hub::new(
-            Arc::new(Mutex::new(store)),
+            storage.clone(),
             Arc::new(move |msg| {
                 observe(&msg);
                 let _ = tx.send(msg);
@@ -120,6 +122,7 @@ impl Harness {
         );
         Self {
             hub,
+            storage,
             rx,
             pending: VecDeque::new(),
             child,
@@ -1773,6 +1776,48 @@ async fn terminal_resize_and_input_survive_a_stalled_renderer() {
     })
     .await
     .expect("the pending output must resume after an ACK");
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn plugin_stream_delivers_utf8_and_closes_without_ending_the_terminal() {
+    use sha2::{Digest, Sha256};
+    let mut h = Harness::new().await;
+    let path = h.scratch.0.join("unitlogs");
+    fs::create_dir(&path).unwrap();
+    let manifest = json!({"api":2,"id":"unitlogs","tab":"unitlogs","name":"Logs",
+        "runtime":"sh","icon":"Box","title":"Logs","description":"Fixture","actions":["list","logs"]});
+    let view = json!({"columns":[{"key":"name","title":"Name","width":120}],
+        "commands":[{"action":"logs","title":"Logs","result":"stream","row":true,
+            "rightClick":true,"bind":{"target":"id","name":"name"}}]});
+    let mut hash = Sha256::new();
+    for (file, data) in [
+        ("plugin.json", manifest.to_string()),
+        ("view.json", view.to_string()),
+        ("remote.sh", "# unitlogs fixture\n".to_owned()),
+    ] {
+        hash.update((data.len() as u64).to_be_bytes());
+        hash.update(data.as_bytes());
+        fs::write(path.join(file), data).unwrap();
+    }
+    h.storage.lock().unwrap().data.plugin_source = Some(crate::components::Source {
+        path,
+        sha256: format!("{:x}", hash.finalize()),
+    });
+    h.send(json!({"op":"init"}));
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    let cmd = json!({"op":"componentStream","streamId":1,"tool":"unitlogs","action":"logs",
+        "name":"api","target":"abc","lines":200});
+    let frame = h.request(cmd, "streamData").await;
+    assert_eq!(frame["streamId"], 1);
+    assert_eq!(frame["done"], false, "{frame}");
+    assert_eq!(frame["text"], "容器启动 🐳\n");
+    h.send(json!({"op":"streamAck","streamId":1}));
+    h.send(json!({"op":"stopStream","streamId":1}));
+    let closed = timeout(WAIT, h.control.next_line()).await.unwrap().unwrap();
+    assert_eq!(closed.as_deref(), Some("stream-closed"));
+    h.shell("echo still-connected", "still-connected").await;
 }
 
 #[tokio::test]

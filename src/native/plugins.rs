@@ -534,6 +534,15 @@ impl Board {
                 if !v.selector.is_empty() {
                     params[&v.selector] = self.header[&v.selector].clone();
                 }
+                if c.result == "stream" {
+                    params["op"] = json!("previewStream");
+                    params["tool"] = json!(p.tool);
+                    params["action"] = json!(c.action);
+                    if let Some(lines) = c.fields.iter().find(|f| f.key == "lines") {
+                        params["lines"] = json!(lines.default);
+                    }
+                    return Some(params);
+                }
                 if c.confirm.is_empty() && c.fields.is_empty() && c.result != "text" {
                     return Some(self.request(p, &c.action, params));
                 }

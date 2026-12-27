@@ -21,6 +21,113 @@ fn open_preview(mode: &'static str, raw: &str, offset: u64, more: bool) -> (File
 }
 
 #[test]
+fn streamed_logs_reuse_the_live_reader_without_file_io() {
+    let mut f = files();
+    let request = json!({"op":"componentStream","tool":"docker","action":"logs",
+        "name":"app","target":"a".repeat(64),"lines":200});
+    let started = f.preview_stream(request.clone());
+    assert_eq!(started[0]["op"], "componentStream");
+    let id = started[0]["streamId"].as_u64().unwrap();
+    assert!(matches!(&f.dialog, Some(Dialog::Preview(p)) if p.path == "Docker · app" && p.pending));
+    assert!(f.overlay().is_some() && !f.checking_preview() && !f.following());
+    assert!(f.tick().is_empty());
+    for msg in [
+        Msg::Preview("head"),
+        Msg::Preview("tail"),
+        Msg::EditSegment,
+        Msg::EditExternal,
+        Msg::Save,
+        Msg::StreamLines(0),
+        Msg::Navigate("/".into()),
+    ] {
+        assert!(f.update(msg).is_empty());
+    }
+    let chunk = |text: &str| json!({"type":"streamData","streamId":id,"text":text,"done":false});
+    assert!(
+        f.receive(&chunk(""))
+            .iter()
+            .any(|cmd| cmd["op"] == "streamAck")
+    );
+    assert!(matches!(&f.dialog, Some(Dialog::Preview(p)) if !p.pending && p.rows.is_empty()));
+    f.receive(&chunk("ab"));
+    f.receive(&chunk("c\r\n\x1b[32mgreen\x1b[0m\n"));
+    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "abc\ngreen");
+    f.receive(&chunk(&"row\n".repeat(2100)));
+    assert!(matches!(&f.dialog, Some(Dialog::Preview(p)) if p.rows.len()==2000 && p.offset > 0.));
+    f.update(Msg::PreviewScroll(500., 300.));
+    f.receive(&chunk("new\n"));
+    assert!(matches!(&f.dialog, Some(Dialog::Preview(p)) if !p.follow && p.offset < 500.));
+    assert_eq!(f.update(Msg::Follow)[0]["op"], "fileScroll");
+    assert_eq!(
+        f.update(Msg::More),
+        [json!({"op":"stopStream","streamId":id})]
+    );
+    assert!(f.pause_stream().is_empty());
+    let paused = f.update(Msg::CopyDraft);
+    assert_eq!(
+        f.receive(&chunk("late")),
+        [json!({"op":"stopStream","streamId":id})]
+    );
+    assert_eq!(f.update(Msg::CopyDraft), paused);
+    let mut current = id;
+    for msg in [Msg::More, Msg::Preview("live"), Msg::StreamLines(500)] {
+        let next = f.update(msg);
+        assert_eq!(next[0]["op"], "componentStream");
+        assert_eq!(next[0]["target"], request["target"]);
+        assert!(next[0]["streamId"].as_u64().unwrap() > current);
+        current = next[0]["streamId"].as_u64().unwrap();
+    }
+    assert!(
+        matches!(&f.dialog, Some(Dialog::Preview(p)) if p.stream.as_ref().unwrap()["lines"]==500)
+    );
+    assert_eq!(
+        f.receive(&chunk("stale")),
+        [json!({"op":"stopStream","streamId":id})]
+    );
+    f.receive(&json!({"type":"streamData","streamId":current,"text":"latest","done":false}));
+    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "latest");
+    assert!(f.tick().is_empty());
+    let stop = f.key(keyboard::Event::KeyPressed {
+        key: Key::Named(Named::Escape),
+        modified_key: Key::Named(Named::Escape),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::default(),
+        text: None,
+        repeat: false,
+    });
+    assert_eq!(stop, [json!({"op":"stopStream","streamId":current})]);
+    assert!(!f.overlay_open());
+}
+
+#[test]
+fn stream_errors_stop_delivery_and_refresh_can_retry() {
+    let mut f = files();
+    let request = json!({"op":"componentStream","tool":"docker","action":"logs","name":"api"});
+    let first = f.preview_stream(request);
+    assert_eq!(first[0]["lines"], 200);
+    let id = &first[0]["streamId"];
+    f.receive(
+        &json!({"type":"streamData","streamId":id,"text":"last","done":true,"error":"failed"}),
+    );
+    f.receive(&json!({"type":"streamData","streamId":id,"text":"late"}));
+    assert_eq!(f.error, "failed");
+    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "last");
+    let next = f.update(Msg::Preview("live"));
+    assert!(f.error.is_empty());
+    assert_eq!(
+        f.pause_stream(),
+        [json!({"op":"stopStream","streamId":next[0]["streamId"]})]
+    );
+    let resumed = f.update(Msg::More);
+    assert_eq!(
+        f.update(Msg::Cancel),
+        [json!({"op":"stopStream","streamId":resumed[0]["streamId"]})]
+    );
+    assert!(!f.overlay_open());
+}
+
+#[test]
 fn wheel_continues_at_the_boundary_only_and_waits_for_the_reply() {
     let raw = "x\n".repeat(20);
     let (mut f, token) = open_preview("head", &raw, 0, true);

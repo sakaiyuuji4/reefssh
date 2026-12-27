@@ -14,6 +14,7 @@ use std::{
 
 mod dialogs;
 mod events;
+mod highlight;
 mod incoming;
 mod model;
 #[cfg(test)]
@@ -27,6 +28,7 @@ const LIST: &str = "sftp-grid";
 const NAME: &str = "sftp-name";
 const ADDRESS: &str = "sftp-path";
 const PREVIEW: &str = "sftp-preview";
+const STREAM_LINES: [u64; 5] = [50, 100, 200, 500, 1000];
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -62,6 +64,7 @@ pub enum Msg {
     CopyDraft,
     Discard,
     Preview(&'static str),
+    StreamLines(u64),
     More,
     Follow,
     PreviewScroll(f32, f32),
@@ -124,6 +127,7 @@ pub struct Files {
     listing_error: String,
     partial: bool,
     token: u64,
+    stream_id: u64,
     cd_pid: Option<u32>,
     disconnected: bool,
     open_pending: Option<(u64, String)>,
@@ -222,13 +226,70 @@ impl Files {
     }
 
     pub fn preview_log(&mut self, path: String) -> Vec<Value> {
-        if self.overlay_open() || self.moving() || self.open_pending.is_some() {
-            return vec![toast(tr(
-                "请先关闭当前文件面板",
-                "Close the current file panel first.",
-            ))];
+        if let Some(error) = self.log_blocked() {
+            return vec![error];
         }
         self.start_preview(path, "live")
+    }
+
+    fn log_blocked(&self) -> Option<Value> {
+        if self.overlay_open() || self.moving() || self.open_pending.is_some() {
+            return Some(toast(tr(
+                "请先关闭当前文件面板",
+                "Close the current file panel first.",
+            )));
+        }
+        None
+    }
+
+    pub fn preview_stream(&mut self, request: Value) -> Vec<Value> {
+        if let Some(error) = self.log_blocked() {
+            return vec![error];
+        }
+        self.start_stream(request)
+    }
+
+    fn start_stream(&mut self, mut request: Value) -> Vec<Value> {
+        if self.disconnected {
+            return vec![toast(tr("连接已断开", "Disconnected"))];
+        }
+        if request["op"] != "componentStream" || request["action"] != "logs" {
+            return vec![];
+        }
+        let lines = request["lines"]
+            .as_u64()
+            .or_else(|| field(&request, "lines").parse().ok())
+            .filter(|n| STREAM_LINES.contains(n))
+            .unwrap_or(200);
+        self.stream_id = self.stream_id.wrapping_add(1);
+        request["lines"] = json!(lines);
+        request["streamId"] = json!(self.stream_id);
+        let mut title = field(&request, "tool").to_owned();
+        if let Some(initial) = title.get_mut(..1) {
+            initial.make_ascii_uppercase();
+        }
+        title.push_str(" · ");
+        title.push_str(field(&request, "name"));
+        let mut p = Preview::new(title, self.stream_id, "live");
+        p.checked = true;
+        p.pending = true;
+        p.stream = Some(request.clone());
+        self.dialog = Some(Dialog::Preview(p));
+        self.error.clear();
+        vec![request, scroll(PREVIEW, 0.)]
+    }
+
+    pub fn pause_stream(&mut self) -> Vec<Value> {
+        if let Some(Dialog::Preview(p)) = &mut self.dialog
+            && p.stream.is_some()
+            && !p.paused
+            && !p.failed
+        {
+            p.paused = true;
+            p.pending = false;
+            return vec![json!({"op":"stopStream","streamId":p.token})];
+        }
+        vec![]
     }
 
     pub fn moving(&self) -> bool {
@@ -240,7 +301,7 @@ impl Files {
     }
 
     pub fn following(&self) -> bool {
-        matches!(&self.dialog,Some(Dialog::Preview(p)) if p.mode=="live"&&!p.failed&&!p.paused&&p.sync.is_none())
+        matches!(&self.dialog,Some(Dialog::Preview(p)) if p.stream.is_none() && p.mode=="live"&&!p.failed&&!p.paused&&p.sync.is_none())
     }
 
     pub fn dismiss(&mut self) {
@@ -278,6 +339,7 @@ impl Files {
     pub fn tick(&mut self) -> Vec<Value> {
         if let Some(Dialog::Preview(p)) = &mut self.dialog
             && p.mode == "live"
+            && p.stream.is_none()
         {
             return p.poll();
         }
@@ -286,6 +348,7 @@ impl Files {
 
     pub fn catch_up(&mut self, reply: &Value) -> Vec<Value> {
         if let Some(Dialog::Preview(p)) = &mut self.dialog
+            && p.stream.is_none()
             && reply["token"] == p.token
             && reply["path"] == p.path
             && reply["mode"] == "live"

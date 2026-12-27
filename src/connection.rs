@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 mod agent;
 mod interactive;
 mod stop_process;
+mod stream;
 
 pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 pub type Storage = Arc<Mutex<Store>>;
@@ -78,6 +79,7 @@ pub struct Connection {
     transfers: mpsc::Sender<Value>,
     tools: mpsc::Sender<Value>,
     stops: mpsc::Sender<Value>,
+    streams: mpsc::Sender<Value>,
     foreground: mpsc::Sender<u64>,
     trust: Option<oneshot::Sender<bool>>,
     prompt: Option<SecretPrompt>,
@@ -171,6 +173,7 @@ struct Worker {
     transfers: mpsc::Receiver<Value>,
     tools: mpsc::Receiver<Value>,
     stops: mpsc::Receiver<Value>,
+    streams: mpsc::Receiver<Value>,
     foreground: mpsc::Receiver<u64>,
     credit: Arc<Semaphore>,
     frame_ack: watch::Receiver<u64>,
@@ -193,6 +196,7 @@ impl Connection {
         let (transfers, transfer_rx) = mpsc::channel(32);
         let (tools, requests) = mpsc::channel(2);
         let (stops, stop_rx) = mpsc::channel(1);
+        let (streams, stream_rx) = mpsc::channel(16);
         let (foreground, checks) = mpsc::channel(1);
         let (trust, check) = oneshot::channel();
         let prompt = (cmd["quick"] == true || p.auth_method == AuthMethod::Interactive)
@@ -230,6 +234,7 @@ impl Connection {
             transfers: transfer_rx,
             tools: requests,
             stops: stop_rx,
+            streams: stream_rx,
             foreground: checks,
             credit: credit.clone(),
             frame_ack: frames,
@@ -251,6 +256,7 @@ impl Connection {
             transfers,
             tools,
             stops,
+            streams,
             foreground,
             trust: Some(trust),
             prompt,
@@ -357,10 +363,14 @@ impl Connection {
                     "Could not submit the request. Refresh the process list."
                 ))
             })?,
-            "component" if self.settings.borrow().low_load => bail!(tr(
+            "component" | "componentStream" if self.settings.borrow().low_load => bail!(tr(
                 "低负载模式下组件已暂停",
                 "Plugins are paused in low-load mode"
             )),
+            "componentStream" | "stopStream" | "streamAck" => self
+                .streams
+                .try_send(cmd)
+                .map_err(|_| anyhow::anyhow!(tr("日志通道不可用", "Log channel unavailable")))?,
             "component" => self.tools.try_send(cmd).map_err(|_| {
                 anyhow::anyhow!(tr(
                     "组件连接已断开或队列已满",
@@ -471,6 +481,7 @@ impl Worker {
             transfers,
             mut tools,
             mut stops,
+            streams,
             mut foreground,
             credit,
             frame_ack,
@@ -841,6 +852,7 @@ impl Worker {
             result=terminal=>result,
             _=foreground_loop=>Ok(()),
             _=stop_loop=>Ok(()),
+            _=stream::serve(&session, streams, &emit)=>Ok(()),
             _=components_loop=>Ok(()),
             _=transfer::serve(session.clone(), transfers, emit.clone(), task_dir)=>Ok(()),
             _=file_loop=>Ok(()),

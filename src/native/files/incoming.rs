@@ -230,6 +230,26 @@ impl Files {
                 self.dialog = Some(Dialog::Editor(Box::new(Editor::new(m))));
                 return vec![json!({"op":"fileFocus","widget":"sftp-editor"})];
             }
+            "streamData" => {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog
+                    && p.stream.is_some()
+                    && !p.failed
+                    && !p.paused
+                    && m["streamId"] == p.token
+                {
+                    p.pending = false;
+                    self.error = field(m, "error").to_owned();
+                    p.failed = m["done"] == true || !self.error.is_empty();
+                    let mut out = p.append(m);
+                    if !p.failed {
+                        out.push(json!({"op":"streamAck","streamId":p.token}));
+                    }
+                    return out;
+                }
+                if m["done"] != true {
+                    return vec![json!({"op":"stopStream","streamId":m["streamId"]})];
+                }
+            }
             "preview" => {
                 if let Some(Dialog::Preview(p)) = &mut self.dialog {
                     return p.receive(m);
@@ -342,6 +362,7 @@ impl Files {
                     }
                     "preview" => {
                         if let Some(Dialog::Preview(p)) = &mut self.dialog
+                            && p.stream.is_none()
                             && p.pending
                             && m["token"] == p.token
                             && (path.is_empty() || path == p.path)

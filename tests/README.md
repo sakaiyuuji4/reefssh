@@ -45,7 +45,7 @@ cargo test --release --locked integration_tests -- --ignored --nocapture
 
 ### 便携版独立插件
 
-将独立插件仓库 `ce2a3d1a120ecf3b431e1e5800907717f91a162c` 的五个目录放在 `dist/plugins` 下。测试从指定程序路径推导插件目录，只读清单、视图和脚本，检查整个集合的 SHA-256，不启动客户端或执行远端脚本。
+将独立插件仓库 `0e196b81bd1c3a51151f6f90fa0cc82f003a1d07` 的五个目录放在 `dist/plugins` 下。测试从指定程序路径推导插件目录，只读清单、视图和脚本，检查整个集合的 SHA-256，不启动客户端或执行远端脚本。
 
 ```powershell
 $env:REEFSSH_TEST_PORTABLE = Join-Path $PWD 'dist/ReefSSH.exe'

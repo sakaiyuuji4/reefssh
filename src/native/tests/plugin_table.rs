@@ -104,12 +104,32 @@ fn portable_docker_table_keeps_full_ids_for_search_logs_and_restart() -> anyhow:
     layout_frame(&mut app, &mut renderer, &mut cache);
     let logs = first_context_action(&app, &mut renderer);
     step(&mut app, logs);
-    let log_request = request();
+    let log_request = rx
+        .try_iter()
+        .find(|m| m["op"] == "componentStream")
+        .expect("right-click starts a live preview");
+    assert_eq!(log_request["tool"], "docker");
+    assert_eq!(log_request["lines"], 200);
     assert_eq!(log_request["action"], "logs");
     assert_eq!(log_request["target"], rows[1]["id"]);
     assert_eq!(log_request["name"], rows[1]["name"]);
-    app.receive(json!({"type":"component","id":id,"tool":"docker","action":"logs","ok":true,"items":[{"message":"ready"}]}));
-    step(&mut app, local(Action::Cancel));
+    let stream = log_request["streamId"].as_u64().unwrap();
+    app.receive(
+        json!({"type":"streamData","id":id,"streamId":stream,"text":"ready\n","done":false}),
+    );
+    assert!(app.current().unwrap().files.overlay().is_some());
+    assert!(
+        rx.try_iter()
+            .any(|m| m["op"] == "streamAck" && m["streamId"] == stream)
+    );
+    draw(&mut app, &mut renderer, &mut cache, "docker-live");
+    step(&mut app, Msg::Cancel);
+    assert!(
+        rx.try_iter()
+            .any(|m| m["op"] == "stopStream" && m["streamId"] == stream)
+    );
+    app.receive(json!({"type":"streamData","id":id,"streamId":stream,"text":"late","done":true}));
+    assert!(app.current().unwrap().files.overlay().is_none());
     step(&mut app, local(Action::Run(restart, Some(1), 1)));
     assert!(rx.try_iter().all(|m| m["op"] != "component"));
     step(&mut app, local(Action::Confirm));

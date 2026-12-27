@@ -3,8 +3,8 @@ use crate::native::{icons::icon, view::input_style};
 use iced::{
     Alignment, Color, Fill, Font, Pixels,
     widget::{
-        button, checkbox, column, container, mouse_area, row, scrollable, space, text, text_editor,
-        text_input,
+        button, checkbox, column, container, mouse_area, pick_list, row, scrollable, space, text,
+        text_editor, text_input,
     },
 };
 
@@ -168,6 +168,7 @@ pub(super) enum SyncState {
 
 pub(super) struct Preview {
     pub path: String,
+    pub stream: Option<Value>,
     pub checked: bool,
     pub token: u64,
     pub mode: &'static str,
@@ -195,6 +196,7 @@ impl Preview {
     pub fn new(path: String, token: u64, mode: &'static str) -> Self {
         Self {
             path,
+            stream: None,
             checked: false,
             token,
             mode,
@@ -220,7 +222,8 @@ impl Preview {
     }
 
     pub fn request(&mut self, start: bool) -> Vec<Value> {
-        if self.pending
+        if self.stream.is_some()
+            || self.pending
             || self.edit.is_some()
             || self.sync.is_some()
             || self.failed
@@ -255,7 +258,8 @@ impl Preview {
     }
 
     pub fn receive(&mut self, m: &Value) -> Vec<Value> {
-        if !self.pending
+        if self.stream.is_some()
+            || !self.pending
             || m["token"] != self.token
             || m["path"] != self.path
             || m["mode"] != self.mode
@@ -272,6 +276,10 @@ impl Preview {
             self.partial = false;
             self.trimmed = false;
         }
+        self.append(m)
+    }
+
+    pub fn append(&mut self, m: &Value) -> Vec<Value> {
         let raw = field(m, "text");
         let first = self.rows.is_empty();
         let tail = self.mode == "tail";
@@ -369,7 +377,7 @@ impl Preview {
         }
     }
 
-    fn max_scroll(&self) -> f32 {
+    pub fn max_scroll(&self) -> f32 {
         (self.rows.len() as f32 * LINE - self.height()).max(0.)
     }
 
@@ -524,16 +532,25 @@ pub(super) fn displayed_line(raw: &str) -> std::borrow::Cow<'_, str> {
 
 fn preview_content(p: &Preview) -> Element<'_, Msg> {
     let mut tabs = row![].spacing(6).align_y(Alignment::Center);
-    for (mode, title) in [
-        ("head", tr("正向预览", "From start")),
-        ("tail", tr("反向预览", "From end")),
-        ("live", tr("实时预览", "Live")),
-    ] {
-        let mut tab = button(title).on_press_maybe(p.sync.is_none().then_some(Msg::Preview(mode)));
-        if mode != p.mode {
-            tab = tab.style(button::text);
+    if let Some(request) = &p.stream {
+        tabs = tabs.push(text(tr("最近行数", "Tail lines")).size(13)).push(
+            pick_list(STREAM_LINES, request["lines"].as_u64(), Msg::StreamLines)
+                .text_size(13)
+                .padding([5, 7]),
+        );
+    } else {
+        for (mode, title) in [
+            ("head", tr("正向预览", "From start")),
+            ("tail", tr("反向预览", "From end")),
+            ("live", tr("实时预览", "Live")),
+        ] {
+            let mut tab =
+                button(title).on_press_maybe(p.sync.is_none().then_some(Msg::Preview(mode)));
+            if mode != p.mode {
+                tab = tab.style(button::text);
+            }
+            tabs = tabs.push(tab);
         }
-        tabs = tabs.push(tab);
     }
     tabs = tabs.push(space().width(Fill));
     if p.mode != "live" && p.sync.is_none() {
@@ -614,7 +631,11 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
     let mut footer = row![text(info).size(13), space().width(Fill)]
         .spacing(5)
         .align_y(Alignment::Center);
-    if p.sync.is_none() && !p.failed && p.mode == "live" && (!p.follow || p.more || p.paused) {
+    if p.sync.is_none()
+        && !p.failed
+        && p.mode == "live"
+        && (!p.follow || p.more || (p.paused && p.stream.is_none()))
+    {
         footer = footer.push(button(tr("回到最新", "Jump to latest")).on_press(Msg::Follow));
     }
     if p.sync.is_none() && !p.failed && (p.mode == "live" || p.more) {
@@ -819,7 +840,11 @@ impl Files {
                         }
                         Key::Named(Named::Tab) => Some(text_editor::Binding::Insert('\t')),
                         _ => text_editor::Binding::from_key_press(key),
-                    });
+                    })
+                    .highlight_with::<highlight::Syntax>(
+                        highlight::language(&ed.path),
+                        highlight::format,
+                    );
                 panel = panel
                     .push(title_action(
                         "SquarePen",
@@ -895,10 +920,12 @@ impl Files {
                     .push(title_action(
                         "Eye",
                         display(&p.path),
-                        Some(external_button(
-                            p.sync,
-                            !self.disconnected && (!p.pending || !p.rows.is_empty()),
-                        )),
+                        p.stream.is_none().then(|| {
+                            external_button(
+                                p.sync,
+                                !self.disconnected && (!p.pending || !p.rows.is_empty()),
+                            )
+                        }),
                     ))
                     .push(preview_content(p));
                 if p.confirm_close {
