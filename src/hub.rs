@@ -440,7 +440,9 @@ impl Hub {
                         }
                     }
                     // Trust, history, notes and groups belong to their original keys.
-                    let changed = old_id != new_id || previous.key_path != profile.key_path;
+                    let changed = old_id != new_id
+                        || previous.auth_method != profile.auth_method
+                        || previous.key_path != profile.key_path;
                     db.change(|data| {
                         if changed {
                             data.encrypted_passwords.remove(&old_id);
@@ -450,7 +452,9 @@ impl Hub {
                     })?;
                     if changed {
                         db.invalidate_password(&old_id);
-                        db.invalidate_password(&new_id);
+                        if old_id != new_id {
+                            db.invalidate_password(&new_id);
+                        }
                     }
                     json!({"type":"profiles","profiles":db.data.profiles,"edited":true,"savedPasswords":db.data.saved_passwords()})
                 };
@@ -461,16 +465,16 @@ impl Hub {
                 p.validate()?;
                 let key = p.id();
                 let mut db = self.storage.lock().unwrap();
-                let clear = op == "remove" || !p.key_path.is_empty();
+                let clear = op == "remove" || !p.uses_password();
                 db.change(|d| {
                     if clear {
                         d.encrypted_passwords.remove(&key);
                     }
-                    d.profiles.retain(|x| x.id() != p.id());
+                    d.profiles.retain(|x| x.id() != key);
                     if op == "profile" {
                         d.profiles.insert(0, p)
                     } else {
-                        d.commands.remove(&p.id());
+                        d.commands.remove(&key);
                     }
                 })?;
                 if clear {
@@ -655,9 +659,9 @@ mod tests {
     #[tokio::test]
     async fn profile_edits_keep_the_row_and_leave_private_data_at_its_original_keys() {
         let scratch = Scratch::new("edit");
-        let first = json!({"name":"共享","host":"one","port":22,"user":"u","keyPath":""});
+        let first = json!({"name":"共享","host":"one","port":22,"user":"u","keyPath":"","authMethod":"password"});
         let old = json!({"name":"旧名","host":"two","port":22,"user":"dev","keyPath":"id_old"});
-        let last = json!({"name":"末尾","host":"three","port":22,"user":"u","keyPath":""});
+        let last = json!({"name":"末尾","host":"three","port":22,"user":"u","keyPath":"","authMethod":"password"});
         let initial = json!({
             "profiles":[first,old,last], "options":{"keep":true},
             "hosts":{"[two]:22":"old-fingerprint","[four]:2200":"known-fingerprint"},
@@ -670,11 +674,12 @@ mod tests {
         let mut rename = old.clone();
         rename["name"] = json!("共享");
         rename["keyPath"] = json!("");
+        rename["authMethod"] = json!("password");
         let edit = |previous: &Value, next: &Value| json!({"op":"editProfile","previous":previous,"profile":next});
         let reply = send(edit(&old, &rename));
         assert_eq!(reply["profiles"], json!([first, rename, last]));
         let saved = fs::read(&scratch.0).unwrap();
-        let new = json!({"name":"新名","host":"four","port":2200,"user":"ops","keyPath":"id_new"});
+        let new = json!({"name":"新名","host":"four","port":2200,"user":"ops","keyPath":"id_new","authMethod":"privateKey"});
         let mut collision = first.clone();
         collision["host"] = json!("ONE");
         let mut invalid = new.clone();
@@ -740,6 +745,68 @@ mod tests {
                     .contains("test-envelope")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn switching_auth_methods_clears_saved_passwords_on_edit_and_replace() {
+        let scratch = Scratch::new("auth-method");
+        let account = "u@[one]:22";
+        let password = json!({"host":"one","port":22,"user":"u"});
+        for op in ["editProfile", "profile"] {
+            for method in ["agent", "interactive", "privateKey"] {
+                let initial = json!({"profiles":[password],"hosts":{"[one]:22":"fp"},
+                    "encrypted_passwords":{(account):"old-envelope"}});
+                fs::write(&scratch.0, initial.to_string()).unwrap();
+                let mut send = scratch.client();
+                let mut next = password.clone();
+                next["authMethod"] = json!(method);
+                if method == "privateKey" {
+                    next["keyPath"] = json!("id_ed25519");
+                }
+                let reply = send(json!({"op":op,"previous":password,"profile":next}));
+                assert_eq!(reply["profiles"][0]["authMethod"], method);
+                assert_eq!(reply["savedPasswords"], json!([]));
+                assert!(
+                    !fs::read_to_string(&scratch.0)
+                        .unwrap()
+                        .contains("old-envelope")
+                );
+                let back = send(json!({"op":op,"previous":next,"profile":password}));
+                assert_eq!(back["profiles"][0]["authMethod"], "password");
+                assert_eq!(back["savedPasswords"], json!([]));
+            }
+        }
+    }
+
+    #[test]
+    fn credentials_require_password_mode_in_both_request_and_saved_profile() {
+        use crate::{credentials::Credential, store::AuthMethod};
+        let scratch = Scratch::new("auth-storage");
+        let initial = json!({
+            "profiles":[
+                {"host":"one","port":22,"user":"u"},
+                {"host":"two","port":22,"user":"u","authMethod":"agent"}
+            ],
+            "hosts":{"[one]:22":"fp","[two]:22":"fp"},
+            "encrypted_passwords":{"u@[one]:22":"keep","u@[two]:22":"drop"}
+        });
+        fs::write(&scratch.0, initial.to_string()).unwrap();
+        let db = Arc::new(Mutex::new(Store::load(scratch.0.clone()).unwrap()));
+        assert_eq!(db.lock().unwrap().data.saved_passwords(), ["u@[one]:22"]);
+        assert!(!fs::read_to_string(&scratch.0).unwrap().contains("drop"));
+        let mut request = db.lock().unwrap().data.profiles[0].clone();
+        assert!(Credential::snapshot(&db, &request, "fp").is_some());
+        for method in [
+            AuthMethod::Interactive,
+            AuthMethod::Agent,
+            AuthMethod::PrivateKey,
+        ] {
+            request.auth_method = method;
+            assert!(Credential::snapshot(&db, &request, "fp").is_none());
+        }
+        request.host = "two".into();
+        request.auth_method = AuthMethod::Password;
+        assert!(Credential::snapshot(&db, &request, "fp").is_none());
     }
 
     #[tokio::test]

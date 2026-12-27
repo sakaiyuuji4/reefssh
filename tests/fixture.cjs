@@ -477,9 +477,32 @@ const keyFile = path.join(__dirname, '..', '.build', folder, 'dev.key');
 fs.writeFileSync(keyFile, testKey.private, { flag: 'wx', mode: 0o600 });
 const devKey = utils.parseKey(testKey.public);
 const requests = { light: 0, full: 0, sftp: 0 };
+
+// This account accepts only keyboard-interactive. Each round needs exactly
+// one response packet, even when the client asks its user one question at a time.
+function interactiveLogin(auth) {
+  const reject = () => auth.reject(['keyboard-interactive']);
+  if (auth.method !== 'keyboard-interactive') return reject();
+  const prompts = [
+    { prompt: 'Password: ', echo: false },
+    { prompt: '验证码: ', echo: true },
+  ];
+  auth.prompt(prompts, 'Loopback', 'Two factors', (answers) => {
+    if (answers instanceof Error) return; // The client canceled the prompt.
+    if (answers.length !== 2 || answers[0] !== 'local-test-42' || answers[1] !== '00127635')
+      return reject();
+    auth.prompt({ prompt: 'Confirmation code: ', echo: false }, (confirmation) => {
+      if (confirmation instanceof Error) return;
+      if (confirmation.length !== 1 || confirmation[0] !== 'fixture-confirm') return reject();
+      auth.accept();
+    });
+  });
+}
+
 function server(hostKey) {
   return new Server({ hostKeys: [hostKey] }, (client) => {
     client.on('authentication', (auth) => {
+      if (auth.username === 'mfa') return interactiveLogin(auth);
       if (auth.username === 'dev') {
         if (auth.method === 'password' && auth.password === 'local-test-42') return auth.accept();
         if (

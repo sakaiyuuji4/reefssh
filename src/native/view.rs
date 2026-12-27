@@ -1520,8 +1520,26 @@ impl App {
         let (title, action, content): (&str, &str, El<'a>) = match p {
             Prompt::Login => {
                 let edit = l.previous.is_some();
+                let choice = |method, label: &'static str| {
+                    let selected = l.auth_method == method;
+                    button(container(text(label).size(13)).center_x(Fill))
+                        .width(Fill)
+                        .padding([7, 0])
+                        .on_press(Msg::Auth(method))
+                        .style(move |theme, status| {
+                            if selected {
+                                primary_style(theme, status)
+                            } else {
+                                panel_style(status, Color::TRANSPARENT, INK)
+                            }
+                        })
+                };
                 let mut fields = column![
-                    field(tr("连接名称", "Connection name"), &l.name, Field::Name),
+                    row![
+                        field(tr("连接名称", "Connection name"), &l.name, Field::Name),
+                        field(tr("用户名", "Username"), &l.user, Field::User)
+                    ]
+                    .spacing(12),
                     row![
                         column![
                             text(tr("主机地址", "Host")).size(13).color(DIM),
@@ -1537,15 +1555,25 @@ impl App {
                         container(field(tr("端口", "Port"), &l.port, Field::Port)).width(100)
                     ]
                     .spacing(12),
-                    row![
-                        field(tr("用户名", "Username"), &l.user, Field::User),
-                        check(tr("使用私钥", "Use private key"), l.use_key, Toggle::Key)
+                    column![
+                        text(tr("认证方式", "Authentication")).size(13).color(DIM),
+                        container(
+                            row![
+                                choice(AuthMethod::Password, tr("密码", "Password")),
+                                choice(AuthMethod::PrivateKey, tr("私钥", "Private key")),
+                                choice(AuthMethod::Agent, "SSH Agent"),
+                                choice(AuthMethod::Interactive, tr("交互式", "Interactive")),
+                            ]
+                            .spacing(2)
+                        )
+                        .width(Fill)
+                        .padding(3)
+                        .style(|_| bg(BAR).border(edge(LINE, 6.)))
                     ]
-                    .align_y(Alignment::Center)
-                    .spacing(18)
+                    .spacing(5)
                 ]
                 .spacing(13);
-                if l.use_key {
+                if l.auth_method == AuthMethod::PrivateKey {
                     fields = fields.push(
                         row![
                             field(
@@ -1559,19 +1587,44 @@ impl App {
                         .spacing(8),
                     );
                 }
+                match l.auth_method {
+                    AuthMethod::Agent => {
+                        fields = fields.push(
+                            text(tr(
+                                "使用本机 SSH Agent 已加载的密钥",
+                                "Use a key loaded in the local SSH agent.",
+                            ))
+                            .size(13)
+                            .color(DIM),
+                        )
+                    }
+                    AuthMethod::Interactive => {
+                        fields = fields.push(
+                            text(tr(
+                                "按服务器提示输入密码或验证码",
+                                "Enter your password or code when prompted by the server.",
+                            ))
+                            .size(13)
+                            .color(DIM),
+                        )
+                    }
+                    AuthMethod::PrivateKey if !edit => {
+                        fields =
+                            fields.push(secret(tr("私钥口令（可选）", "Passphrase (optional)")))
+                    }
+                    AuthMethod::Password if !edit => {
+                        fields = fields.push(secret(tr("密码", "Password")))
+                    }
+                    _ => {}
+                }
                 if !edit {
-                    fields = fields.push(secret(if l.use_key {
-                        tr("私钥口令（可选）", "Passphrase (optional)")
-                    } else {
-                        tr("密码", "Password")
-                    }));
                     let mut checks = row![check(
                         tr("保存连接", "Save connection"),
                         l.save,
                         Toggle::Save
                     )]
                     .spacing(22);
-                    if !l.use_key {
+                    if l.auth_method == AuthMethod::Password {
                         checks = checks.push(check(
                             tr("加密保存密码", "Save encrypted password"),
                             l.remember,
@@ -1764,6 +1817,7 @@ impl App {
             }
             Prompt::Password(id, reason) => {
                 let profile = &self.sessions[id].profile;
+                let challenge = profile.auth_method == AuthMethod::Interactive;
                 let mut content = column![
                     text(format!(
                         "{}@{}:{}",
@@ -1773,14 +1827,16 @@ impl App {
                 ]
                 .spacing(13);
                 if !reason.is_empty() {
-                    content = content.push(text(reason).color(ERROR));
+                    content = content.push(text(reason).color(if challenge { INK } else { ERROR }));
                 }
-                content = content.push(secret(if profile.key_path.is_empty() {
+                content = content.push(secret(if challenge {
+                    tr("应答", "Response")
+                } else if profile.uses_password() {
                     tr("密码", "Password")
                 } else {
                     tr("私钥口令", "Key passphrase")
                 }));
-                if profile.key_path.is_empty() {
+                if profile.uses_password() {
                     content = content.push(check(
                         tr("加密保存密码", "Save encrypted password"),
                         l.remember,
@@ -1788,8 +1844,16 @@ impl App {
                     ));
                 }
                 (
-                    tr("登录服务器", "Sign in to server"),
-                    tr("连接", "Connect"),
+                    if challenge {
+                        tr("交互式认证", "Keyboard-interactive authentication")
+                    } else {
+                        tr("登录服务器", "Sign in to server")
+                    },
+                    if challenge {
+                        tr("继续", "Continue")
+                    } else {
+                        tr("连接", "Connect")
+                    },
                     content.into(),
                 )
             }

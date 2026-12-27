@@ -14,7 +14,7 @@ use crate::{
     connection::{Emit, Storage},
     hub::Hub,
     i18n::{Language, english, tr},
-    store::Profile,
+    store::{AuthMethod, Profile},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use iced::{
@@ -209,7 +209,7 @@ struct Login {
     port: String,
     user: String,
     key_path: String,
-    use_key: bool,
+    auth_method: AuthMethod,
     save: bool,
     remember: bool,
     secret: Zeroizing<String>,
@@ -269,7 +269,6 @@ enum Field {
 }
 #[derive(Clone, Copy)]
 enum Toggle {
-    Key,
     Save,
     Remember,
     Keep,
@@ -303,6 +302,7 @@ enum Msg {
     Prefs,
     Field(Field, String),
     Switch(Toggle, bool),
+    Auth(AuthMethod),
     SetLanguage(Language),
     Browse(&'static str),
     Cancel,
@@ -727,8 +727,11 @@ impl App {
             self.term_focus = false;
             match p {
                 Prompt::Login => self.focus("host"),
-                Prompt::Password(..) => {
-                    self.login = Login::default();
+                Prompt::Password(id, _) => {
+                    self.login = Login {
+                        auth_method: self.sessions[&id].profile.auth_method,
+                        ..Default::default()
+                    };
                     self.focus("secret")
                 }
                 _ => self.focus("dismiss-focus"),
@@ -776,16 +779,14 @@ impl App {
                 .parse()
                 .map_err(|_| tr("端口应为 1 到 65535", "Port must be between 1 and 65535"))?,
             name: l.name.trim().to_owned(),
-            key_path: if l.use_key {
+            auth_method: l.auth_method,
+            key_path: if l.auth_method == AuthMethod::PrivateKey {
                 l.key_path.trim().to_owned()
             } else {
                 String::new()
             },
         };
         p.validate().map_err(|e| e.to_string())?;
-        if l.use_key && p.key_path.is_empty() {
-            return Err(tr("请选择私钥文件", "Select a private key file").into());
-        }
         Ok(p)
     }
     fn submit(&mut self) {
@@ -800,7 +801,7 @@ impl App {
                         return;
                     }
                 };
-                let form = std::mem::take(&mut self.login);
+                let mut form = std::mem::take(&mut self.login);
                 if let Some(old) = form.previous {
                     self.send(
                         0,
@@ -812,9 +813,9 @@ impl App {
                     }
                     self.open(
                         profile,
-                        form.secret.to_string(),
+                        std::mem::take(&mut *form.secret),
                         false,
-                        !form.use_key && form.remember && form.save,
+                        form.auth_method == AuthMethod::Password && form.remember && form.save,
                     );
                 }
             }
@@ -849,12 +850,12 @@ impl App {
             Prompt::Remove(profile) => self.send(0, json!({"op":"remove","profile":profile})),
             Prompt::Trust(id, _) => self.send(id, json!({"op":"trust","accept":true})),
             Prompt::Password(id, _) => {
-                let remember = self.login.remember;
                 if let Some(s) = self.sessions.get(&id) {
+                    let remember = s.profile.uses_password() && self.login.remember;
                     if remember && !self.profiles.contains(&s.profile) {
                         self.send(0, json!({"op":"profile","profile":s.profile}));
                     }
-                    let mut cmd = json!({"op":"provideSecret","rememberPassword":remember&&s.profile.key_path.is_empty()});
+                    let mut cmd = json!({"op":"provideSecret","rememberPassword":remember});
                     cmd["password"] = Value::String(std::mem::take(&mut *self.login.secret));
                     self.send(id, cmd);
                 }
@@ -1164,7 +1165,7 @@ impl App {
                     .next()
                     .unwrap_or_default()
                     .chars()
-                    .take(160)
+                    .take(272)
                     .collect(),
             )),
             "paste" if id == self.active && self.prompt.is_none() && self.panel.is_none() => {
@@ -1459,14 +1460,11 @@ impl App {
                     | Msg::Cancel
                     | Msg::Submit
                     | Msg::Field(..)
+                    | Msg::Auth(_)
                     | Msg::SetLanguage(_)
                     | Msg::Browse(..)
                     | Msg::Switch(
-                        Toggle::Key
-                            | Toggle::Save
-                            | Toggle::Keep
-                            | Toggle::Remember
-                            | Toggle::Blink,
+                        Toggle::Save | Toggle::Keep | Toggle::Remember | Toggle::Blink,
                         _
                     )
             )
@@ -1522,7 +1520,7 @@ impl App {
                         host: p.host.clone(),
                         port: p.port.to_string(),
                         user: p.user.clone(),
-                        use_key: !p.key_path.is_empty(),
+                        auth_method: p.auth_method,
                         key_path: p.key_path.clone(),
                         previous: Some(p),
                         ..Default::default()
@@ -1580,12 +1578,15 @@ impl App {
                     Field::Retries => self.settings.retries = v,
                 }
             }
-            Msg::Switch(t, b) => match t {
-                Toggle::Key => {
-                    self.login.use_key = b;
+            Msg::Auth(method) => {
+                if matches!(self.prompt, Some(Prompt::Login)) && method != self.login.auth_method {
+                    self.login.auth_method = method;
                     self.login.secret = Zeroizing::default();
                     self.login.remember = false;
+                    self.error.clear();
                 }
+            }
+            Msg::Switch(t, b) => match t {
                 Toggle::Save => {
                     self.login.save = b;
                     if !b {
@@ -1593,8 +1594,8 @@ impl App {
                     }
                 }
                 Toggle::Remember => {
-                    self.login.remember = b;
-                    if b {
+                    self.login.remember = b && self.login.auth_method == AuthMethod::Password;
+                    if self.login.remember {
                         self.login.save = true;
                     }
                 }

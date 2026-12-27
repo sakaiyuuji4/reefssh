@@ -38,12 +38,23 @@ Both installers let you open ReefSSH when installation finishes. Neither has a v
 
 1. Choose **New SSH connection** on the welcome screen. If you already have saved servers, choose **New connection** to the right of **Linux servers** on the Quick connect page. Installers include no test servers, profiles, credentials, or plugins.
 2. Enter a name, host or IP address, SSH port (default `22`), and Linux username. Omit protocol prefixes.
-3. Choose password or private key authentication. Select **Save connection** to keep the profile. To reuse your password, select **Save encrypted password** here or at the next password prompt. ReefSSH stores a password only after a successful login. It never saves private key contents or passphrases.
+3. Choose **Password**, **Private key**, **SSH Agent** or **Interactive**. Select **Save connection** to keep the profile and authentication method. To remember a password after a successful login, select **Save encrypted password**.
 4. Verify the server fingerprint through a trusted channel before accepting it. If the key changes, ReefSSH shows both fingerprints so you can investigate.
 5. Click a server to connect in the current **Quick connect** tab. Right-click to edit or remove the profile. The folder button opens **Server list**. Use **+** to open a new tab and keep the current session.
 6. Closing an idle tab disconnects immediately. ReefSSH asks for confirmation if it detects a foreground program or active transfer. Custom shell prompts and limited process visibility can affect detection. Drag a divider to resize a pane.
 
 **Server tabs in the [source build](#build-from-source)** · Right-click a tab and choose **Duplicate tab** to open a separate SSH session on the same server. **Disconnect** keeps the tab and its terminal output. **Connect** becomes available after disconnection. **Close other tabs** keeps the tab you right-clicked. **Close all tabs** returns to Quick connect without quitting ReefSSH.
+
+### Authentication
+
+Right-click a server and choose **Edit** to change how it connects. Existing profiles keep their original password or private key setting.
+
+| Method | What to use |
+| --- | --- |
+| Password | Your SSH account password. Only this method offers encrypted password storage. |
+| Private key | A local key file and its passphrase if required. Only the file path is saved. |
+| SSH Agent | A key already loaded in the Windows OpenSSH Authentication Agent or the agent at `SSH_AUTH_SOCK` on macOS. ReefSSH tries up to five identities in agent order without forwarding the agent. |
+| Interactive | Choose this for servers that use SSH keyboard-interactive prompts for passwords or one-time codes. Responses are masked and never saved. |
 
 ### Saved passwords
 
@@ -167,7 +178,7 @@ Keep the entire data folder private. A single instance holds the configuration l
 - Notes and groups are plain text. History is session-only by default. Opt in to save up to 200 command-bar entries per connection, or start a command with a space to skip local history. Disabling persistent history clears its saved entries. The client skips common credentials in curl, MySQL, and authenticated URLs, but filters can miss secrets. Keep credentials out of saved commands.
 - History writes are batched. On macOS, the app restricts configuration and new download temporary files to the current account.
 - ReefSSH requests process arguments only when the command-line column is visible or **Process Manager** is open. Access depends on server permissions. The limits are about 4 KiB per command line and 3 MiB per sample. Some common secrets are masked, but others can remain visible.
-- Authentication supports passwords and private keys. Jump hosts and interactive MFA are not yet supported.
+- Jump hosts and authentication chains that require a public key followed by keyboard-interactive prompts are not supported.
 
 ## Build from source
 

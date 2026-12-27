@@ -83,6 +83,9 @@ pub(crate) struct Credential {
 
 impl Credential {
     pub fn snapshot(storage: &Storage, p: &Profile, fingerprint: &str) -> Option<Self> {
+        if !p.uses_password() {
+            return None;
+        }
         let db = storage.lock().unwrap();
         let account = p.id();
         let record = Self {
@@ -96,7 +99,7 @@ impl Credential {
             endpoint: p.endpoint(),
             fingerprint: fingerprint.to_owned(),
         };
-        (p.key_path.is_empty() && record.current(&db)).then_some(record)
+        record.current(&db).then_some(record)
     }
 
     fn current(&self, db: &Store) -> bool {
@@ -111,7 +114,7 @@ impl Credential {
                 .data
                 .profiles
                 .iter()
-                .any(|p| p.key_path.is_empty() && p.id() == self.account)
+                .any(|p| p.uses_password() && p.id() == self.account)
     }
 
     fn scope(&self) -> Vec<u8> {
@@ -126,6 +129,9 @@ impl Credential {
         let Some(blob) = self.previous.clone() else {
             return Ok(None);
         };
+        if !self.current(&storage.lock().unwrap()) {
+            return Ok(None);
+        }
         let scope = self.scope();
         let value = tokio::task::spawn_blocking(move || platform::unseal(&scope, &blob)).await??;
         Ok(self.current(&storage.lock().unwrap()).then_some(value))

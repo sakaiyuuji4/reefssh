@@ -4,21 +4,69 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum AuthMethod {
+    #[default]
+    Password,
+    PrivateKey,
+    Agent,
+    Interactive,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "StoredProfile")]
 pub struct Profile {
-    #[serde(default)]
     pub name: String,
     pub host: String,
     pub port: u16,
     pub user: String,
-    #[serde(default)]
+    pub auth_method: AuthMethod,
     pub key_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredProfile {
+    #[serde(default)]
+    name: String,
+    host: String,
+    port: u16,
+    user: String,
+    #[serde(default)]
+    key_path: String,
+    #[serde(default, deserialize_with = "explicit_auth_method")]
+    auth_method: Option<AuthMethod>,
+}
+
+// Only a missing field identifies a legacy profile. Reject null and unknown methods.
+fn explicit_auth_method<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<AuthMethod>, D::Error> {
+    AuthMethod::deserialize(deserializer).map(Some)
+}
+
+impl From<StoredProfile> for Profile {
+    fn from(p: StoredProfile) -> Self {
+        let auth_method = p.auth_method.unwrap_or(if p.key_path.is_empty() {
+            AuthMethod::Password
+        } else {
+            AuthMethod::PrivateKey
+        });
+        Self {
+            name: p.name,
+            host: p.host,
+            port: p.port,
+            user: p.user,
+            auth_method,
+            key_path: p.key_path,
+        }
+    }
 }
 
 impl Profile {
@@ -28,12 +76,29 @@ impl Profile {
     pub fn id(&self) -> String {
         format!("{}@{}", self.user, self.endpoint())
     }
+    pub fn uses_password(&self) -> bool {
+        self.auth_method == AuthMethod::Password && self.key_path.is_empty()
+    }
     pub fn validate(&self) -> Result<()> {
         Self::validate_account(&self.user, &self.host, self.port)?;
         ensure!(
             self.name.len() <= 256 && self.key_path.len() <= 4096,
             tr("名称或路径过长", "Name or path too long")
         );
+        if self.auth_method == AuthMethod::PrivateKey {
+            ensure!(
+                !self.key_path.trim().is_empty() && !self.key_path.contains('\0'),
+                tr("请选择 SSH 私钥文件", "Select an SSH private key file")
+            );
+        } else {
+            ensure!(
+                self.key_path.is_empty(),
+                tr(
+                    "当前认证方式不使用私钥文件",
+                    "This method does not use a private key file"
+                )
+            );
+        }
         Ok(())
     }
     fn validate_account(user: &str, host: &str, port: u16) -> Result<()> {
@@ -365,6 +430,18 @@ impl Store {
             Err(e) => return Err(e.into()),
         };
         let mut removed = false;
+        if !data.encrypted_passwords.is_empty() {
+            let accounts: BTreeSet<_> = data
+                .profiles
+                .iter()
+                .filter(|p| p.uses_password())
+                .map(Profile::id)
+                .collect();
+            let before = data.encrypted_passwords.len();
+            data.encrypted_passwords
+                .retain(|id, _| accounts.contains(id));
+            removed = before != data.encrypted_passwords.len();
+        }
         let keep = data.options["keep"] == true;
         data.commands.retain(|_, history| {
             let old = history.len();
@@ -542,6 +619,38 @@ mod tests {
             json!(["unrelated", 1, 7, 3]),
         ] {
             assert!(validate_note_key(&bad.to_string()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn profile_auth_method_migrates_legacy_keys_and_preserves_identity() {
+        let mut raw = json!({"host":"Test.local","user":"dev","port":22});
+        let legacy: Profile = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(legacy.auth_method, AuthMethod::Password);
+        raw["keyPath"] = json!("id_ed25519");
+        let keyed: Profile = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(keyed.auth_method, AuthMethod::PrivateKey);
+        for (name, method, key) in [
+            ("password", AuthMethod::Password, ""),
+            ("privateKey", AuthMethod::PrivateKey, "id_ed25519"),
+            ("agent", AuthMethod::Agent, ""),
+            ("interactive", AuthMethod::Interactive, ""),
+        ] {
+            raw["authMethod"] = json!(name);
+            raw["keyPath"] = json!(key);
+            let profile: Profile = serde_json::from_value(raw.clone()).unwrap();
+            profile.validate().unwrap();
+            assert_eq!(profile.id(), legacy.id());
+            assert_eq!(profile.auth_method, method);
+            assert_eq!(json!(profile)["authMethod"], name);
+            raw["keyPath"] = json!(if key.is_empty() { "id_rsa" } else { " " });
+            let invalid: Profile = serde_json::from_value(raw.clone()).unwrap();
+            assert!(invalid.validate().is_err());
+            assert!(!invalid.uses_password());
+        }
+        for invalid in [json!("unknown"), json!(null)] {
+            raw["authMethod"] = invalid;
+            assert!(serde_json::from_value::<Profile>(raw.clone()).is_err());
         }
     }
 

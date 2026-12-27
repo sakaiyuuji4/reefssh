@@ -35,6 +35,7 @@ async fn only_the_verified_profile_can_reuse_a_password_after_restart() {
         port: 22,
         user: "demo".into(),
         name: "Work".into(),
+        auth_method: crate::store::AuthMethod::Password,
         key_path: String::new(),
     };
     let emit: Emit = Arc::new(|_| {});

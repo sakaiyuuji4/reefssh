@@ -345,6 +345,78 @@ async fn password_and_ed25519_login() {
 
 #[tokio::test]
 #[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn interactive_login_prompts_after_trust_and_never_reuses_answers() {
+    const OTP: &str = "00127635";
+    const CONFIRM: &str = "fixture-confirm";
+    const WRONG: &str = "fixture-invalid-code";
+
+    async fn answer(h: &mut Harness, question: &str, secret: &str) {
+        let prompt = h.event("needSecret").await;
+        assert!(prompt["reason"].as_str().unwrap().contains(question));
+        assert_ne!(prompt["echo"], true);
+        // Even a stale "remember" flag must not persist an interactive reply.
+        h.send(json!({"op":"provideSecret","password":secret,"rememberPassword":true}));
+    }
+
+    let events = Arc::new(Mutex::new(String::new()));
+    let log = events.clone();
+    let mut h = Harness::with_observer(move |msg| {
+        log.lock().unwrap().push_str(&msg.to_string());
+    })
+    .await;
+    let profile = json!({
+        "host":"127.0.0.1","port":h.server.port,"user":"mfa","authMethod":"interactive"
+    });
+    h.send(json!({"op":"profile","profile":profile}));
+    let saved = timeout(WAIT, h.rx.recv()).await.unwrap().unwrap();
+    assert_eq!(saved["type"], "profiles");
+    let profile = &saved["profiles"][0];
+    assert_eq!(profile["authMethod"], "interactive");
+    let start = |h: &mut Harness, quick: bool| {
+        if h.id != 0 {
+            h.send(json!({"op":"close"}));
+            h.pending.clear();
+        }
+        h.id += 1;
+        h.send(json!({"op":"connect","profile":profile,"quick":quick,"password":""}));
+    };
+
+    start(&mut h, false);
+    let key = h.event("hostKey").await;
+    assert_eq!(key["fingerprint"], h.server.fingerprint);
+    h.send(json!({"op":"trust","accept":true}));
+    answer(&mut h, "Password", PASSWORD).await;
+    answer(&mut h, "验证码", OTP).await;
+    answer(&mut h, "Confirmation code", CONFIRM).await;
+    h.event("ready").await;
+    h.shell("echo interactive", "interactive").await;
+
+    start(&mut h, true);
+    answer(&mut h, "Password", PASSWORD).await;
+    answer(&mut h, "验证码", WRONG).await;
+    h.event("closed").await;
+
+    start(&mut h, true);
+    answer(&mut h, "Password", PASSWORD).await;
+    h.event("needSecret").await;
+    start(&mut h, true); // Cancel mid-round and reconnect with a fresh challenge.
+    answer(&mut h, "Password", PASSWORD).await;
+    answer(&mut h, "验证码", OTP).await;
+    answer(&mut h, "Confirmation code", CONFIRM).await;
+    h.event("ready").await;
+    h.send(json!({"op":"close"}));
+
+    let config = fs::read_to_string(h.scratch.0.join("connections.json")).unwrap();
+    let db: Value = serde_json::from_str(&config).unwrap();
+    assert!(db.get("encrypted_passwords").is_none());
+    let events = events.lock().unwrap();
+    for secret in [PASSWORD, OTP, CONFIRM, WRONG] {
+        assert!(!config.contains(secret) && !events.contains(secret));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
 async fn pty_resize_and_monitoring() {
     let mut h = Harness::new().await;
     h.connect(PASSWORD, false);

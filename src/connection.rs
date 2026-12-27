@@ -3,7 +3,7 @@ use crate::{
     components,
     credentials::Credential,
     files, metrics,
-    store::{Profile, Store},
+    store::{AuthMethod, Profile, Store},
     transfer,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -25,6 +25,9 @@ use tokio::{
     time::{self, timeout},
 };
 use zeroize::Zeroizing;
+
+mod agent;
+mod interactive;
 
 pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 pub type Storage = Arc<Mutex<Store>>;
@@ -179,8 +182,9 @@ impl Connection {
         let (tools, requests) = mpsc::channel(2);
         let (foreground, checks) = mpsc::channel(1);
         let (trust, check) = oneshot::channel();
-        let prompt = (cmd["quick"] == true).then(SecretPrompt::default);
-        let password = if prompt.is_some() {
+        let prompt = (cmd["quick"] == true || p.auth_method == AuthMethod::Interactive)
+            .then(SecretPrompt::default);
+        let password = if prompt.is_some() || p.auth_method == AuthMethod::Agent {
             Zeroizing::new(String::new())
         } else {
             password
@@ -215,7 +219,7 @@ impl Connection {
             server,
         };
         let size = dimensions(cmd);
-        let remember = cmd["rememberPassword"] == true && p.key_path.is_empty();
+        let remember = cmd["rememberPassword"] == true && p.uses_password();
         let task = rt.spawn(async move {
             let msg = match worker.start(p, (password, remember), size).await {
                 Ok(()) => tr("会话已结束", "Session ended").to_owned(),
@@ -447,142 +451,157 @@ impl Worker {
         let fingerprint = verified
             .get()
             .context(tr("未确认主机指纹", "Host key fingerprint not verified"))?;
-        let auth = if p.key_path.is_empty() {
-            // No password is decrypted before check_server_key has verified this host.
-            let mut from_store = false;
-            let saved = Credential::snapshot(&storage, &p, fingerprint);
-            let (mut password, mut remember) = match &prompt {
-                Some(prompt) => {
-                    let loaded = match &saved {
-                        Some(record) => record.load(&storage).await,
-                        None => Ok(None),
-                    };
-                    match loaded {
-                        Ok(Some(password)) => {
-                            from_store = true;
-                            (password, false)
-                        }
-                        Ok(None) => ask_secret(prompt, &emit, "").await?,
-                        Err(_) => {
-                            ask_secret(
-                                prompt,
-                                &emit,
-                                tr(
-                                    "无法读取已保存的密码，请重新输入",
-                                    "Could not read the saved password. Enter it again.",
-                                ),
-                            )
-                            .await?
+        match p.auth_method {
+            AuthMethod::Agent => agent::authenticate(&mut session, &p.user).await?,
+            AuthMethod::Interactive => {
+                let prompt = prompt
+                    .as_ref()
+                    .context(tr("登录已取消", "Login canceled"))?;
+                interactive::authenticate(&mut session, &p.user, prompt, &emit).await?;
+            }
+            AuthMethod::Password => {
+                // No password is decrypted before check_server_key has verified this host.
+                let mut from_store = false;
+                let saved = Credential::snapshot(&storage, &p, fingerprint);
+                let (mut password, mut remember) = match &prompt {
+                    Some(prompt) => {
+                        let loaded = match &saved {
+                            Some(record) => record.load(&storage).await,
+                            None => Ok(None),
+                        };
+                        match loaded {
+                            Ok(Some(password)) => {
+                                from_store = true;
+                                (password, false)
+                            }
+                            Ok(None) => ask_secret(prompt, &emit, "").await?,
+                            Err(_) => {
+                                ask_secret(
+                                    prompt,
+                                    &emit,
+                                    tr(
+                                        "无法读取已保存的密码，请重新输入",
+                                        "Could not read the saved password. Enter it again.",
+                                    ),
+                                )
+                                .await?
+                            }
                         }
                     }
+                    None => (secret, remember),
+                };
+                loop {
+                    let save_to = remember
+                        .then(|| Credential::snapshot(&storage, &p, fingerprint))
+                        .flatten();
+                    let auth = timeout(
+                        WAIT,
+                        session.authenticate_password(&p.user, password.as_str()),
+                    )
+                    .await
+                    .context(tr("登录超时", "Login timed out"))??;
+                    if auth.success() {
+                        if remember {
+                            let result = match save_to {
+                                Some(record) => record.save(&storage, &emit, password).await,
+                                None => {
+                                    Err(anyhow::anyhow!(tr("连接未保存", "Connection not saved")))
+                                }
+                            };
+                            if result.is_err() {
+                                emit(
+                                    json!({"type":"notice","text":tr("已登录，但未能加密保存密码", "Connected, but the password could not be stored securely")}),
+                                );
+                            }
+                        }
+                        break;
+                    }
+                    if !from_store {
+                        bail!(tr(
+                            "密码登录失败，请检查账号、密码和服务器认证设置",
+                            "Password authentication failed. Check your username, password and server settings."
+                        ));
+                    }
+                    // Do not keep retrying a rejected credential. Network errors above
+                    // leave the saved record untouched.
+                    drop(password);
+                    from_store = false;
+                    if let Some(record) = &saved {
+                        record.rejected(&storage, &emit)?;
+                    }
+                    (password, remember) = ask_secret(
+                        prompt
+                            .as_ref()
+                            .context(tr("请重新连接", "Please reconnect"))?,
+                        &emit,
+                        tr(
+                            "已保存的密码未通过验证，请重新输入",
+                            "The server rejected the saved password. Enter it again.",
+                        ),
+                    )
+                    .await?;
                 }
-                None => (secret, remember),
-            };
-            loop {
-                let save_to = remember
-                    .then(|| Credential::snapshot(&storage, &p, fingerprint))
+            }
+            AuthMethod::PrivateKey => {
+                let path = p.key_path.clone();
+                let quick = prompt.is_some();
+                let first = tokio::task::spawn_blocking(move || {
+                    let result =
+                        load_secret_key(&path, (!secret.is_empty()).then_some(secret.as_str()));
+                    // russh 0.67 may return a DER error for an encrypted PKCS#8
+                    // without a passphrase. Only its explicit PEM header qualifies.
+                    if quick
+                        && result.is_err()
+                        && std::fs::read_to_string(&path)
+                            .map(Zeroizing::new)
+                            .is_ok_and(|pem| {
+                                pem.lines().next() == Some("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+                                    && pem
+                                        .trim_end()
+                                        .ends_with("-----END ENCRYPTED PRIVATE KEY-----")
+                            })
+                    {
+                        return Err(russh::keys::Error::KeyIsEncrypted);
+                    }
+                    result
+                })
+                .await?;
+                let key = if let (Some(prompt), Err(russh::keys::Error::KeyIsEncrypted)) =
+                    (&prompt, &first)
+                {
+                    let (phrase, _) = ask_secret(prompt, &emit, "").await?;
+                    tokio::task::spawn_blocking(move || {
+                        load_secret_key(p.key_path, Some(phrase.as_str()))
+                    })
+                    .await?
+                } else {
+                    first
+                }
+                .context(tr(
+                    "读取私钥失败，请检查文件与口令",
+                    "Could not read the private key. Check the file and passphrase.",
+                ))?;
+                let hash = timeout(WAIT, session.best_supported_rsa_hash())
+                    .await??
                     .flatten();
                 let auth = timeout(
                     WAIT,
-                    session.authenticate_password(&p.user, password.as_str()),
-                )
-                .await
-                .context(tr("登录超时", "Login timed out"))??;
-                if auth.success() {
-                    if remember {
-                        let result = match save_to {
-                            Some(record) => record.save(&storage, &emit, password).await,
-                            None => Err(anyhow::anyhow!(tr("连接未保存", "Connection not saved"))),
-                        };
-                        if result.is_err() {
-                            emit(
-                                json!({"type":"notice","text":tr("已登录，但未能加密保存密码", "Connected, but the password could not be stored securely")}),
-                            );
-                        }
-                    }
-                    break auth;
-                }
-                if !from_store {
-                    break auth;
-                }
-                // Do not keep retrying a rejected credential. Network errors above
-                // leave the saved record untouched.
-                drop(password);
-                from_store = false;
-                if let Some(record) = &saved {
-                    record.rejected(&storage, &emit)?;
-                }
-                (password, remember) = ask_secret(
-                    prompt
-                        .as_ref()
-                        .context(tr("请重新连接", "Please reconnect"))?,
-                    &emit,
-                    tr(
-                        "已保存的密码未通过验证，请重新输入",
-                        "The server rejected the saved password. Enter it again.",
+                    session.authenticate_publickey(
+                        &p.user,
+                        PrivateKeyWithHashAlg::new(Arc::new(key), hash),
                     ),
                 )
-                .await?;
+                .await
+                .context(tr("私钥登录超时", "Private key authentication timed out"))??;
+                ensure!(
+                    auth.success(),
+                    tr(
+                        "私钥登录失败，请检查账号、私钥和服务器认证设置",
+                        "Private key authentication failed. Check your username, key and server settings."
+                    )
+                );
             }
-        } else {
-            let path = p.key_path.clone();
-            let quick = prompt.is_some();
-            let first = tokio::task::spawn_blocking(move || {
-                let result =
-                    load_secret_key(&path, (!secret.is_empty()).then_some(secret.as_str()));
-                // russh 0.67 may return a DER error for an encrypted PKCS#8
-                // without a passphrase. Only its explicit PEM header qualifies.
-                if quick
-                    && result.is_err()
-                    && std::fs::read_to_string(&path)
-                        .map(Zeroizing::new)
-                        .is_ok_and(|pem| {
-                            pem.lines().next() == Some("-----BEGIN ENCRYPTED PRIVATE KEY-----")
-                                && pem
-                                    .trim_end()
-                                    .ends_with("-----END ENCRYPTED PRIVATE KEY-----")
-                        })
-                {
-                    return Err(russh::keys::Error::KeyIsEncrypted);
-                }
-                result
-            })
-            .await?;
-            let key = if let (Some(prompt), Err(russh::keys::Error::KeyIsEncrypted)) =
-                (&prompt, &first)
-            {
-                let (phrase, _) = ask_secret(prompt, &emit, "").await?;
-                tokio::task::spawn_blocking(move || {
-                    load_secret_key(p.key_path, Some(phrase.as_str()))
-                })
-                .await?
-            } else {
-                first
-            }
-            .context(tr(
-                "读取私钥失败，请检查文件与口令",
-                "Could not read the private key. Check the file and passphrase.",
-            ))?;
-            let hash = timeout(WAIT, session.best_supported_rsa_hash())
-                .await??
-                .flatten();
-            timeout(
-                WAIT,
-                session.authenticate_publickey(
-                    &p.user,
-                    PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-                ),
-            )
-            .await
-            .context(tr("私钥登录超时", "Private key authentication timed out"))??
-        };
-        ensure!(
-            auth.success(),
-            tr(
-                "登录失败，请核对用户名、密码或私钥及服务器的登录方式",
-                "Login failed. Check your username, password or private key and the authentication methods allowed by the server."
-            )
-        );
+        }
         let session = Arc::new(session);
         let task_dir = transfer::directory(&transfers_root, &account, fingerprint);
         let mut shell = timeout(WAIT, session.channel_open_session())
