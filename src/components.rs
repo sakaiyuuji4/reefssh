@@ -185,6 +185,47 @@ struct Catalog {
 #[derive(Clone, Default)]
 pub struct Registry(Arc<Mutex<Catalog>>);
 
+// Digest of the external API 2 collection at 4d23dc7. No plugin code is
+// embedded. Unknown or edited collections still need explicit approval.
+const COMPANION_SHA256: &str = "9fba54fcbcce8f7db2cb41ffc1b1ec722d479d68612195fdbf5390491efe489d";
+
+fn companion_directory(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    if dir.ends_with("Contents/MacOS")
+        && let Some(bundle) = dir.parent().and_then(Path::parent)
+        && bundle.extension().is_some_and(|ext| ext == "app")
+    {
+        return Some(bundle.parent()?.join("plugins"));
+    }
+    Some(dir.join("plugins"))
+}
+
+fn companion_source(path: PathBuf) -> Result<Option<Source>> {
+    let attr = match path.symlink_metadata() {
+        Ok(attr) => attr,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(windows)]
+    let linked = {
+        use std::os::windows::fs::MetadataExt;
+        attr.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let linked = attr.is_symlink();
+    ensure!(
+        attr.is_dir() && !linked,
+        tr(
+            "自动加载需要独立的 plugins 文件夹",
+            "Automatic loading requires a regular plugins folder"
+        )
+    );
+    Ok(Some(Source {
+        path,
+        sha256: COMPANION_SHA256.to_owned(),
+    }))
+}
+
 fn read(dir: &Path, name: &str, hash: &mut Sha256) -> Result<String> {
     let path = dir.join(name);
     let attr = path
@@ -306,8 +347,30 @@ fn scan(path: &Path) -> Result<Catalog> {
 
 impl Registry {
     pub fn restore(&self, storage: &Storage, emit: &Emit) -> Result<()> {
-        let source = storage.lock().unwrap().data.plugin_source.clone();
-        if let Some(source) = source {
+        self.restore_from(storage, emit, &std::env::current_exe()?)
+    }
+    pub(crate) fn restore_from(&self, storage: &Storage, emit: &Emit, exe: &Path) -> Result<()> {
+        let (manual, disabled) = {
+            let db = storage.lock().unwrap();
+            (
+                db.data.plugin_source.clone(),
+                db.data.plugin_autoload_disabled,
+            )
+        };
+        let source = match manual {
+            Some(source) => source,
+            None if disabled => return Ok(()),
+            None => {
+                let Some(path) = companion_directory(exe) else {
+                    return Ok(());
+                };
+                let Some(source) = companion_source(path)? else {
+                    return Ok(());
+                };
+                source
+            }
+        };
+        let load = || -> Result<Catalog> {
             let catalog = scan(&source.path)?;
             ensure!(
                 catalog.source.as_ref().unwrap().sha256 == source.sha256,
@@ -316,8 +379,13 @@ impl Registry {
                     "Plugins disabled because the files changed. Select the folder again and verify the source."
                 )
             );
-            self.activate(catalog, emit, false);
-        }
+            Ok(catalog)
+        };
+        let catalog = load().inspect_err(|_| {
+            // Leave Disconnect available even when a configured path is missing.
+            emit(json!({"type":"pluginDirectory","path":source.path,"interactive":false,"changed":false}));
+        })?;
+        self.activate(catalog, emit, false);
         Ok(())
     }
     fn activate(&self, catalog: Catalog, emit: &Emit, interactive: bool) {
@@ -378,10 +446,10 @@ impl Registry {
             }
             catalog
         };
-        storage
-            .lock()
-            .unwrap()
-            .change(|db| db.plugin_source = catalog.source.clone())?;
+        storage.lock().unwrap().change(|db| {
+            db.plugin_source = catalog.source.clone();
+            db.plugin_autoload_disabled = remove;
+        })?;
         self.activate(catalog, emit, true);
         Ok(())
     }
@@ -469,6 +537,46 @@ pub fn response(buf: &[u8]) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn portable_search_respects_manual_trust_and_disconnect() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("reef-portable-{}", getrandom::u64().unwrap()));
+        let plugins = dir.join("plugins");
+        let exe = dir.join("ReefSSH.exe");
+        assert_eq!(companion_directory(&exe).as_ref(), Some(&plugins));
+        assert_eq!(
+            companion_directory(&dir.join("ReefSSH.app/Contents/MacOS/ReefSSH")).as_ref(),
+            Some(&plugins)
+        );
+        fs::create_dir(&dir)?;
+        let config = dir.join("connections.json");
+        let db = Arc::new(Mutex::new(crate::store::Store::load(config.clone())?));
+        let loader = Registry::default();
+        let emit: Emit = Arc::new(|_| {});
+        loader.restore_from(&db, &emit, &exe)?;
+        let plugin = plugins.join("unit");
+        fs::create_dir_all(&plugin)?;
+        fs::write(plugin.join("plugin.json"),br#"{"api":2,"id":"unit","tab":"unit","name":"Unit","icon":"Box","title":"Unit","description":"Local","actions":["list"]}"#)?;
+        fs::write(plugin.join("view.json"), r#"{"reader":"content"}"#)?;
+        fs::write(plugin.join("remote.py"), "print('unknown')")?;
+        let mut request = json!({"tool":"unit","action":"list"});
+        assert!(loader.restore_from(&db, &emit, &exe).is_err());
+        assert!(loader.authorize(&mut request).is_err());
+        db.lock().unwrap().data.plugin_source = scan(&plugin)?.source;
+        loader.restore_from(&db, &emit, &exe)?;
+        loader.authorize(&mut request)?;
+        loader.choose(&db, &emit, true)?;
+        assert!(loader.authorize(&mut request).is_err());
+        drop(db);
+        let db = Arc::new(Mutex::new(crate::store::Store::load(config)?));
+        assert!(db.lock().unwrap().data.plugin_autoload_disabled);
+        let reopened = Registry::default();
+        reopened.restore_from(&db, &emit, &exe)?;
+        assert!(reopened.authorize(&mut request).is_err());
+        drop(db);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn loaded_plugins_are_scoped_to_a_trusted_snapshot() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("reef-plugins-{}", std::process::id()));

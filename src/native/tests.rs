@@ -300,6 +300,66 @@ fn draw(app: &mut App, r: &mut iced::Renderer, cache: &mut Cache, tag: &str) {
 mod redraw;
 mod tab_actions;
 
+// Optional test with a real external directory. Use a fresh store and capture
+// the SSH-bound requests in memory without opening a network connection.
+#[test]
+fn portable_plugins_are_registered_before_init_and_run_only_on_demand() -> anyhow::Result<()> {
+    let Some(exe) = std::env::var_os("REEFSSH_TEST_PORTABLE") else {
+        return Ok(());
+    };
+    let dir = std::env::temp_dir().join(format!("reef-registry-{}", getrandom::u64().unwrap()));
+    std::fs::create_dir(&dir)?;
+    let db = Arc::new(Mutex::new(crate::store::Store::load(
+        dir.join("connections.json"),
+    )?));
+    let registry = crate::components::Registry::default();
+    let (out, events) = mpsc::channel();
+    let emit: crate::connection::Emit = Arc::new(move |v| out.send(v).unwrap());
+    registry.restore_from(&db, &emit, std::path::Path::new(&exe))?;
+    let (tx, rx) = mpsc::channel();
+    let mut app = App::new(tx);
+    let mut keys = Vec::new();
+    for event in events.try_iter() {
+        if event["type"] == "localPlugin" {
+            assert!(event.get("remoteSource").is_none());
+            keys.push((
+                format!("extra-{}", event["meta"]["tab"].as_str().unwrap()),
+                event["meta"]["id"].clone(),
+            ));
+        }
+        app.receive(event);
+    }
+    assert_eq!(keys.len(), 5);
+    app.receive(json!({"type":"init","options":{},"profiles":[{"host":"build.example.org","port":22,"name":"开发环境","user":"ops"}]}));
+    assert!(app.plugins.tabs().is_empty());
+    let id = connect(&mut app);
+    step(&mut app, Msg::Panel(Panel::Plugins));
+    step(&mut app, Msg::Tick);
+    assert!(rx.try_iter().all(|v| v["op"] != "component"));
+    if std::env::var_os("REEFSSH_RENDER_DIR").is_some() {
+        app.size = Size::new(1440., 908.);
+        let mut renderer = iced::Renderer::new(ui_font(), iced::Pixels(14.));
+        draw(&mut app, &mut renderer, &mut Cache::new(), "plugins-ready");
+    }
+    step(&mut app, Msg::HidePanel);
+    for (key, tool) in keys {
+        step(&mut app, Msg::Plugin(id, plugins::Msg::Enable(key)));
+        step(&mut app, Msg::Tick);
+        let mut request = rx
+            .try_iter()
+            .find(|m| m["op"] == "component")
+            .expect("plugin list request");
+        assert_eq!(request["tool"], tool);
+        assert_eq!(request["action"], "list");
+        registry.authorize(&mut request)?;
+        assert!(!crate::components::command(&request)?.1.is_empty());
+    }
+    assert_eq!(app.plugins.tabs().len(), 5);
+    drop(db);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 #[test]
 fn native_layout_without_window() {
     render_workspace(Language::Chinese);

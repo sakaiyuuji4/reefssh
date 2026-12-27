@@ -155,6 +155,8 @@ impl CommandGroup {
 #[serde(default)]
 pub struct Settings {
     pub plugin_source: Option<crate::components::Source>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plugin_autoload_disabled: bool,
     pub download_dir: Option<PathBuf>,
     pub profiles: Vec<Profile>,
     pub hosts: BTreeMap<String, String>,
