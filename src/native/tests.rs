@@ -346,6 +346,7 @@ fn preview_layout_without_window() {
     step(&mut app, Msg::Files(id, files::Msg::EditSegment));
     draw(&mut app, &mut renderer, &mut cache, "preview-edit");
 }
+mod config_cards;
 mod plugin_table;
 mod redraw;
 mod tab_actions;

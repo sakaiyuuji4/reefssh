@@ -136,7 +136,7 @@ fn portable_docker_table_keeps_full_ids_for_search_logs_and_restart() -> anyhow:
     Ok(())
 }
 
-fn portable_manifest(name: &str) -> anyhow::Result<Option<Value>> {
+pub(super) fn portable_manifest(name: &str) -> anyhow::Result<Option<Value>> {
     let Some(exe) = std::env::var_os("REEFSSH_TEST_PORTABLE") else {
         return Ok(None);
     };

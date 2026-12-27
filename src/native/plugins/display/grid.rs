@@ -19,7 +19,7 @@ fn pill(tint: Color) -> container::Style {
         .border(Border::default().rounded(5.))
 }
 
-fn hint<'a>(content: impl Into<Cell<'a>>, full: impl Into<String>) -> Cell<'a> {
+pub(super) fn hint<'a>(content: impl Into<Cell<'a>>, full: impl Into<String>) -> Cell<'a> {
     tooltip(
         content,
         container(
@@ -45,7 +45,7 @@ fn hint<'a>(content: impl Into<Cell<'a>>, full: impl Into<String>) -> Cell<'a> {
     .into()
 }
 
-fn elide(raw: &str, width: f32) -> String {
+pub(super) fn elide(raw: &str, width: f32) -> String {
     let mut room = width;
     for (i, c) in raw.char_indices() {
         room -= match c {

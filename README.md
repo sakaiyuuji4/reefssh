@@ -116,7 +116,7 @@ ReefSSH includes the terminal, monitoring, file browser, and commands. The five 
 
 The native client uses **plugin API 2**. Each plugin folder contains a `plugin.json` manifest with `"api": 2`, a `view.json` interface definition, and a `remote.py` script. When upgrading from v0.3.0, replace plugins that use JavaScript views.
 
-**Portable setup.** Place the five folders from plugin revision `2a6b9ea` inside `plugins` next to `ReefSSH.exe` or alongside `ReefSSH.app` on macOS. On startup, ReefSSH checks the complete set against its expected SHA-256 digest. Connect to a server with **Low load** off, click **+** in the lower pane and select **Add** next to a plugin. Only opening its tab starts a server request.
+**Portable setup.** Place the five folders from plugin revision `0c462e0` inside `plugins` next to `ReefSSH.exe` or alongside `ReefSSH.app` on macOS. On startup, ReefSSH checks the complete set against its expected SHA-256 digest. Connect to a server with **Low load** off, click **+** in the lower pane and select **Add** next to a plugin. Only opening its tab starts a server request.
 
 **Custom setup.** A manually selected folder takes precedence. Use this option for other versions, edited files or a subset of plugins. **Disconnect** also disables automatic discovery on subsequent launches.
 
@@ -131,7 +131,7 @@ The native client uses **plugin API 2**. Each plugin folder contains a `plugin.j
 | --- | --- |
 | PM2 | Manage projects, check CPU and memory, and follow the output or error log using **Live**. Right-click a row to open the first available log. Requires readable log files, `pm2`, `node` and a running PM2 daemon. |
 | Docker | Inspect and control containers. Right-click a container to read its logs. The default is the last 200 lines. Log output is capped at 256 KiB and may contain secrets. Requires Docker CLI access. |
-| Nginx | Browse the main configuration and supported `include` files. Detection covers standard installations, BaoTa, OpenResty and common custom prefixes. Nonstandard or ambiguous instances are read-only. New sites require a directory enabled in the `http` context. |
+| Nginx | Choose a file to see a card for each module. Click a card for its directives and child modules. **Source** shows the original text. Browse the main configuration and supported `include` files. Detection covers standard installations, BaoTa, OpenResty and common custom prefixes. Nonstandard or ambiguous instances are read-only. New sites require a directory enabled in the `http` context. |
 | Caddy | Switch between `/etc/caddy/Caddyfile` and supported `import` files. Review any proposed addition to the main file. |
 | firewalld | Inspect zones, services, and runtime TCP/UDP rules. Start monitoring to see inbound and outbound traffic, available process names, and PIDs per local port. Requires `firewall-cmd` and `ss`. |
 

@@ -4,6 +4,7 @@ use crate::i18n::{english, tr};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
+mod blocks;
 mod display;
 #[cfg(test)]
 mod tests;
@@ -42,6 +43,9 @@ struct Board {
     descending: bool,
     page: usize,
     selected: usize,
+    blocks: Vec<blocks::Block>,
+    block: Option<usize>,
+    source: bool,
     summary: Option<usize>,
     editor: Option<Editor>,
     generation: u64,
@@ -77,6 +81,8 @@ pub enum Event {
     Sort(String),
     Page(usize),
     Select(usize),
+    Block(Option<usize>),
+    Source(bool),
     Copy,
     CopyId(usize, u64),
     Log(usize, usize, u64),
@@ -92,6 +98,7 @@ pub enum Event {
 }
 
 const PAGE: usize = 64;
+const CARD_PAGE: usize = 24;
 
 fn toast(text: &str) -> Value {
     json!({"op":"toast","text":text})
@@ -389,6 +396,33 @@ impl Board {
         self.request(p, "list", args)
     }
 
+    // Only index the selected, already-redacted document. Drawing, changing
+    // pages and following child links must not reparse or contact the host.
+    fn select_document(&mut self, view: &View, index: usize) {
+        self.selected = index;
+        self.page = 0;
+        self.source = false;
+        self.block = None;
+        self.blocks = if view.block_icons.is_empty() {
+            Vec::new()
+        } else {
+            self.rows
+                .get(index)
+                .and_then(|item| item[&view.reader].as_str())
+                .and_then(blocks::parse)
+                .unwrap_or_default()
+        };
+    }
+
+    fn document<'a>(&'a self, view: &View) -> Option<&'a str> {
+        let text = self.rows.get(self.selected)?[&view.reader].as_str()?;
+        if let Some(i) = self.block {
+            let block = self.blocks.get(i)?;
+            return text.get(block.start..block.end);
+        }
+        Some(text)
+    }
+
     fn update(&mut self, p: &Panel, event: Event, port: u16) -> Option<Value> {
         let v = &p.view;
         let idle = self.pending.is_none() && self.sampling.is_none();
@@ -416,8 +450,18 @@ impl Board {
                     return Some(self.list(p, Some(s)));
                 }
             }
-            Event::Select(i) => {
-                self.selected = i;
+            Event::Select(i) if i < self.rows.len() => self.select_document(v, i),
+            Event::Block(i) if i.is_none_or(|index| index < self.blocks.len()) => {
+                self.page = if i.is_none() {
+                    self.block.unwrap_or(0) / CARD_PAGE
+                } else {
+                    0
+                };
+                self.block = i;
+                self.source = false;
+            }
+            Event::Source(raw) => {
+                self.source = raw;
                 self.page = 0;
             }
             Event::Cancel => {
@@ -448,7 +492,7 @@ impl Board {
                 let text = if let Some(editor) = &self.editor {
                     editor.output.as_ref()?
                 } else {
-                    self.rows.get(self.selected)?[&v.reader].as_str()?
+                    self.document(v)?
                 };
                 return Some(json!({"op":"copy","text":text}));
             }
@@ -677,6 +721,7 @@ impl Board {
                     if c.result == "refresh" {
                         self.attempted = false;
                         self.rows.clear();
+                        self.select_document(v, 0);
                     }
                     self.editor = None;
                     return;
@@ -723,12 +768,13 @@ impl Board {
             self.error = tr("列表格式无效", "Invalid list format").into();
             return;
         }
-        self.selected = self
+        let selected = self
             .rows
             .iter()
             .position(|r| prior.as_ref() == Some(&r["name"]))
             .or_else(|| self.rows.iter().position(|r| r["main"] == true))
             .unwrap_or_default();
+        self.select_document(v, selected);
     }
 
     // Periodic responses contain only volatile fields. Keep the approved

@@ -11,6 +11,7 @@ use iced::{Alignment, Element, Fill, color};
 use serde_json::Value;
 use std::cmp::Ordering;
 
+mod cards;
 mod grid;
 
 pub(super) const TEXT_PAGE: usize = 120;
@@ -231,6 +232,9 @@ impl Board {
         let v = &p.view;
         if v.reader.is_empty() {
             return self.table(p);
+        }
+        if !v.block_icons.is_empty() {
+            return iced::widget::responsive(move |size| self.cards(p, size.width)).into();
         }
         let idle = self.pending.is_none() && self.sampling.is_none();
         let mut tools = row![

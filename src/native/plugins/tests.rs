@@ -25,6 +25,37 @@ fn board(p: &Plugins) -> &Board {
 }
 
 #[test]
+fn module_navigation_keeps_the_selected_file_and_exact_source() {
+    let mut client = plugin(json!({"reader":"content","blockIcons":{"server":"Server"}}));
+    let source = "# sites\nhttp {server {listen 80;}\n server { listen 443 ssl; # x\n location / {return 200;} }\n}";
+    let first = json!({"name":"main.conf", "main":true, "content":source});
+    let second = json!({"name":"types.conf","content":"redacted"});
+    reply(&mut client, "list", json!([second, first]));
+    assert_eq!(board(&client).blocks.len(), 4);
+    assert_eq!(board(&client).selected, 1);
+    assert!(event(&mut client, Event::Block(Some(2))).is_empty());
+    assert!(event(&mut client, Event::Source(true)).is_empty());
+    assert_eq!(
+        event(&mut client, Event::Copy)[0]["text"],
+        "server { listen 443 ssl; # x\n location / {return 200;} }"
+    );
+    event(&mut client, Event::Block(None));
+    assert!(!board(&client).source);
+    assert_eq!(event(&mut client, Event::Copy)[0]["text"], source);
+    event(&mut client, Event::Block(Some(1)));
+    event(&mut client, Event::Select(0));
+    assert!(board(&client).block.is_none() && board(&client).blocks.is_empty());
+    assert_eq!(event(&mut client, Event::Copy)[0]["text"], "redacted");
+    assert_eq!(event(&mut client, Event::Refresh)[0]["action"], "list");
+    reply(&mut client, "list", json!([first, second]));
+    assert_eq!(board(&client).selected, 1);
+    assert!(board(&client).blocks.is_empty());
+    let mut plain = plugin(json!({"reader":"content"}));
+    reply(&mut plain, "list", json!([first]));
+    assert!(board(&plain).blocks.is_empty());
+}
+
+#[test]
 fn log_buttons_and_copy_use_current_row_and_unabridged_data() {
     let mut p = plugin(
         json!({"columns":[{"key":"id","title":"ID","format":"shortId","width":120}],
