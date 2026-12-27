@@ -104,6 +104,7 @@ pub(super) struct Editor {
     pub changed: bool,
     pub discard: bool,
     pub blocked: bool,
+    pub as_copy: bool,
     pub phase: &'static str,
     segment: Option<Segment>,
 }
@@ -128,6 +129,7 @@ impl Editor {
             changed: false,
             discard: false,
             blocked: false,
+            as_copy: false,
             phase: "",
             segment: None,
         }
@@ -146,14 +148,34 @@ impl Editor {
         }
         self.pending = true;
         self.discard = false;
-        if let Some(segment) = &self.segment {
+        let mut request = if let Some(segment) = &self.segment {
             self.phase = "upload";
-            return vec![
-                json!({"op":"saveSegment","token":segment.token,"path":self.path,"progress":true,
-                "offset":segment.offset,"original":segment.original,"text":content}),
-            ];
+            json!({"op":"saveSegment","token":segment.token,"path":self.path,"progress":true,
+                "offset":segment.offset,"original":segment.original,"text":content})
+        } else {
+            json!({"op":"save","token":self.token,"path":self.path,"text":content})
+        };
+        if self.as_copy {
+            request["asCopy"] = json!(true);
         }
-        vec![json!({"op":"save","token":self.token,"path":self.path,"text":content})]
+        vec![request]
+    }
+
+    pub fn save_error(&mut self, m: &Value) {
+        self.pending = false;
+        self.blocked = m["unconfirmed"] == true;
+        // A failed copy must never turn a retry into an overwrite.
+        self.as_copy |= !self.blocked && m["copyAvailable"] == true;
+    }
+
+    pub fn matches_copy(&self, m: &Value) -> bool {
+        self.pending
+            && self.as_copy
+            && m["path"] == self.path
+            && match &self.segment {
+                Some(s) => m["op"] == "saveSegment" && m["token"] == s.token,
+                None => m["op"] == "save" && m["token"] == self.token,
+            }
     }
 }
 
@@ -434,6 +456,7 @@ impl Preview {
             changed: false,
             discard: false,
             blocked: false,
+            as_copy: false,
             phase: "",
             segment: Some(Segment {
                 token: self.token,
@@ -509,7 +532,7 @@ fn line_count(n: usize) -> String {
 
 pub(super) fn displayed_line(raw: &str) -> std::borrow::Cow<'_, str> {
     let line = raw.trim_end_matches(['\r', '\n']);
-    if !line.contains('\x1b') {
+    if !line.contains(crate::components::unsafe_char) {
         return line.into();
     }
     // Use the terminal parser only for decoding. Never execute escape
@@ -517,12 +540,14 @@ pub(super) fn displayed_line(raw: &str) -> std::borrow::Cow<'_, str> {
     struct Plain(String);
     impl alacritty_terminal::vte::Perform for Plain {
         fn print(&mut self, c: char) {
-            self.0.push(c);
+            self.0.push(if crate::components::unsafe_char(c) {
+                ' '
+            } else {
+                c
+            });
         }
         fn execute(&mut self, byte: u8) {
-            if byte == b'\t' {
-                self.0.push('\t');
-            }
+            self.print(char::from(byte));
         }
     }
     let mut plain = Plain(String::with_capacity(line.len()));
@@ -565,10 +590,12 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
             .style(button::text)
             .on_press_maybe(p.sync.is_none().then_some(Msg::Preview(p.mode))),
     );
-    let first = ((p.offset / LINE) as usize)
-        .saturating_sub(36)
-        .min(p.rows.len());
-    let end = (first + 85).min(p.rows.len());
+    // Keep a small margin for wheel and trackpad scrolling. ANSI parsing
+    // and text layout are only needed near the viewport.
+    const MARGIN: usize = 12;
+    let top = (p.offset / LINE) as usize;
+    let first = top.saturating_sub(MARGIN).min(p.rows.len());
+    let end = (top + (p.height() / LINE).ceil() as usize + 1 + MARGIN).min(p.rows.len());
     let mut lines = column![space().height(first as f32 * LINE)];
     for line in p.rows.range(first..end) {
         lines = lines.push(
@@ -905,7 +932,9 @@ impl Files {
                     );
                 }
                 submit = Some((
-                    if segment {
+                    if ed.as_copy {
+                        tr("另存副本", "Save a copy")
+                    } else if segment {
                         tr("保存本段", "Save visible lines")
                     } else {
                         tr("保存到服务器", "Save to server")

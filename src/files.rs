@@ -192,9 +192,13 @@ fn edited_bytes(original: &[u8], text: &str) -> Result<Vec<u8>> {
 
 async fn read_text(file: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(128 * 1024);
-    file.take(MAX_TEXT as u64 + 1)
-        .read_to_end(&mut bytes)
-        .await?;
+    let mut reader = file.take(MAX_TEXT as u64 + 1);
+    while reader.limit() > 0 {
+        bytes.reserve(1);
+        if timeout(SAVE_IDLE, reader.read_buf(&mut bytes)).await?? == 0 {
+            break;
+        }
+    }
     as_text(&bytes)?;
     Ok(bytes)
 }
@@ -323,6 +327,7 @@ async fn save(
     path: &str,
     text: &str,
     token: &str,
+    as_copy: bool,
 ) -> Result<String> {
     ensure!(
         text.len() <= MAX_TEXT,
@@ -340,7 +345,7 @@ async fn save(
         attrs.file_type().is_file(),
         tr("只能编辑普通文件", "Only regular files can be edited.")
     );
-    let original = timeout(SAVE_IDLE, read_text(&mut file)).await??;
+    let original = segment::read_document(&mut file, attrs.size).await?;
     timeout(SAVE_IDLE, file.close()).await??;
     ensure!(
         version(&real, &original) == token && attrs.size == Some(original.len() as u64),
@@ -350,7 +355,7 @@ async fn save(
         )
     );
     let data = edited_bytes(&original, text)?;
-    if data != original {
+    if as_copy || data != original {
         let expected = Sha256::digest(&original).into();
         ensure!(
             file_request(sftp.canonicalize(path)).await? == real,
@@ -359,7 +364,18 @@ async fn save(
                 "Save conflict. The file path changed."
             )
         );
-        replace_remote(session, sftp, &real, &expected, &mut data.as_slice()).await?;
+        if let segment::Published::Copy(copy) = segment::save_document(
+            session,
+            sftp,
+            &real,
+            &expected,
+            &mut data.as_slice(),
+            as_copy,
+        )
+        .await?
+        {
+            return Ok(copy);
+        }
     }
     let confirmed: Result<()> = async {
         let check = tr(
@@ -369,7 +385,7 @@ async fn save(
         ensure!(file_request(sftp.canonicalize(path)).await? == real, check);
         let mut current = file_request(sftp.open(path)).await?;
         ensure!(
-            timeout(SAVE_IDLE, read_text(&mut current)).await?? == data,
+            segment::read_document(&mut current, Some(data.len() as u64)).await? == data,
             check
         );
         timeout(SAVE_IDLE, current.close()).await??;
@@ -1795,7 +1811,7 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
                             tr("文件大于 2 MiB，请使用下载功能", "This file exceeds 2 MiB. Download it to continue."));
                         let real = sftp.canonicalize(path).await?;
                         let mut file = sftp.open(real.as_str()).await?;
-                        let bytes = read_text(&mut file).await?;
+                        let bytes = segment::read_document(&mut file, attrs.size).await?;
                         file.close().await.context(tr("关闭文件时服务器未确认句柄", "The server did not confirm closing the file handle."))?;
                         let txt = as_text(&bytes)?;
                         emit(json!({
@@ -1805,8 +1821,13 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
                     }
                 }
                 "save" => {
-                    let token = save(session, sftp, path, field(&cmd, "text")?, field(&cmd, "token")?).await?;
-                    emit(json!({"type":"saved","path":path,"token":token}));
+                    let copy = cmd["asCopy"] == true;
+                    let result = save(session, sftp, path, field(&cmd, "text")?, field(&cmd, "token")?, copy).await?;
+                    if copy {
+                        emit(json!({"type":"savedCopy","op":"save","path":path,"token":cmd["token"],"copyPath":result}));
+                    } else {
+                        emit(json!({"type":"saved","path":path,"token":result}));
+                    }
                 }
                 "move" | "rename" => {
                     let destination = if op == "move" {
@@ -1860,7 +1881,10 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
             if err.is::<crate::preview::BinaryFile>() {
                 message["binary"] = json!(true);
             }
-            if op == "open" {
+            if op == "save" {
+                message["token"] = cmd["token"].clone();
+                message["copyAvailable"] = json!(err.is::<segment::CopyAvailable>());
+            } else if op == "open" {
                 message["openId"] = cmd["openId"].clone();
             } else if op == "move" {
                 message["target"] = cmd["target"].clone();
@@ -1887,6 +1911,27 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn editor_read_uses_an_idle_deadline() -> Result<()> {
+        let (mut rx, mut tx) = tokio::io::duplex(8);
+        let writer = tokio::spawn(async move {
+            for b in b"abc" {
+                tokio::time::sleep(SAVE_IDLE / 2).await;
+                tx.write_all(&[*b]).await.unwrap();
+            }
+        });
+        assert_eq!(read_text(&mut rx).await?, b"abc");
+        writer.await?;
+        let (mut stalled, _open) = tokio::io::duplex(8);
+        assert!(
+            read_text(&mut stalled)
+                .await
+                .unwrap_err()
+                .is::<tokio::time::error::Elapsed>()
+        );
+        Ok(())
+    }
 
     #[test]
     fn sftp_invalid_filename_bytes_do_not_alias_a_literal_replacement_character() {

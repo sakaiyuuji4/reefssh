@@ -68,8 +68,13 @@ async fn assert_native_file(h: &mut Harness, expected: &str) {
 
 #[tokio::test]
 #[ignore = "requires Node and ssh2 in .build"]
-async fn fallback_splices_only_the_selected_lines_with_or_without_openssh_extensions() {
-    for fault in ["sftp-only", "sftp-only-no-hardlink", "bare-linux"] {
+async fn unsupported_replacement_offers_an_explicit_private_copy_without_overwrite() {
+    for fault in [
+        "sftp-only",
+        "sftp-only-no-hardlink",
+        "bare-linux",
+        "exchange-unavailable",
+    ] {
         let mut h = with_fault(fault).await;
         let initial = h.fixture("edit-snapshot").await;
         let page = h
@@ -80,86 +85,152 @@ async fn fallback_splices_only_the_selected_lines_with_or_without_openssh_extens
             .await;
         let original = "行 4\r\n";
         let offset = page["text"].as_str().unwrap().find(original).unwrap();
-        h.request(
-            json!({"op":"saveSegment","path":EDIT_FILE,"token":7,"offset":offset,
-                "original":original,"text":"替换\n追加\n"}),
-            "segmentSaved",
-        )
-        .await;
-        let expected = initial["text"]
-            .as_str()
-            .unwrap()
-            .replacen(original, "替换\r\n追加\r\n", 1);
-        assert_native_file(&mut h, &expected).await;
-        // No remote splice helper: SFTP carries the complete staged file.
-        let traffic = h.fixture("edit-traffic").await;
-        assert_eq!(traffic["write"], expected.len(), "{fault}");
+        let mut cmd = json!({"op":"saveSegment","path":EDIT_FILE,"token":7,"offset":offset,
+            "original":original,"text":"替换\n追加\n"});
+        let denied = h.request(cmd.clone(), "fileError").await;
+        assert_eq!(denied["copyAvailable"], true, "{fault}: {denied}");
+        assert_eq!(denied["unconfirmed"], false);
+        assert_eq!(initial, h.fixture("edit-snapshot").await);
+        cmd["asCopy"] = json!(true);
+        let saved = h.request(cmd, "savedCopy").await;
+        let copy = h.fixture("edit-copy").await;
+        assert_eq!(saved["copyPath"], copy["path"]);
+        assert_eq!(copy["mode"], 0o100600);
+        let source = initial["text"].as_str().unwrap();
+        assert_eq!(
+            copy["text"],
+            source.replacen(original, "替换\r\n追加\r\n", 1)
+        );
+        let disk = h.fixture("edit-snapshot").await;
+        assert_eq!(disk["text"], source);
+        assert_eq!(disk["writes"], json!([]));
+        assert_eq!(disk["names"].as_array().unwrap().len(), 2);
     }
 }
 
 #[tokio::test]
 #[ignore = "requires Node and ssh2 in .build"]
-async fn sftp_only_saves_inline_and_external_edits_without_exec() {
+async fn sftp_only_editor_copies_but_external_sync_keeps_the_local_draft() {
     let mut h = with_fault("sftp-only").await;
+    let before = h.fixture("edit-snapshot").await;
     let doc = h
         .request(json!({"op":"open","path":EDIT_FILE}), "editor")
         .await;
-    let saved = h
-        .request(
-            json!({"op":"save","path":EDIT_FILE,"token":doc["token"],"text":"名称: 内置\n"}),
-            "saved",
-        )
-        .await;
-    assert_ne!(doc["token"], saved["token"]);
-    assert_native_file(&mut h, "\u{feff}名称: 内置\r\n").await;
-
+    let mut cmd = json!({"op":"save","path":EDIT_FILE,"token":doc["token"],"text":"名称: 内置\n"});
+    let denied = h.request(cmd.clone(), "fileError").await;
+    assert_eq!(denied["copyAvailable"], true);
+    assert_eq!(denied["token"], doc["token"]);
+    cmd["asCopy"] = json!(true);
+    let saved = h.request(cmd, "savedCopy").await;
+    assert_eq!(saved["token"], doc["token"]);
+    assert_eq!(
+        h.fixture("edit-copy").await["text"],
+        "\u{feff}名称: 内置\r\n"
+    );
     let local = start_local_editor(&mut h).await;
-    let content = "名称: 外部编辑器\n".repeat(4096);
-    fs::write(&local, &content).unwrap();
+    fs::write(&local, "unsynced draft\n").unwrap();
     external_event(&mut h, "saving").await;
-    external_event(&mut h, "saved").await;
-    h.send(json!({"op":"externalStop","path":EDIT_FILE,"token":41}));
-    external_event(&mut h, "stopped").await;
-    assert!(!local.exists());
-    assert_native_file(&mut h, &content).await;
+    let err = external_event(&mut h, "error").await;
+    assert_eq!(err["localPath"], json!(local));
+    assert_eq!(fs::read_to_string(&local).unwrap(), "unsynced draft\n");
+    fs::remove_file(&local).unwrap();
+    fs::remove_dir(local.parent().unwrap()).unwrap();
+    assert_eq!(h.fixture("edit-snapshot").await["text"], before["text"]);
 }
 
 #[tokio::test]
 #[ignore = "requires Node and ssh2 in .build"]
-async fn sftp_only_handles_failed_writes_and_conflicts_on_both_sides_of_rename() {
-    for fault in [
-        "sftp-only-write-error",
-        "sftp-only-conflict",
-        "sftp-only-late-conflict",
-    ] {
-        let mut h = with_fault(fault).await;
-        let initial = h.fixture("edit-snapshot").await;
-        let original = initial["text"].as_str().unwrap();
-        let concurrent = original.replacen("行 4\r\n", "行 9\r\n", 1);
-        let replacement = if fault == "sftp-only-write-error" {
-            "x".repeat(16 * 1024)
-        } else {
-            "replacement\n".to_owned()
-        };
-        let error = edit(&mut h, &replacement, "fileError").await;
-        assert_eq!(error["op"], "saveSegment");
-        let sent = h.fixture("edit-traffic").await["write"].as_u64().unwrap();
-        assert!(sent > 0);
-        match fault {
-            "sftp-only-write-error" => {
-                assert!(sent > 8192, "server accepted only the first 8192 bytes");
-                assert_native_file(&mut h, original).await;
-            }
-            "sftp-only-conflict" => assert_native_file(&mut h, &concurrent).await,
-            _ => {
-                assert_eq!(error["unconfirmed"], true, "{error}");
-                let disk = h.fixture("edit-snapshot").await;
-                assert!(disk["text"].as_str().unwrap().contains("replacement"));
-                assert_eq!(disk["writes"], json!([]));
-                assert_eq!(h.fixture("edit-backup").await["text"], concurrent);
-            }
-        }
-    }
+async fn failed_copy_never_leaves_a_partial_file_or_changes_the_original() {
+    let mut h = with_fault("sftp-only-write-error").await;
+    let original = h.fixture("edit-snapshot").await;
+    let page = h
+        .request(
+            json!({"op":"preview","path":EDIT_FILE,"mode":"head","token":7,"start":true}),
+            "preview",
+        )
+        .await;
+    let error = h
+        .request(
+            json!({"op":"saveSegment","path":EDIT_FILE,"token":7,"offset":0,
+        "original":page["text"],"text":"x".repeat(16*1024),"asCopy":true}),
+            "fileError",
+        )
+        .await;
+    assert_eq!(error["op"], "saveSegment");
+    assert!(h.fixture("edit-traffic").await["write"].as_u64().unwrap() > 8192);
+    assert_native_file(&mut h, original["text"].as_str().unwrap()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build"]
+async fn editor_open_joins_pipelined_blocks_after_a_short_reply() {
+    let mut h = with_fault("editor-window").await;
+    let opened = h
+        .request(json!({"op":"open","path":EDIT_FILE,"openId":3}), "editor")
+        .await;
+    let text = "0123456789abcdef\n".repeat(16384);
+    assert_eq!(opened["text"], text);
+    let traffic = h.fixture("edit-traffic").await;
+    assert_eq!(traffic["read"], text.len());
+    assert_eq!(traffic["readRequests"], 10);
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build"]
+async fn sftp_copy_reads_source_and_copy_once_with_out_of_order_short_reads() {
+    let mut h = with_fault("sftp-only-window").await;
+    h.request(
+        json!({"op":"preview","path":EDIT_FILE,"mode":"head","token":7,"start":true}),
+        "preview",
+    )
+    .await;
+    h.fixture("edit-reset").await;
+    h.request(
+        json!({"op":"saveSegment","path":EDIT_FILE,"token":7,"offset":0,
+       "original":"a\n","text":"bc\n","asCopy":true}),
+        "savedCopy",
+    )
+    .await;
+    let disk = h.fixture("edit-copy").await;
+    assert!(disk["text"].as_str().unwrap().starts_with("bc\na\n"));
+    assert_eq!(disk["size"], 1048577);
+    let traffic = h.fixture("edit-traffic").await;
+    eprintln!("1 MiB SFTP-only copy {traffic}");
+    assert_eq!(traffic["length"], 1048576);
+    assert_eq!(traffic["write"], 1048577);
+    assert_eq!(traffic["read"], 2097153);
+    // Includes one intentionally short reply. Never retry an entire window.
+    assert_eq!(traffic["readRequests"], 67);
+    assert_eq!(traffic["writeRequests"], 33);
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build"]
+async fn heartbeat_keeps_the_save_alive_past_the_idle_limit() {
+    let mut h = with_fault("heartbeat").await;
+    edit(&mut h, "completed\n", "segmentSaved").await;
+    assert!(
+        h.fixture("edit-snapshot").await["text"]
+            .as_str()
+            .unwrap()
+            .contains("completed")
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build"]
+async fn replacement_after_final_check_is_preserved_and_reported() {
+    let mut h = with_fault("exchange-race").await;
+    let before = h.fixture("edit-snapshot").await;
+    let concurrent = before["text"]
+        .as_str()
+        .unwrap()
+        .replacen("行 4\r\n", "行 9\r\n", 1);
+    assert_ne!(concurrent, before["text"]);
+    let err = edit(&mut h, "my change\n", "fileError").await;
+    assert_eq!(err["unconfirmed"], true);
+    assert!(err["text"].as_str().unwrap().contains(".bak"));
+    assert_eq!(h.fixture("edit-backup").await["text"], concurrent);
 }
 
 #[tokio::test]
@@ -218,7 +289,9 @@ async fn splice_1mib_sends_only_the_selected_range() {
     eprintln!("1 MiB splice SFTP payload {traffic}");
     assert_eq!(traffic["length"], 1048577);
     assert_eq!(traffic["write"], 3);
-    assert!(traffic["read"].as_u64().unwrap() <= 32768);
+    assert_eq!(traffic["read"], 2);
+    assert_eq!(traffic["readRequests"], 1);
+    assert_eq!(traffic["writeRequests"], 1);
 }
 
 #[tokio::test]

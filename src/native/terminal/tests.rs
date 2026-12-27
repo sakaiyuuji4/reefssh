@@ -61,6 +61,63 @@ fn foreground_markers_alternate_screen_and_prompts() {
 }
 
 #[test]
+fn shell_prompt_after_cd_survives_a_full_scrollback_and_split_packets() {
+    let mut t = Terminal::new(100, 15);
+    t.receive(b"log\r\n".repeat(150).as_slice());
+    t.receive(b"root@host:~# ");
+    assert_eq!(t.term.history_size(), 100);
+    let origin = t.cursor_row();
+
+    t.submit();
+    t.receive(b"cd /tmp\r\n");
+    t.receive(b"\x1b[32mroot@host:/tmp");
+    assert!(t.busy());
+    t.receive(b"\x1b[0m# ");
+    assert_eq!(t.cursor_row(), origin);
+    assert!(!t.busy());
+
+    // Neither an OSC payload nor a style change advances the previous prompt.
+    t.submit();
+    t.receive(b"\x1b]0;title\ntext\x07\x1b[0m");
+    assert!(t.busy());
+    t.receive(b"cd /srv\r\nroot@host:/srv# ");
+    assert_eq!(t.cursor_row(), origin);
+    assert!(!t.busy());
+}
+
+#[test]
+fn sustained_output_does_not_grow_history_or_clear_foreground_status() {
+    let mut t = Terminal::new(3000, 15);
+    t.submit();
+    let packet = b"\r\n\x1b[32mworker\x1b[0m progress 0123456789";
+    let start = std::time::Instant::now();
+    for _ in 0..10_000 {
+        assert!(t.receive(packet).is_empty());
+    }
+    eprintln!(
+        "10,000 terminal packets ({} bytes) {:?}",
+        packet.len() * 10_000,
+        start.elapsed()
+    );
+    assert!(t.busy());
+    assert_eq!(t.term.history_size(), 3000);
+    t.receive(b"\r\nroot@host:/srv# ");
+    assert!(!t.busy());
+}
+
+#[test]
+fn synchronized_line_feed_does_not_reuse_the_previous_shell_prompt() {
+    let mut t = Terminal::new(100, 15);
+    t.receive(b"log\r\n".repeat(150).as_slice());
+    t.receive(b"$ ");
+    t.submit();
+    t.receive(b"\x1b[?2026hcd /tmp\r\n");
+    assert!(t.busy());
+    t.receive(b"user@host:/tmp$ \x1b[?2026l");
+    assert!(!t.busy());
+}
+
+#[test]
 fn selection_and_literal_search_work_in_scrollback() {
     let mut t = Terminal::new(100, 15);
     assert_eq!(

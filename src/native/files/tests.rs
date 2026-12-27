@@ -101,6 +101,35 @@ fn streamed_logs_reuse_the_live_reader_without_file_io() {
 }
 
 #[test]
+fn docker_log_controls_are_decoded_after_joining_frames() {
+    let mut f = files();
+    let request = json!({"op":"componentStream","tool":"docker","action":"logs","name":"api"});
+    let id = f.preview_stream(request)[0]["streamId"].clone();
+    let frame = |s: &str| json!({"type":"streamData","streamId":id,"text":s,"done":false});
+    for part in [
+        "\x1b",
+        "[3",
+        "2m启动",
+        "\x1b[0",
+        "m\t",
+        "\x1b]52;c;dGVzdA==",
+    ] {
+        f.receive(&frame(part));
+    }
+    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "启动\t");
+    f.receive(&frame("\x07ok\u{202e}!\nplain\x00line\n"));
+    assert_eq!(
+        f.update(Msg::CopyDraft)[0]["text"],
+        "启动\tok !\nplain line"
+    );
+    let Some(Dialog::Preview(p)) = &f.dialog else {
+        panic!("missing live preview");
+    };
+    assert_eq!(dialogs::displayed_line(&p.rows[0]), "启动\tok !");
+    assert_eq!(dialogs::displayed_line(&p.rows[1]), "plain line");
+}
+
+#[test]
 fn stream_errors_stop_delivery_and_refresh_can_retry() {
     let mut f = files();
     let request = json!({"op":"componentStream","tool":"docker","action":"logs","name":"api"});
@@ -641,4 +670,86 @@ fn unconfirmed_save_keeps_the_draft_until_explicit_discard() {
     assert_eq!(f.update(Msg::CopyDraft)[0]["text"], out[0]["text"]);
     f.update(Msg::Discard);
     assert!(!f.dirty() && !f.overlay_open());
+}
+
+#[test]
+fn copy_fallback_requires_an_explicit_save_and_a_matching_reply() {
+    for segment in [false, true] {
+        let mut f = if segment {
+            let (mut f, _) = open_preview("head", "initial", 0, false);
+            f.update(Msg::EditSegment);
+            f
+        } else {
+            let mut f = files();
+            f.select("file.log", false, false);
+            let id = f.update(Msg::Action("open"))[0]["openId"].clone();
+            f.receive(&json!({"type":"editor","path":"/srv/file.log","openId":id,
+                "token":"rev1","text":"initial"}));
+            f
+        };
+        f.update(Msg::Edit(text_editor::Action::Edit(
+            text_editor::Edit::Insert('新'),
+        )));
+        let mut expected = f.update(Msg::Save).remove(0);
+        assert!(expected.get("asCopy").is_none());
+        let error = json!({"type":"fileError","op":expected["op"],"path":expected["path"],
+            "token":expected["token"],"copyAvailable":true,"text":"copy only"});
+        let reply = json!({"type":"savedCopy","op":expected["op"],"path":expected["path"],
+            "token":expected["token"],"copyPath":"/srv/new.log"});
+        assert!(f.receive(&reply).is_empty() && f.saving());
+        assert!(f.receive(&error).is_empty());
+        assert!(f.dirty() && !f.saving() && f.overlay().is_some());
+        expected["asCopy"] = json!(true);
+        let shortcut = keyboard::Event::KeyPressed {
+            key: Key::Character("s".into()),
+            modified_key: Key::Character("s".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyS),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::COMMAND,
+            text: None,
+            repeat: false,
+        };
+        assert_eq!(f.key(shortcut), [expected.clone()]);
+        assert!(f.update(Msg::Save).is_empty());
+        for field in ["token", "op", "path"] {
+            let mut stale = reply.clone();
+            stale[field] = json!("old");
+            assert!(f.receive(&stale).is_empty() && f.saving());
+        }
+        let mut stale = reply.clone();
+        stale["type"] = json!(if segment { "segmentSaved" } else { "saved" });
+        assert!(f.receive(&stale).is_empty() && f.saving());
+        let mut retry = error;
+        retry["copyAvailable"] = json!(false);
+        f.receive(&retry);
+        assert_eq!(f.update(Msg::Save), [expected]);
+        let out = f.receive(&reply);
+        assert!(!f.dirty() && !f.overlay_open());
+        assert_eq!(out[0], json!({"op":"list","path":"/srv"}));
+        assert_eq!(out[1]["op"], "toast");
+        assert!(field(&out[1], "text").contains("/srv/new.log"));
+    }
+}
+
+#[test]
+fn unconfirmed_copy_is_blocked_and_cancel_only_applies_before_commit() {
+    let (mut f, token) = open_preview("head", "ab", 0, false);
+    f.update(Msg::EditSegment);
+    f.update(Msg::Edit(text_editor::Action::Edit(
+        text_editor::Edit::Insert('新'),
+    )));
+    f.update(Msg::Save);
+    let mut error = json!({"type":"fileError","op":"saveSegment","path":"/srv/file.log",
+        "token":token,"copyAvailable":true,"text":"copy only"});
+    f.receive(&error);
+    assert_eq!(f.update(Msg::Save)[0]["asCopy"], true);
+    assert_eq!(f.update(Msg::CancelSegment)[0]["op"], "cancelSegment");
+    assert!(f.update(Msg::CancelSegment).is_empty());
+    error["unconfirmed"] = json!(true);
+    error["text"] = json!("unknown");
+    f.receive(&error);
+    assert!(f.update(Msg::Save).is_empty());
+    assert_eq!(f.error, "unknown");
+    assert!(f.dirty() && !f.saving());
+    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "新ab");
 }

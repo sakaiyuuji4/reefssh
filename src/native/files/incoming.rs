@@ -273,7 +273,7 @@ impl Files {
                 if let Some(Dialog::Preview(p)) = &self.dialog
                     && p.path == path
                     && m["token"] == p.token
-                    && p.edit.as_ref().is_some_and(|ed| ed.pending)
+                    && p.edit.as_ref().is_some_and(|ed| ed.pending && !ed.as_copy)
                 {
                     let mut out = self.start_preview(path.to_owned(), p.mode);
                     out.extend(self.reload(&[parent(path)]));
@@ -292,10 +292,33 @@ impl Files {
                 }
             }
             "created" | "moved" | "renamed" | "chmod" => return self.mutation(m),
+            "savedCopy" => {
+                let copy = field(m, "copyPath");
+                if self
+                    .dialog
+                    .as_ref()
+                    .and_then(Dialog::editor)
+                    .is_some_and(|ed| ed.matches_copy(m))
+                    && copy.starts_with('/')
+                    && !copy.ends_with('/')
+                    && copy != path
+                {
+                    self.dialog = None;
+                    self.error.clear();
+                    let mut out = self.reload(&[parent(copy)]);
+                    out.push(toast(crate::trf!(
+                        "副本已保存到 {}",
+                        "Copy saved to {}",
+                        display(copy)
+                    )));
+                    return out;
+                }
+            }
             "saved" => {
                 if let Some(Dialog::Editor(ed)) = &mut self.dialog
                     && path == ed.path
                     && ed.pending
+                    && !ed.as_copy
                 {
                     ed.pending = false;
                     ed.discard = false;
@@ -316,8 +339,7 @@ impl Files {
                             && let Some(ed) = &mut p.edit
                             && ed.pending
                         {
-                            ed.pending = false;
-                            ed.blocked = m["unconfirmed"] == true;
+                            ed.save_error(m);
                             if ed.blocked {
                                 p.failed = true;
                             }
@@ -381,9 +403,9 @@ impl Files {
                         if let Some(Dialog::Editor(ed)) = &mut self.dialog
                             && ed.pending
                             && (path.is_empty() || ed.path == path)
+                            && (m["token"].is_null() || m["token"] == ed.token)
                         {
-                            ed.pending = false;
-                            ed.blocked = m["unconfirmed"] == true;
+                            ed.save_error(m);
                             self.error = reason.into();
                             return vec![];
                         }

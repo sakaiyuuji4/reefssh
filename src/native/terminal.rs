@@ -146,6 +146,7 @@ impl Terminal {
 
     pub fn submit(&mut self) {
         self.submitted = Some(self.cursor_row());
+        self.filter.line_feed = false;
         self.bottom();
     }
 
@@ -155,11 +156,25 @@ impl Terminal {
             self.filter.prompt = false;
         }
         let Some(origin) = self.submitted else { return };
-        if self.alternate() || self.filter.executing || self.cursor_row() == origin {
+        if self.alternate() || self.filter.executing {
+            return;
+        }
+        // At the bottom of a full history, a newline scrolls the grid in
+        // place. Ignore buffered sync output until the new row is visible.
+        if self.cursor_row() == origin
+            && (!self.filter.line_feed || self.parser.sync_bytes_count() != 0)
+        {
             return;
         }
         let cursor = self.term.grid().cursor.point;
-        if cursor.column.0 == 0 {
+        // Most output chunks end in ordinary text. Avoid building the
+        // whole row unless it could actually be a shell prompt.
+        let row = &self.term.grid()[cursor.line];
+        let tail = (0..cursor.column.0)
+            .rev()
+            .map(|i| row[Column(i)].c)
+            .find(|c| !c.is_whitespace());
+        if !matches!(tail, Some('$' | '#' | '❯' | '➜' | '%')) {
             return;
         }
         let line = self.term.bounds_to_string(

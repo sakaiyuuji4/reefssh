@@ -695,6 +695,27 @@ async fn copy(task: &Arc<Task>, sftp: &SftpSession, slot: Option<Slot>) -> Resul
     task.save().await
 }
 
+fn batch_result(results: [Result<()>; PARALLEL]) -> Result<()> {
+    let mut errors: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    // Retry the batch only if every unfinished file can safely be retried.
+    if errors.len() == 1 || errors.iter().all(stream::retryable) {
+        return Err(errors.swap_remove(0));
+    }
+    errors.sort_by_key(|e| (!e.is::<stream::UnconfirmedUpload>(), stream::retryable(e)));
+    let text = errors
+        .iter()
+        .map(|e| format!("{e:#}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if errors[0].is::<stream::UnconfirmedUpload>() {
+        return Err(anyhow::Error::msg(stream::UnconfirmedUpload(text)));
+    }
+    Err(anyhow::Error::msg(text))
+}
+
 // Wait for sibling files to reach their own checkpoint on errors. The next
 // attempt opens a fresh channel and processes only the unfinished items.
 async fn run_batch(task: &Arc<Task>, session: &Session) -> Result<()> {
@@ -761,14 +782,12 @@ async fn run_batch(task: &Arc<Task>, session: &Session) -> Result<()> {
             return Ok(());
         }
         let mut slots = pending.into_iter();
-        let results = tokio::join!(
+        let (a, b, c) = tokio::join!(
             copy(task, &sftp, slots.next()),
             copy(task, &sftp, slots.next()),
             copy(task, &sftp, slots.next())
         );
-        results.0?;
-        results.1?;
-        results.2?;
+        batch_result([a, b, c])?;
     }
 }
 
@@ -885,7 +904,21 @@ fn restore(dir: &Path, emit: &Emit) -> Result<HashMap<String, Arc<Task>>> {
     Ok(tasks)
 }
 
-async fn prepare(cmd: Value, dir: PathBuf, emit: Emit) -> Result<Option<Arc<Task>>> {
+async fn prepare(mut cmd: Value, dir: PathBuf, emit: Emit) -> Result<Option<Arc<Task>>> {
+    if cmd["op"] == "download" {
+        let selected = serde_json::from_value(cmd["downloadDir"].take())?;
+        // <application data>/transfers/<account>. Check before files::prepare
+        // creates any directories, then Task::load checks the resolved root.
+        let data_dir = dir
+            .ancestors()
+            .nth(2)
+            .context(tr("传输路径无效", "Invalid transfer path"))?
+            .to_owned();
+        let path =
+            tokio::task::spawn_blocking(move || crate::store::download_path(selected, &data_dir))
+                .await??;
+        cmd["downloadDir"] = json!(path);
+    }
     let Some(queue) = files::prepare(&cmd).await? else {
         return Ok(None);
     };
@@ -1025,10 +1058,11 @@ impl Manager {
                 task.notify("complete", &text);
                 self.tasks.remove(&key);
             }
-            Err(_) if task.stop.load(Relaxed) => task.notify(
-                "paused",
-                tr("传输已暂停，可继续", "Transfer paused. You can resume it."),
-            ),
+            Err(e) if task.stop.load(Relaxed) && !e.is::<stream::UnconfirmedUpload>() => task
+                .notify(
+                    "paused",
+                    tr("传输已暂停，可继续", "Transfer paused. You can resume it."),
+                ),
             Err(e) => task.notify(
                 "failed",
                 &crate::trf!("传输失败 · {e:#}", "Transfer failed · {e:#}"),
@@ -1089,6 +1123,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch_retries_only_when_every_failure_is_transient() {
+        let timeout = || Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        assert!(batch_result([Ok(()), Ok(()), Ok(())]).is_ok());
+        let retry = batch_result([timeout(), Ok(()), timeout()]).unwrap_err();
+        assert!(stream::retryable(&retry));
+        let denied = Err(anyhow::anyhow!("access denied"));
+        let failure = batch_result([timeout(), denied, Ok(())]).unwrap_err();
+        assert!(!stream::retryable(&failure));
+        assert!(failure.to_string().starts_with("access denied"));
+    }
+
+    #[test]
+    fn unconfirmed_uploads_survive_sibling_errors_in_any_slot() {
+        let unknown = |path: &str| {
+            Err(anyhow::Error::msg(stream::UnconfirmedUpload(
+                path.to_owned(),
+            )))
+        };
+        for slot in 0..PARALLEL {
+            let mut results = [
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()),
+                unknown("/data/one"),
+                unknown("/data/two"),
+            ];
+            results.swap(0, slot);
+            let failure = batch_result(results).unwrap_err();
+            assert!(failure.is::<stream::UnconfirmedUpload>());
+            assert!(!stream::retryable(&failure));
+            assert!(failure.to_string().contains("/data/one"));
+            assert!(failure.to_string().contains("/data/two"));
+        }
+    }
+
+    #[test]
     fn tiny_files_share_a_progress_interval_and_keep_the_final_name() {
         let now = Instant::now();
         let mut view = View::default();
@@ -1139,6 +1207,7 @@ mod tests {
         ));
         fs::create_dir(&path)?;
         let root = Scratch(path);
+        fs::create_dir(root.0.join("settings"))?;
         let cmd = json!({"op":"download","downloadDir":root.0.join("downloads"),
             "path":"/a","paths":["/a","/b","/c"]});
         let task = prepare(
@@ -1149,6 +1218,22 @@ mod tests {
         .await?
         .unwrap();
         Ok((root, task))
+    }
+
+    #[tokio::test]
+    async fn download_rejects_internal_path_before_creating_it() -> Result<()> {
+        let (root, task) = fixture().await?;
+        let internal = root.0.join("settings/not-created");
+        let cmd = json!({"op":"download","downloadDir":internal,"path":"/a"});
+        let result = prepare(
+            cmd,
+            root.0.join("settings/transfers/host"),
+            task.emit.clone(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!internal.exists());
+        Ok(())
     }
 
     #[tokio::test]

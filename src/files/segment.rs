@@ -1,9 +1,10 @@
 //! A preview keeps line fingerprints, not an open handle or another text cache.
-//! Use a server-side splice when available. A restricted server can use the
-//! same verified save protocol entirely over SFTP.
+//! Only an exchange can tell us what we actually displaced. SFTP-only
+//! servers support a separate, explicitly requested private copy.
 use super::*;
 use crate::connection::Emit;
 use crate::connection::Session;
+use iced::futures::StreamExt;
 use std::collections::VecDeque;
 use std::sync::{
     Arc,
@@ -13,6 +14,23 @@ use std::sync::{
 type Hash = [u8; 32];
 
 mod sftp;
+
+#[derive(Debug)]
+pub(super) struct CopyAvailable;
+
+impl std::fmt::Display for CopyAvailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr(
+            "服务器不支持安全替换，原文件未改动。可另存副本。",
+            "The server cannot safely replace this file. Save a copy instead.",
+        ))
+    }
+}
+
+pub(super) enum Published {
+    Original(Hash),
+    Copy(String),
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Lines {
@@ -150,12 +168,38 @@ async fn writable(sftp: &SftpSession, path: &str, attrs: &FileAttributes) -> Res
     Ok(file)
 }
 
-async fn match_bytes(file: &mut RemoteFile, offset: u64, expected: &[u8]) -> Result<()> {
-    io(file.seek(SeekFrom::Start(offset))).await?;
-    let mut buf = vec![0; expected.len().clamp(1, 32 * 1024)];
-    for chunk in expected.chunks(buf.len()) {
-        io(file.read_exact(&mut buf[..chunk.len()])).await?;
-        ensure!(&buf[..chunk.len()] == chunk, conflict());
+pub(super) async fn read_document(file: &mut RemoteFile, size: Option<u64>) -> Result<Vec<u8>> {
+    // Streams and virtual files may report zero or no size. Keep reading
+    // those sequentially and only pipeline known, bounded ranges.
+    let len = size.unwrap_or_default();
+    if len <= sftp::BLOCK as u64 || len > MAX_TEXT as u64 {
+        return read_text(file).await;
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    let chunks = sftp::blocks(file, 0..len, sftp::BLOCK);
+    tokio::pin!(chunks);
+    while let Some(chunk) = chunks.next().await {
+        bytes.extend_from_slice(&chunk?);
+    }
+    ensure!(
+        file_request(file.read_at(len, 1)).await?.is_empty(),
+        conflict()
+    );
+    as_text(&bytes)?;
+    Ok(bytes)
+}
+
+async fn match_bytes(file: &RemoteFile, offset: u64, expected: &[u8]) -> Result<()> {
+    let end = offset
+        .checked_add(expected.len() as u64)
+        .context(conflict())?;
+    let chunks = sftp::blocks(file, offset..end, sftp::BLOCK);
+    tokio::pin!(chunks);
+    for expected in expected.chunks(sftp::BLOCK) {
+        ensure!(
+            chunks.next().await.context(conflict())?? == expected,
+            conflict()
+        );
     }
     Ok(())
 }
@@ -247,7 +291,7 @@ impl Edits {
         let session = session.clone();
         let cursor = cursor.cloned();
         self.tasks.spawn(async move {
-            let result:Result<()> = async {
+            let result:Result<Published> = async {
                 ctl.check()?;
                 let sftp=timeout(SAVE_IDLE,crate::connection::open_sftp(&session)).await??;
                 let result=save(&session,&sftp,cursor.as_ref(),&ctl,&cmd).await;
@@ -256,13 +300,14 @@ impl Edits {
             }.await;
             ctl.state.store(DONE,Ordering::Release);
             let event=match result {
-                Ok(())=>json!({"type":"segmentSaved","path":ctl.path,"token":token}),
+                Ok(Published::Original(_))=>json!({"type":"segmentSaved","path":ctl.path,"token":token}),
+                Ok(Published::Copy(copy))=>json!({"type":"savedCopy","op":"saveSegment","path":ctl.path,"token":token,"copyPath":copy}),
                 Err(err)=>{
                     let denied=matches!(err.downcast_ref::<SftpError>(),Some(SftpError::Status(s)) if s.status_code == StatusCode::PermissionDenied)
                         ||err.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::PermissionDenied);
                     let unconfirmed=err.is::<UnconfirmedSave>();
                     let text=if denied && !unconfirmed {tr("权限不足，请检查文件与所在目录的读写权限","Permission denied. Check the file and folder permissions.").to_owned()}else{format!("{err:#}")};
-                    json!({"type":"fileError","op":"saveSegment","path":ctl.path,"token":token,"text":text,"unconfirmed":unconfirmed})
+                    json!({"type":"fileError","op":"saveSegment","path":ctl.path,"token":token,"text":text,"unconfirmed":unconfirmed,"copyAvailable":err.is::<CopyAvailable>()})
                 }
             };
             (ctl.emit)(event);
@@ -276,7 +321,7 @@ async fn save(
     cursor: Option<&Preview>,
     ctl: &Control,
     cmd: &Value,
-) -> Result<()> {
+) -> Result<Published> {
     let path = ctl.path.as_str();
     let invalid = tr(
         "预览片段已失效，请刷新",
@@ -302,18 +347,22 @@ async fn save(
     let original = original.as_bytes();
     let attrs = regular(sftp, path).await?;
     ensure!(cursor.unchanged(&attrs), conflict());
-    let mut file = writable(sftp, path, &attrs).await?;
-    match_bytes(&mut file, offset, original).await?;
-    if data == original {
-        return io(file.close()).await;
+    let copy = cmd["asCopy"] == true;
+    if !copy {
+        let file = writable(sftp, path, &attrs).await?;
+        match_bytes(&file, offset, original).await?;
+        io(file.close()).await?;
+        if data == original {
+            return Ok(Published::Original(Sha256::digest(original).into()));
+        }
     }
-    io(file.close()).await?;
     publish(
         session,
         sftp,
         path,
         &attrs,
         Edit {
+            copy,
             offset,
             removed: original.len() as u64,
             expected: Sha256::digest(original).into(),
@@ -322,10 +371,10 @@ async fn save(
         Some(ctl),
     )
     .await
-    .map(|_| ())
 }
 
 struct Edit {
+    copy: bool,
     offset: u64,
     removed: u64,
     expected: Hash,
@@ -338,15 +387,32 @@ pub(crate) async fn replace_remote(
     expected_sha256: &Hash,
     data: &mut (impl AsyncRead + Unpin + Send),
 ) -> Result<Hash> {
+    match save_document(session, sftp, path, expected_sha256, data, false).await? {
+        Published::Original(hash) => Ok(hash),
+        Published::Copy(_) => bail!(unavailable()),
+    }
+}
+
+pub(super) async fn save_document(
+    session: &Session,
+    sftp: &SftpSession,
+    path: &str,
+    expected_sha256: &Hash,
+    data: &mut (impl AsyncRead + Unpin + Send),
+    copy: bool,
+) -> Result<Published> {
     let attrs = regular(sftp, path).await?;
     // Directory write access alone must not bypass a read-only target.
-    io(writable(sftp, path, &attrs).await?.close()).await?;
+    if !copy {
+        io(writable(sftp, path, &attrs).await?.close()).await?;
+    }
     publish(
         session,
         sftp,
         path,
         &attrs,
         Edit {
+            copy,
             offset: 0,
             removed: attrs.size.context(conflict())?,
             expected: *expected_sha256,
@@ -381,7 +447,7 @@ async fn reply(stream: &mut (impl AsyncRead + Unpin), expected: &[u8]) -> Result
                 "权限不足或无法保留原文件权限",
                 "Insufficient permissions or file permissions cannot be preserved."
             )),
-            b'U' => bail!(unavailable()),
+            b'U' if expected == b"X" => bail!(CopyAvailable),
             b'E' => bail!(tr(
                 "服务器写入失败，请检查剩余空间和文件状态",
                 "Remote write failed. Check free space and the file."
@@ -441,6 +507,9 @@ impl Save<'_> {
     }
 
     fn confirmed<T>(&self, result: Result<T>) -> Result<T> {
+        if result.as_ref().is_err_and(|e| e.is::<CopyAvailable>()) {
+            return result;
+        }
         let backup = &self.backup;
         result
             .with_context(|| {
@@ -471,7 +540,6 @@ impl Save<'_> {
         &self,
         file: &mut RemoteFile,
         source: &mut (impl AsyncRead + Unpin + Send),
-        mut complete: Option<&mut Sha256>,
     ) -> Result<(Hash, u64)> {
         let mut hash = Sha256::new();
         let mut len = 0u64;
@@ -484,9 +552,6 @@ impl Save<'_> {
             }
             io(file.write_all(&buf[..n])).await?;
             hash.update(&buf[..n]);
-            if let Some(all) = &mut complete {
-                all.update(&buf[..n]);
-            }
             len += n as u64;
         }
         Ok((hash.finalize().into(), len))
@@ -517,7 +582,7 @@ impl Save<'_> {
                     }
                     _ => {
                         let _ = channel.close().await;
-                        bail!(unavailable())
+                        bail!(CopyAvailable)
                     }
                 }
             }
@@ -531,7 +596,7 @@ impl Save<'_> {
         mut file: RemoteFile,
         source: &mut (impl AsyncRead + Unpin + Send),
     ) -> Result<Hash> {
-        let (hash, len) = self.upload(&mut file, source, None).await?;
+        let (hash, len) = self.upload(&mut file, source).await?;
         finish(file).await?;
         self.building()?;
         let attrs = self.attrs;
@@ -559,18 +624,13 @@ impl Save<'_> {
         self.confirmed(
             async {
                 io(stream.write_all(b"commit\n")).await?;
-                let linked = reply(&mut stream, b"XK").await? == b'X';
+                reply(&mut stream, b"X").await?;
                 let current = regular(self.sftp, self.path).await?;
                 let backup = regular(self.sftp, &self.backup).await?;
                 ensure!(
                     same_access(&current, attrs)
                         && current.size == Some(size - self.edit.removed + len)
-                        && if linked {
-                            unchanged(attrs, &backup)
-                        } else {
-                            backup.size == attrs.size
-                                && backup.permissions.is_some_and(|m| m & 0o077 == 0)
-                        },
+                        && unchanged(attrs, &backup),
                     conflict()
                 );
                 io(stream.write_all(b"finish\n")).await?;
@@ -590,11 +650,24 @@ async fn publish(
     edit: Edit,
     source: &mut (impl AsyncRead + Unpin + Send),
     ctl: Option<&Control>,
-) -> Result<Hash> {
+) -> Result<Published> {
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!(unavailable()))?;
     let stem = format!(".reefssh-{:032x}", u128::from_be_bytes(nonce));
-    let temp = child(parent(path), &format!("{stem}.part"))?;
+    let temp = if edit.copy {
+        let base = path
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches('.');
+        let base = base
+            .get(..base.len().min(200))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("file");
+        child(parent(path), &format!("{base}{stem}.copy"))?
+    } else {
+        child(parent(path), &format!("{stem}.part"))?
+    };
     let backup = child(parent(path), &format!("{stem}.bak"))?;
     let save = Save {
         session,
@@ -612,6 +685,17 @@ async fn publish(
         save.edit.offset <= size && save.edit.removed <= size - save.edit.offset,
         conflict()
     );
+    save.check()?;
+    if save.edit.copy {
+        let file = save.create(&save.temp).await?;
+        return match save.via_sftp(file, source).await {
+            Ok(()) => Ok(Published::Copy(save.temp)),
+            Err(err) => {
+                let _ = file_request(sftp.remove_file(save.temp.as_str())).await;
+                Err(err)
+            }
+        };
+    }
     ensure!(
         attrs.permissions.unwrap_or_default() & 0o7000 == 0,
         tr(
@@ -622,28 +706,23 @@ async fn publish(
 
     // Only probe while nothing has been sent. After an uncertain write or
     // rename, never retry the operation using another mechanism.
-    let fast = if !path.contains(['\n', '\r'])
-        && attrs.uid.is_some()
-        && attrs.gid.is_some()
-        && attrs.mtime.is_some()
-        && attrs.permissions.is_some()
-        && size <= i64::MAX as u64
-    {
-        save.command("REEFSSH_SAFE_SAVE_V2", include_str!("publish.sh"))
-            .await
-            .ok()
-    } else {
-        None
-    };
+    ensure!(
+        !path.contains(['\n', '\r'])
+            && attrs.uid.is_some()
+            && attrs.gid.is_some()
+            && attrs.mtime.is_some()
+            && attrs.permissions.is_some()
+            && size <= i64::MAX as u64,
+        CopyAvailable
+    );
+    let stream = save
+        .command("REEFSSH_SAFE_SAVE_V2", include_str!("publish.sh"))
+        .await?;
     save.check()?;
     let file = save.create(&save.temp).await?;
-    let result = if let Some(stream) = fast {
-        save.via_shell(stream, file, source).await
-    } else {
-        save.via_sftp(file, source).await
-    };
+    let result = save.via_shell(stream, file, source).await;
     let _ = file_request(sftp.remove_file(save.temp)).await;
-    result
+    result.map(Published::Original)
 }
 
 #[cfg(test)]

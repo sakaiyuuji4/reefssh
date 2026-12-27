@@ -1736,8 +1736,12 @@ impl App {
                     self.focus_terminal();
                     self.panel = None;
                 }
+                let flushed = matches!(m, terminal::Msg::FlushSync) && !self.low();
                 if let Some(s) = self.sessions.get_mut(&id) {
-                    out = s.term.update(m)
+                    out = s.term.update(m);
+                    if flushed && !s.term.busy() {
+                        out.extend(s.files.shell_prompt());
+                    }
                 }
             }
             Msg::Files(id, m) if sid == id => {

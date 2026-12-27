@@ -399,28 +399,28 @@ pub(crate) fn outside_data_dir(resolved: &Path, internal: &Path) -> bool {
     !resolved.starts_with(internal)
 }
 
+// Even the OS default folder may be a network share. Resolve it on a
+// blocking worker using an owned snapshot, never through a locked Store.
+pub(crate) fn download_path(selected: Option<PathBuf>, data_dir: &Path) -> Result<PathBuf> {
+    let path = match selected {
+        Some(path) => path,
+        None => dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+            .context(tr(
+                "未找到下载目录，请在设置中选择文件夹",
+                "Download folder not found. Choose a folder in Settings.",
+            ))?
+            .join("ReefSSH"),
+    };
+    check_download_path(&path, data_dir)?;
+    Ok(path)
+}
+
 impl Store {
-    pub fn downloads(&self) -> Result<PathBuf> {
-        self.download_path(self.data.download_dir.as_deref())
-    }
-    pub fn download_path(&self, selected: Option<&Path>) -> Result<PathBuf> {
-        let path = match selected {
-            Some(path) => path.to_owned(),
-            None => dirs::download_dir()
-                .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
-                .context(tr(
-                    "未找到下载目录，请在设置中选择文件夹",
-                    "Download folder not found. Choose a folder in Settings.",
-                ))?
-                .join("ReefSSH"),
-        };
-        check_download_path(
-            &path,
-            self.path
-                .parent()
-                .context(tr("数据目录无效", "Invalid data directory"))?,
-        )?;
-        Ok(path)
+    pub fn data_dir(&self) -> Result<&Path> {
+        self.path
+            .parent()
+            .context(tr("数据目录无效", "Invalid data directory"))
     }
     pub fn transfer_dir(&self) -> PathBuf {
         self.path.with_file_name("transfers")
@@ -619,25 +619,20 @@ mod tests {
         let internal = root.join("data");
         let outside = root.join("data-backup");
         fs::create_dir_all(internal.join("transfers"))?;
-        let mut store = Store::load(internal.join("connections.json"))?;
-        assert_eq!(store.download_path(Some(&outside))?, outside);
+        let store = Store::load(internal.join("connections.json"))?;
+        let data_dir = store.data_dir()?;
+        assert_eq!(download_path(Some(outside.clone()), data_dir)?, outside);
         for path in [
             &internal,
             &internal.join("transfers"),
             &internal.join("WebView/new"),
         ] {
-            assert!(store.download_path(Some(path)).is_err());
-            store.data.download_dir = Some(path.to_owned());
-            assert!(store.downloads().is_err());
+            assert!(download_path(Some(path.to_owned()), data_dir).is_err());
         }
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&internal, &outside)?;
-            assert!(
-                store
-                    .download_path(Some(&outside.join("not-created-yet")))
-                    .is_err()
-            );
+            assert!(download_path(Some(outside.join("not-created-yet")), data_dir).is_err());
         }
         drop(store);
         fs::remove_dir_all(root)?;

@@ -1,238 +1,164 @@
-//! Restricted SSH accounts may allow the SFTP subsystem but no commands.
-//! Rebuild a sibling in bounded chunks, keeping the original path live.
+//! SFTP v3 cannot conditionally replace a path. Only write the private,
+//! exclusively created copy, and verify it before reporting its name.
 use super::*;
+use iced::futures::{Stream, StreamExt, stream, stream::FuturesOrdered};
+use std::ops::Range;
 
-const BLOCK: usize = 32 * 1024;
+pub(super) const BLOCK: usize = 32 * 1024;
+const WINDOW: usize = 4;
 
-struct Staged {
-    original: Hash,
-    payload: Hash,
-    replacement: Hash,
-    size: u64,
+pub(super) fn blocks(
+    file: &RemoteFile,
+    range: Range<u64>,
+    block: usize,
+) -> impl Stream<Item = Result<Vec<u8>>> + '_ {
+    let end = range.end;
+    stream::iter(range.step_by(block))
+        .map(move |start| async move {
+            let len = (end - start).min(block as u64) as usize;
+            let mut bytes = file_request(file.read_at(start, len)).await?;
+            while bytes.len() < len {
+                ensure!(!bytes.is_empty(), conflict());
+                let at = start + bytes.len() as u64;
+                let more = file_request(file.read_at(at, len - bytes.len())).await?;
+                ensure!(!more.is_empty(), conflict());
+                bytes.extend_from_slice(&more);
+            }
+            Ok(bytes)
+        })
+        .buffered(WINDOW)
 }
 
 impl Save<'_> {
-    async fn copy_range(
+    // Hash in file order even when SFTP replies arrive out of order. Every
+    // positional write must be acknowledged, including gaps before the tail.
+    async fn consume(
         &self,
-        source: &mut RemoteFile,
-        mut count: u64,
+        chunks: impl Stream<Item = Result<Vec<u8>>> + Send,
         digest: &mut Sha256,
-        mut target: Option<&mut RemoteFile>,
-        mut extra: Option<&mut Sha256>,
-    ) -> Result<()> {
-        let mut buf = vec![0u8; BLOCK];
-        while count != 0 {
+        dest: Option<(&RemoteFile, u64)>,
+    ) -> Result<u64> {
+        tokio::pin!(chunks);
+        let mut writes = FuturesOrdered::new();
+        let mut len = 0u64;
+        loop {
             self.check()?;
-            let chunk = &mut buf[..count.min(BLOCK as u64) as usize];
-            io(source.read_exact(chunk)).await?;
-            digest.update(&*chunk);
-            if let Some(other) = &mut extra {
-                other.update(&*chunk);
-            }
-            if let Some(file) = &mut target {
-                io(file.write_all(chunk)).await?;
-            }
-            count -= chunk.len() as u64;
-        }
-        Ok(())
-    }
-
-    async fn verify_handle(&self, file: &mut RemoteFile, size: u64, hash: Hash) -> Result<()> {
-        io(file.seek(SeekFrom::Start(0))).await?;
-        let mut actual = Sha256::new();
-        self.copy_range(file, size, &mut actual, None, None).await?;
-        ensure!(
-            io(file.read(&mut [0])).await? == 0 && Hash::from(actual.finalize()) == hash,
-            conflict()
-        );
-        Ok(())
-    }
-
-    async fn verify_path(&self, name: &str, size: u64, hash: Hash, old: bool) -> Result<()> {
-        let check = |attrs: &FileAttributes| {
-            attrs.size == Some(size)
-                && same_access(self.attrs, attrs)
-                && (!old || unchanged(self.attrs, attrs))
-        };
-        ensure!(check(&regular(self.sftp, name).await?), conflict());
-        let mut file = file_request(self.sftp.open(name)).await?;
-        ensure!(check(&file_request(file.metadata()).await?), conflict());
-        self.verify_handle(&mut file, size, hash).await?;
-        io(file.close()).await?;
-        ensure!(check(&regular(self.sftp, name).await?), conflict());
-        Ok(())
-    }
-
-    async fn stage(
-        &self,
-        old: &mut RemoteFile,
-        mut out: RemoteFile,
-        data: &mut (impl AsyncRead + Unpin + Send),
-    ) -> Result<Staged> {
-        let size = self.attrs.size.context(conflict())?;
-        let edit = &self.edit;
-        let mut original = Sha256::new();
-        let mut selected = Sha256::new();
-        let mut replacement = Sha256::new();
-        self.copy_range(
-            old,
-            edit.offset,
-            &mut original,
-            Some(&mut out),
-            Some(&mut replacement),
-        )
-        .await?;
-        self.copy_range(old, edit.removed, &mut original, None, Some(&mut selected))
-            .await?;
-        ensure!(Hash::from(selected.finalize()) == edit.expected, conflict());
-        let (payload, len) = self.upload(&mut out, data, Some(&mut replacement)).await?;
-        self.building()?;
-        self.copy_range(
-            old,
-            size - edit.offset - edit.removed,
-            &mut original,
-            Some(&mut out),
-            Some(&mut replacement),
-        )
-        .await?;
-        ensure!(io(old.read(&mut [0])).await? == 0, conflict());
-        io(out.flush()).await?;
-
-        // FSETSTAT updates the open handle, even if another client renames it.
-        let created = file_request(out.metadata()).await?;
-        let mut access = FileAttributes::empty();
-        if (created.uid, created.gid) != (self.attrs.uid, self.attrs.gid) {
-            access.uid = Some(self.attrs.uid.context(conflict())?);
-            access.gid = Some(self.attrs.gid.context(conflict())?);
-        }
-        if created.permissions != self.attrs.permissions || access.uid.is_some() {
-            access.permissions = Some(self.attrs.permissions.context(conflict())? & 0o777);
-            file_request(out.set_metadata(access)).await?;
-            file_request(out.sync_all()).await?;
-        }
-        ensure!(
-            same_access(self.attrs, &file_request(out.metadata()).await?),
-            conflict()
-        );
-        io(out.close()).await?;
-        let staged = Staged {
-            original: original.finalize().into(),
-            payload,
-            replacement: replacement.finalize().into(),
-            size: (size - edit.removed).checked_add(len).context(conflict())?,
-        };
-        self.verify_path(&self.temp, staged.size, staged.replacement, false)
-            .await?;
-        Ok(staged)
-    }
-
-    async fn backup(&self, old: &mut RemoteFile, size: u64, digest: Hash) -> Result<bool> {
-        let linked = match file_request(self.sftp.hardlink(self.path, self.backup.as_str())).await {
-            Ok(supported) => supported,
-            Err(SftpError::Status(s))
-                if matches!(
-                    s.status_code,
-                    StatusCode::OpUnsupported | StatusCode::Failure | StatusCode::PermissionDenied
-                ) =>
-            {
-                false
-            }
-            Err(e) => return Err(e.into()),
-        };
-        if !linked {
-            // Servers lacking hard links still get a recoverable private copy.
-            let mut backup = self.create(&self.backup).await?;
-            let result: Result<()> = async {
-                io(old.seek(SeekFrom::Start(0))).await?;
-                let mut hash = Sha256::new();
-                self.copy_range(old, size, &mut hash, Some(&mut backup), None)
-                    .await?;
-                ensure!(Hash::from(hash.finalize()) == digest, conflict());
-                finish(backup).await?;
-                let mut check = file_request(self.sftp.open(self.backup.as_str())).await?;
-                self.verify_handle(&mut check, size, digest).await?;
-                io(check.close()).await
-            }
-            .await;
-            if let Err(err) = result {
-                let _ = file_request(self.sftp.remove_file(self.backup.as_str())).await;
-                return Err(err);
+            let Some(chunk) = chunks.next().await else {
+                break;
+            };
+            let bytes = chunk?;
+            digest.update(&bytes);
+            let pos = len;
+            len = len.checked_add(bytes.len() as u64).context(conflict())?;
+            if let Some((file, offset)) = dest {
+                let at = offset.checked_add(pos).context(conflict())?;
+                writes.push_back(file_request(file.write_at(at, bytes)));
+                if writes.len() == WINDOW {
+                    writes.next().await.context(conflict())??;
+                }
             }
         }
-        Ok(linked)
-    }
-
-    async fn rename(&self) -> Result<()> {
-        // Only Ok(false) means no request was sent. Do not replay a rename
-        // when the server might have applied it and lost the response.
-        if file_request(self.sftp.posix_rename(&self.temp, self.path)).await? {
-            return Ok(());
+        while let Some(result) = writes.next().await {
+            result?;
         }
-        const MOVE: &str = r#"
-            command -v mv >/dev/null 2>&1 || exit 1
-            printf R
-            IFS= read -r from && IFS= read -r to || exit 1
-            [ -f "$from" ] && [ ! -L "$from" ] && [ -f "$to" ] && [ ! -L "$to" ] ||
-                { printf C; exit 1; }
-            if mv -f "$from" "$to"; then printf S; else printf E; fi
-        "#;
-        if !self.path.contains(['\n', '\r'])
-            && let Ok(mut stream) = self.command("REEFSSH_MOVE_V1", MOVE).await
-        {
-            io(stream.write_all(format!("{}\n{}\n", self.temp, self.path).as_bytes())).await?;
-            return reply(&mut stream, b"S").await.map(|_| ());
-        }
-        // Some v3 servers implement replacement in plain RENAME. If they
-        // refuse, leave the live path alone. Never unlink it to force a retry.
-        file_request(self.sftp.rename(self.temp.as_str(), self.path))
-            .await
-            .context(unavailable())
+        Ok(len)
     }
 
     pub(super) async fn via_sftp(
         &self,
         file: RemoteFile,
         data: &mut (impl AsyncRead + Unpin + Send),
-    ) -> Result<Hash> {
+    ) -> Result<()> {
+        self.check()?;
+        let created = file_request(file.metadata()).await?;
+        ensure!(
+            created.file_type().is_file()
+                && created.size == Some(0)
+                && created.permissions.is_some_and(|p| p & 0o7777 == 0o600),
+            tr("无法创建私有副本", "Cannot create a private copy.")
+        );
+        let block = BLOCK.min(file.write_limit());
+        ensure!(block > 0, unavailable());
         let size = self.attrs.size.context(conflict())?;
-        let mut old = file_request(self.sftp.open(self.path)).await?;
+        let old = file_request(self.sftp.open(self.path)).await?;
         ensure!(
             unchanged(self.attrs, &file_request(old.metadata()).await?),
             conflict()
         );
-        let staged = self.stage(&mut old, file, data).await?;
-        let linked = self.backup(&mut old, size, staged.original).await?;
-        let prepare = async {
-            if linked {
-                self.verify_path(&self.backup, size, staged.original, true)
-                    .await?;
-            }
-            self.verify_path(self.path, size, staged.original, true)
-                .await?;
-            self.begin_commit()
-        }
-        .await;
-        if let Err(e) = prepare {
-            let _ = file_request(self.sftp.remove_file(self.backup.as_str())).await;
-            return Err(e);
-        }
-        self.confirmed(
-            async {
-                self.rename().await?;
-                self.verify_path(self.path, staged.size, staged.replacement, false)
-                    .await?;
-                // Keep the old handle open across the rename. A writer targeting
-                // the former inode must not be silently reported as a clean save.
-                self.verify_handle(&mut old, size, staged.original).await?;
-                io(old.close()).await?;
-                if linked {
-                    self.verify_path(&self.backup, size, staged.original, true)
-                        .await?;
-                }
-                file_request(self.sftp.remove_file(self.backup.as_str())).await?;
-                Ok(staged.payload)
-            }
-            .await,
+
+        let from = self.edit.offset;
+        let end = from + self.edit.removed;
+        let mut selected = Sha256::new();
+        self.consume(blocks(&old, from..end, BLOCK), &mut selected, None)
+            .await?;
+        ensure!(
+            Hash::from(selected.finalize()) == self.edit.expected,
+            conflict()
+        );
+
+        let mut replacement = Sha256::new();
+        self.consume(
+            blocks(&old, 0..from, block),
+            &mut replacement,
+            Some((&file, 0)),
         )
+        .await?;
+        let chunks = stream::try_unfold(data, |data| async move {
+            let mut buf = vec![0; block];
+            let n = io(data.read(&mut buf)).await?;
+            buf.truncate(n);
+            Ok::<_, anyhow::Error>((n != 0).then_some((buf, data)))
+        });
+        let len = self
+            .consume(chunks, &mut replacement, Some((&file, from)))
+            .await?;
+        self.building()?;
+        let total = (size - self.edit.removed)
+            .checked_add(len)
+            .context(conflict())?;
+        self.consume(
+            blocks(&old, end..size, block),
+            &mut replacement,
+            Some((&file, from + len)),
+        )
+        .await?;
+        ensure!(
+            unchanged(self.attrs, &file_request(old.metadata()).await?),
+            conflict()
+        );
+        io(old.close()).await?;
+        file_request(file.sync_all()).await?;
+        let saved = file_request(file.metadata()).await?;
+        ensure!(
+            saved.size == Some(total) && same_access(&created, &saved),
+            conflict()
+        );
+        io(file.close()).await?;
+
+        ensure!(
+            unchanged(&saved, &regular(self.sftp, &self.temp).await?),
+            conflict()
+        );
+        let copy = file_request(self.sftp.open(self.temp.as_str())).await?;
+        ensure!(
+            unchanged(&saved, &file_request(copy.metadata()).await?),
+            conflict()
+        );
+        let mut actual = Sha256::new();
+        self.consume(blocks(&copy, 0..total, BLOCK), &mut actual, None)
+            .await?;
+        ensure!(
+            actual.finalize() == replacement.finalize()
+                && file_request(copy.read_at(total, 1)).await?.is_empty(),
+            conflict()
+        );
+        io(copy.close()).await?;
+        ensure!(
+            unchanged(&saved, &regular(self.sftp, &self.temp).await?)
+                && unchanged(self.attrs, &regular(self.sftp, self.path).await?),
+            conflict()
+        );
+        self.begin_commit()?;
+        Ok(())
     }
 }

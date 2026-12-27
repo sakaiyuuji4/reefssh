@@ -100,6 +100,38 @@ fn stop_rechecks_identity_after_refresh_pause_and_disconnect() {
 }
 
 #[test]
+fn paused_table_keeps_sidebar_stops_live_and_rejects_reused_pids() {
+    let mut m = Monitor::default();
+    m.receive(&sample());
+    m.update(Msg::Pause);
+    let summary = |start| {
+        json!({"type":"metrics","data":{"summary":true,"boot":120,
+            "processes":[{"pid":2,"start":start,"command":"worker"}]}})
+    };
+    m.receive(&summary(88));
+    assert_eq!(m.frame().processes[1].command, "node");
+    assert!(m.stop_target((120, 2, 31)).is_none());
+    // A missing entry in a partial ranking does not mean it exited.
+    assert_eq!(m.stop_target((120, 3, 32)).unwrap().command, "bash");
+
+    let id = (120, 2, 88);
+    m.update(Msg::Context(id));
+    m.update(Msg::AskStop(id));
+    assert!(matches!(&m.menu, Some(ProcessMenu::Confirm(_, name)) if name == "worker"));
+    m.receive(&summary(89));
+    assert!(m.update(Msg::ConfirmStop(id)).is_empty());
+
+    let next = (120, 2, 89);
+    m.update(Msg::Context(next));
+    m.update(Msg::AskStop(next));
+    assert_eq!(
+        m.update(Msg::ConfirmStop(next)),
+        [json!({"op":"stopProcess","pid":2,"start":89})]
+    );
+    assert!(m.paused());
+}
+
+#[test]
 fn sidebar_stop_uses_raw_ticks_and_rejects_missing_or_protected_identities() {
     let mut m = Monitor::default();
     let ticks = 9_007_199_254_740_993_u64;

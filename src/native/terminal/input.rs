@@ -10,6 +10,7 @@ pub(super) struct OscFilter {
     payload: Vec<u8>,
     pub(super) executing: bool,
     pub(super) prompt: bool,
+    pub(super) line_feed: bool,
 }
 
 impl OscFilter {
@@ -50,13 +51,18 @@ impl OscFilter {
                 } else {
                     parser.advance(term, b"\x1b");
                 }
-            } else if let Some(at) = bytes.iter().position(|b| *b == 0x1b) {
-                parser.advance(term, &bytes[..at]);
-                self.escape = true;
-                bytes = &bytes[at + 1..];
             } else {
-                parser.advance(term, bytes);
-                break;
+                let at = bytes.iter().position(|b| *b == 0x1b).unwrap_or(bytes.len());
+                let (plain, rest) = bytes.split_at(at);
+                if !self.line_feed {
+                    self.line_feed = plain.contains(&b'\n');
+                }
+                parser.advance(term, plain);
+                if rest.is_empty() {
+                    break;
+                }
+                self.escape = true;
+                bytes = &rest[1..];
             }
         }
     }

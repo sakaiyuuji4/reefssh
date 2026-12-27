@@ -1,7 +1,7 @@
 use crate::{
     connection::{Connection, Emit, Storage},
     i18n::{Language, tr},
-    store::{Profile, recordable},
+    store::{Profile, download_path, recordable},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -249,18 +249,20 @@ impl Hub {
                     );
                 }
                 let db = self.storage.lock().unwrap();
-                emit(json!({
+                let init = json!({
                     "type":"init", "profiles":db.data.profiles, "options":db.data.options,
                     "savedPasswords":db.data.saved_passwords(),
-                    "downloadPath":db.downloads().ok(), "customDownload":db.data.download_dir.is_some(),
+                    "downloadPath":db.data.download_dir, "customDownload":db.data.download_dir.is_some(),
                     "commands":db.data.commands, "notes":db.data.notes, "groups":db.data.groups
-                }));
+                });
+                drop(db);
+                emit(init);
             }
             "chooseDownloads" | "resetDownloads" | "openDownloads" => {
                 let storage = self.storage.clone();
                 let action = op.to_owned();
                 self.rt.spawn_blocking(move || {
-                    if let Err(e) = download_settings(&storage, &action, &emit) {
+                    if let Err(e) = download_settings(storage, &action, &emit) {
                         emit(json!({"type":"notice","text":format!("{e:#}")}));
                     }
                 });
@@ -269,7 +271,9 @@ impl Hub {
                 let db = self.storage.lock().unwrap();
                 let opt = &db.data.options;
                 if op == "download" {
-                    cmd["downloadDir"] = json!(db.downloads()?);
+                    // Ignore any client-supplied destination. The transfer
+                    // worker resolves and checks this preference before use.
+                    cmd["downloadDir"] = json!(db.data.download_dir);
                 }
                 cmd["limit"] = json!(if op == "download" {
                     opt["downloadLimit"].as_u64().unwrap_or(0).min(1048576)
@@ -277,6 +281,7 @@ impl Hub {
                     0
                 });
                 cmd["retries"] = json!(opt["retries"].as_u64().unwrap_or(3).min(6));
+                drop(db);
                 self.sessions
                     .get_mut(&id)
                     .context(tr("会话未连接", "Not connected"))?
@@ -654,9 +659,19 @@ impl Hub {
         Ok(())
     }
 }
-fn download_settings(storage: &Storage, action: &str, emit: &Emit) -> Result<()> {
+fn download_settings(storage: Storage, action: &str, emit: &Emit) -> Result<()> {
+    let (current, data_dir) = {
+        let db = storage.lock().unwrap();
+        (db.data.download_dir.clone(), db.data_dir()?.to_owned())
+    };
+    // A network lookup or an open folder picker may outlive the window.
+    let weak = Arc::downgrade(&storage);
+    drop(storage);
     if action == "openDownloads" {
-        let path = storage.lock().unwrap().downloads()?;
+        let path = download_path(current, &data_dir)?;
+        if weak.strong_count() == 0 {
+            return Ok(());
+        }
         std::fs::create_dir_all(&path).context(tr(
             "无法创建下载目录",
             "Could not create the download folder",
@@ -675,11 +690,7 @@ fn download_settings(storage: &Storage, action: &str, emit: &Emit) -> Result<()>
         return Ok(());
     }
     let selected = if action == "chooseDownloads" {
-        let mut picker =
-            rfd::FileDialog::new().set_title(tr("选择下载目录", "Select download folder"));
-        if let Ok(dir) = storage.lock().unwrap().downloads() {
-            picker = picker.set_directory(dir);
-        }
+        let picker = rfd::FileDialog::new().set_title(tr("选择下载目录", "Select download folder"));
         let Some(path) = picker.pick_folder() else {
             return Ok(());
         };
@@ -691,12 +702,14 @@ fn download_settings(storage: &Storage, action: &str, emit: &Emit) -> Result<()>
     } else {
         None
     };
-    let mut db = storage.lock().unwrap();
-    let path = db.download_path(selected.as_deref())?;
-    db.change(|data| data.download_dir = selected)?;
-    emit(
-        json!({"type":"downloads","downloadPath":path,"customDownload":db.data.download_dir.is_some()}),
-    );
+    let custom = selected.is_some();
+    let path = download_path(selected, &data_dir)?;
+    if let Some(storage) = weak.upgrade() {
+        storage.lock().unwrap().change(|data| {
+            data.download_dir = custom.then(|| path.clone());
+        })?;
+        emit(json!({"type":"downloads","downloadPath":path,"customDownload":custom}));
+    }
     Ok(())
 }
 #[cfg(test)]
@@ -742,6 +755,37 @@ mod tests {
             let _ = fs::remove_file(self.0.with_extension("lock"));
             let _ = fs::remove_dir(self.0.parent().unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn init_and_download_dispatch_only_snapshot_the_preference() {
+        let scratch = Scratch::new("download-snapshot");
+        let storage = Arc::new(Mutex::new(Store::load(scratch.0.clone()).unwrap()));
+        // Forbidden at transfer time. An eager check here would drop the
+        // display path or fail before replacing the untrusted destination.
+        let selected = scratch.0.with_file_name("internal");
+        storage.lock().unwrap().data.download_dir = Some(selected.clone());
+        let check = storage.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut hub = Hub::new(
+            storage.clone(),
+            Arc::new(move |msg| {
+                if msg["type"] == "init" {
+                    assert!(check.try_lock().is_ok());
+                    tx.send(msg).unwrap();
+                }
+            }),
+            Handle::current(),
+        );
+        hub.handle_value(json!({"op":"init"}));
+        assert_eq!(rx.try_recv().unwrap()["downloadPath"], json!(selected));
+        let mut cmd = json!({"op":"download","downloadDir":"spoof"});
+        assert!(hub.route("download", 1, &mut cmd).is_err()); // No SSH session.
+        assert_eq!(cmd["downloadDir"], json!(selected));
+        storage.lock().unwrap().data.download_dir = None;
+        assert!(hub.route("download", 1, &mut cmd).is_err());
+        assert!(cmd["downloadDir"].is_null());
+        hub.flush_history().unwrap();
     }
 
     #[tokio::test]

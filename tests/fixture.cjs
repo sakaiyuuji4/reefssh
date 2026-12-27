@@ -61,7 +61,8 @@ const editPath = '/tmp/edit/config.yaml';
 const editWrites = [];
 let rejectEditPublish = false;
 let saveFault = '';
-let saveTraffic = { read: 0, write: 0 };
+const emptyTraffic = () => ({ read: 0, write: 0, readRequests: 0, writeRequests: 0 });
+let saveTraffic = emptyTraffic();
 const nativeSave = () => saveFault.startsWith('sftp-only') || saveFault === 'bare-linux';
 // Keep the BOM, CRLF, multibyte offsets and unterminated last line visible to
 // the test independently of any normalization performed by the text editor.
@@ -156,30 +157,10 @@ function openSshSaveExtensions(s) {
     s.outgoing.window -= packet.length - version.length;
     protocol.channelData(id, packet);
   };
-  s.on('EXTENDED', (id, name, data) => {
-    if (!extensions.includes(name)) return s.status(id, S.OP_UNSUPPORTED);
-    if (!data || data.length < 8) return s.status(id, S.BAD_MESSAGE);
-    const split = 4 + data.readUInt32BE();
-    if (split + 4 > data.length || split + 4 + data.readUInt32BE(split) !== data.length)
-      return s.status(id, S.BAD_MESSAGE);
-    const from = data.toString('utf8', 4, split);
-    const to = data.toString('utf8', split + 4);
-    if (!files.has(from) || !files.has(editPath)) return s.status(id, S.NO_SUCH_FILE);
-    if (name === link) {
-      if (from !== editPath || posix.dirname(to) !== '/tmp/edit' || !to.endsWith('.bak') || files.has(to))
-        return s.status(id, S.FAILURE);
-      files.set(to, files.get(from));
-      if (saveFault === 'sftp-only-conflict') changeEditInPlace();
-    } else {
-      if (to !== editPath || posix.dirname(from) !== '/tmp/edit' || !from.endsWith('.part'))
-        return s.status(id, S.FAILURE);
-      // The writer still holds the original inode after the name is replaced.
-      const old = files.get(to);
-      files.set(to, files.get(from));
-      files.delete(from);
-      if (saveFault === 'sftp-only-late-conflict') changeEditInPlace(old);
-    }
-    s.status(id, S.OK);
+  // Even advertised hard links and POSIX rename are not conditional replacement.
+  s.on('EXTENDED', (id, name) => {
+    editWrites.push(name);
+    s.status(id, S.OP_UNSUPPORTED);
   });
 }
 function sftpServer(s) {
@@ -343,7 +324,20 @@ function sftpServer(s) {
       }
     }
     const chunk = data.subarray(off, off + n);
-    if (item.name === editPath) saveTraffic.read += chunk.length;
+    if (item.name === editPath || item.name.endsWith('.copy')) saveTraffic.readRequests++;
+    if (!item.ready && ((item.name.endsWith('.copy') && saveFault === 'sftp-only-window') ||
+          (item.name === editPath && saveFault === 'editor-window'))) {
+      item.reads ??= [];
+      const sent = off ? chunk : chunk.subarray(0, 153);
+      saveTraffic.read += sent.length;
+      item.reads.push([id, sent]);
+      if (item.reads.length === 4) {
+        item.ready = true;
+        for (const [request, bytes] of item.reads.reverse()) s.data(request, bytes);
+      }
+      return;
+    }
+    if (item.name === editPath || item.name.endsWith('.copy')) saveTraffic.read += chunk.length;
     if (item.name === previewPath) previewBytes += chunk.length;
     s.data(id, chunk);
   });
@@ -351,8 +345,9 @@ function sftpServer(s) {
     const item = get(h);
     if (!item || !(item.flags & F.WRITE)) return fail(id);
     const f = item.file;
-    if (item.name.endsWith('.part') && item.name.startsWith('/tmp/edit/')) {
+    if (/\.(part|copy)$/.test(item.name) && item.name.startsWith('/tmp/edit/')) {
       saveTraffic.write += b.length;
+      saveTraffic.writeRequests++;
       if (saveFault === 'write-error' || saveFault === 'sftp-only-write-error') {
         resize(f, Math.min(8192, b.length));
         b.copy(f.data);
@@ -607,7 +602,11 @@ function editServer(ch) {
       if (old.data.length !== spec.size || hash(old.data.subarray(spec.offset, end)) !== spec.expected) return finish('C');
       const data = Buffer.concat([old.data.subarray(0,spec.offset), delta.data, old.data.subarray(end)]);
       proposed = { ...old, data, mtime: now() };
-      if (saveFault === 'slow') setTimeout(() => ch.write('P'), 220);
+      if (saveFault === 'heartbeat') {
+        const timer = setInterval(() => ch.write('.'), 250);
+        setTimeout(() => { clearInterval(timer); ch.write('P'); }, 2100);
+        ch.once('close', () => clearInterval(timer));
+      } else if (saveFault === 'slow') setTimeout(() => ch.write('P'), 220);
       else ch.write('P');
     } else if (line === 'commit') {
       if (rejectEditPublish) { rejectEditPublish = false; return finish('E'); }
@@ -616,8 +615,15 @@ function editServer(ch) {
       if (saveFault === 'concurrent') old.data = Buffer.concat([old.data, Buffer.from('concurrent append\n')]);
       if (saveFault === 'lost-before') { ch.end(); return; }
       if (files.get(spec.path) !== old || before !== hash(old.data) || old === linkSource) return finish('C');
-      files.set(backup, old);
+      if (saveFault === 'exchange-unavailable') return finish('U');
+      if (saveFault === 'exchange-race') {
+        const other = { ...old, data:Buffer.from(old.data) };
+        changeEditInPlace(other);
+        files.set(spec.path, other);
+      }
+      files.set(backup, files.get(spec.path));
       files.set(spec.path, proposed);
+      if (files.get(backup) !== old) return finish('C');
       if (old === lostWrite) return; // Lost exchange acknowledgement.
       if (saveFault === 'lost-after') { ch.end(); return; }
       ch.write('X');
@@ -720,24 +726,6 @@ function server(hostKey) {
                 info.command.includes('python3')) return no();
             return editServer(ok());
           }
-          if (info.command.startsWith('# REEFSSH_MOVE_V1\n')) {
-            if (saveFault !== 'bare-linux') return no();
-            const ch = ok();
-            const input = createInterface({input: ch});
-            let from;
-            input.on('line', to => {
-              if (from === undefined) { from = to; return; }
-              if (to === editPath && posix.dirname(from) === '/tmp/edit' &&
-                  from.endsWith('.part') && files.has(from)) {
-                files.set(to,files.get(from));
-                files.delete(from);
-                ch.write('S');
-              } else ch.write('C');
-              ch.end();
-            });
-            ch.write('R');
-            return;
-          }
           if (info.command.includes('__REEFSSH_LOAD__')) {
             requests.light++;
             if (
@@ -822,13 +810,19 @@ control.on('line', (line) => {
   if (line.startsWith('fault:')) {
     saveFault = line.slice(6);
     if (nativeSave()) files.get(editPath).gid = 1001;
-    if (saveFault === 'large') files.get(editPath).data = Buffer.from('a\n'.repeat(524288));
+    if (saveFault === 'large' || saveFault === 'sftp-only-window') files.get(editPath).data = Buffer.from('a\n'.repeat(524288));
+    if (saveFault === 'editor-window') files.get(editPath).data = Buffer.from('0123456789abcdef\n'.repeat(16384));
     if (saveFault === 'write-error') files.get(editPath).data = Buffer.from('a'.repeat(24575) + '\n');
     console.log(JSON.stringify({ armed: true }));
   }
-  if (line === 'edit-reset') { saveTraffic = { read: 0, write: 0 }; console.log('{}'); }
+  if (line === 'edit-reset') { saveTraffic = emptyTraffic(); console.log('{}'); }
   if (line === 'edit-traffic') console.log(JSON.stringify({ ...saveTraffic, length: files.get(editPath).data.length }));
   if (line === 'edit-backup') console.log(JSON.stringify({ text: [...files].find(([k])=>k.endsWith('.bak'))?.[1].data.toString() }));
+  if (line === 'edit-copy') {
+    const [path, file] = [...files].find(([k]) => k.endsWith('.copy')) || [];
+    console.log(JSON.stringify(file ? { path, mode: file.mode, size: file.data.length,
+      text: file.data.toString('utf8', 0, 4096) } : {}));
+  }
   if (line === 'edit-reject' || line === 'edit-armed') console.log(JSON.stringify({ armed: rejectEditPublish }));
   if (line === 'edit-snapshot' || line === 'edit-concurrent') {
     const file = files.get(editPath);

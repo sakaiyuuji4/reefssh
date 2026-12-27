@@ -689,6 +689,15 @@ fn upload_size(attrs: &FileAttributes) -> Result<u64> {
     Ok(size)
 }
 
+#[derive(Debug)]
+pub(crate) struct UnconfirmedUpload(pub String);
+
+impl std::fmt::Display for UnconfirmedUpload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 async fn upload(
     sftp: &SftpSession,
     path: &Path,
@@ -757,7 +766,12 @@ async fn upload(
     sftp.rename(temp.as_str(), target.as_str())
         .await
         .map_err(|e| {
-            anyhow::anyhow!(crate::trf!("无法确认上传结果，请先核对目标文件 {target}。不会自动重试发布 · {e}", "Upload not confirmed. Check {target} first. Finalizing the upload will not be retried automatically. {e}"))
+            // A timeout after RENAME is not safe to retry. Keep its diagnostic
+            // without exposing the transport error as a retryable source.
+            anyhow::Error::msg(UnconfirmedUpload(crate::trf!(
+                "无法确认上传结果，请先核对目标文件 {target}。不会自动重试发布 · {e}",
+                "Upload not confirmed. Check {target} first. Finalizing the upload will not be retried automatically. {e}"
+            )))
         })?;
     ctl.progress(name, total, total);
     Ok(())

@@ -108,7 +108,8 @@ fn check_manager_paint(language: Language) {
     }
     assert_eq!(changed, 0, "a covered control painted over the manager");
     for action in [
-        "idle", "select", "scroll", "sample", "wheel", "wheel", "close", "reopen",
+        "idle", "select", "scroll", "sample", "wheel", "wheel", "close", "terminal", "quiet",
+        "reopen",
     ] {
         let before = r.layers().to_vec();
         let start = Instant::now();
@@ -149,6 +150,8 @@ fn check_manager_paint(language: Language) {
                 }
             }
             "close" => step(&mut app, Msg::Monitor(id, monitor::Msg::Close)),
+            "terminal" => app.receive(json!({"id":id,"type":"output",
+                "text":"\x1b[32mworker ready\x1b[0m  cpu 2%  memory 512 MiB\r\n".repeat(100)})),
             "reopen" => step(&mut app, Msg::Monitor(id, monitor::Msg::Manage)),
             _ => {}
         }
@@ -171,7 +174,10 @@ fn check_manager_paint(language: Language) {
             areas.len(),
             start.elapsed()
         );
-        if action == "idle" {
+        if action == "terminal" {
+            assert!(!areas.is_empty(), "incoming output needs a repaint");
+        }
+        if matches!(action, "idle" | "quiet") {
             assert!(areas.is_empty(), "unchanged frame requested a repaint");
         }
         // Exercise all interactions in CI. Pixel comparisons with system

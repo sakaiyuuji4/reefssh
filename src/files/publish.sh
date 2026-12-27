@@ -8,13 +8,24 @@ hash() {
     result=$(sha256sum < "$1") || return 1
     printf '%s' "${result%% *}"
 }
-stamp() { stat -c '%d:%i:%s:%Y:%y:%z:%u:%g:%a:%h' "$1"; }
+# Gather the metadata once per snapshot. Exchange changes only the last
+# field (ctime), which is excluded when comparing across the exchange.
+stamp() { stat -c '%s:%u:%g:%a:%Y:%h|%d:%i:%y|%z' "$1"; }
 # Unsupported commands are detected before requesting a patch.
-for tool in stat head tail sha256sum cat mv rm chmod; do
+for tool in stat head tail sha256sum cat rm chmod sleep; do
     command -v "$tool" >/dev/null 2>&1 || stop U
 done
 [ "$(printf ab | tail -c +2 | head -c 1)" = b ] || stop U
 [ "$(stat -c %s /dev/null)" = 0 ] || stop U
+case $(mv --help 2>/dev/null) in
+    *--exchange*) exchange() { mv -T --exchange --no-copy "$1" "$2"; } ;;
+    *)
+        # Older coreutils: use the local Linux syscall number if available.
+        perl -e '@INC = grep m{^/}, @INC; require "syscall.ph"; exit !($^O eq "linux" && defined &SYS_renameat2)' 2>/dev/null || stop U
+        exchange() {
+            perl -e '@INC = grep m{^/}, @INC; require "syscall.ph"; exit(syscall(&SYS_renameat2,-100,$ARGV[0],-100,$ARGV[1],2) != 0)' "$1" "$2"
+        } ;;
+esac
 printf R
 IFS= read -r path || stop C
 read -r stem size uid gid mode mtime offset remove length expected digest || stop C
@@ -29,64 +40,73 @@ cd -P "${parent:-/}" || stop D
 [ "$(pwd -P)" = "${parent:-/}" ] || stop C
 target=./${path##*/}
 part=./$stem.part
-out=./$stem.new
 backup=./$stem.bak
+clean=
+cleanup() {
+    kill "$pulse" 2>/dev/null || :
+    if [ "$clean" = yes ]; then rm -f "$backup"; fi
+}
+# Keep the SSH stream active during local disk work. The sleeper inherits
+# neither the control channel's input nor its output.
+(while sleep 3 >/dev/null; do printf . || break; done) </dev/null 2>/dev/null &
+pulse=$!
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 [ -f "$target" ] && [ ! -L "$target" ] && [ -w "$target" ] || stop D
 [ -f "$part" ] && [ ! -L "$part" ] || stop C
 before=$(stamp "$target") || stop C
-[ "$(stat -c '%s:%u:%g:%a:%Y:%h' "$target")" = "$size:$uid:$gid:$mode:$mtime:1" ] || stop C
+[ "${before%%|*}" = "$size:$uid:$gid:$mode:$mtime:1" ] || stop C
 [ "$(stat -c '%s:%a:%h' "$part")" = "$length:600:1" ] || stop C
-[ "$(hash "$part")" = "$digest" ] || stop C
+patch=$(stamp "$part") || stop C
 original=$(hash "$target") || stop E
 if [ "$offset" = 0 ] && [ "$remove" = "$size" ]; then
     selected=$original
 else
+    [ "$(hash "$part")" = "$digest" ] || stop C
     selected=$(tail -c "+$((offset + 1))" "$target" | head -c "$remove" | sha256sum) || stop E
     selected=${selected%% *}
 fi
 [ "$selected" = "$expected" ] || stop C
-[ ! -e "$out" ] && [ ! -L "$out" ] && [ ! -e "$backup" ] && [ ! -L "$backup" ] || stop C
+[ ! -e "$backup" ] && [ ! -L "$backup" ] || stop C
 
 # Build in an exclusive sibling. A short write never reaches the live file.
 set -C
 build() {
-    trap 'rm -f "$out"' EXIT
+    clean=yes
     head -c "$offset" "$target" && cat "$part" && tail -c "+$((offset + remove + 1))" "$target"
 }
-build > "$out" || stop E
-[ "$(stat -c %s "$out")" = "$((size - remove + length))" ] || stop E
-if [ "$(stat -c '%u:%g' "$out")" != "$uid:$gid" ]; then
-    chown "$uid:$gid" "$out" || stop D
+build > "$backup" || stop E
+[ "$(stamp "$part")" = "$patch" ] || stop C
+[ "$(stat -c %s "$backup")" = "$((size - remove + length))" ] || stop E
+if [ "$(stat -c '%u:%g' "$backup")" != "$uid:$gid" ]; then
+    chown "$uid:$gid" "$backup" || stop D
 fi
-chmod "$mode" "$out" || stop D
-[ "$(stat -c '%u:%g:%a:%h' "$out")" = "$uid:$gid:$mode:1" ] || stop D
-new=$(stamp "$out") || stop E
-proposed=$(hash "$out") || stop E
+chmod "$mode" "$backup" || stop D
+[ "$(stat -c '%u:%g:%a:%h' "$backup")" = "$uid:$gid:$mode:1" ] || stop D
+new=$(stamp "$backup") || stop E
+proposed=$(hash "$backup") || stop E
+if [ "$offset" = 0 ] && [ "$remove" = "$size" ]; then
+    [ "$proposed" = "$digest" ] || stop C
+fi
 [ "$(stamp "$target")" = "$before" ] || stop C
 printf P
 IFS= read -r answer && [ "$answer" = commit ] || stop C
-[ "$(stamp "$target")" = "$before" ] && [ "$(stamp "$out")" = "$new" ] || stop C
-# Link instead of moving the old path away. Keep the old inode through
-# confirmation so that a late write to an open descriptor is detectable.
-if ln "$target" "$backup" 2>/dev/null; then
-    ready=X
-    linked=$(stamp "$backup") || stop C
-    [ "$(hash "$backup")" = "$original" ] && [ "$(stamp "$target")" = "$linked" ] &&
-        [ "$target" -ef "$backup" ] || stop C
-else
-    # No hard links on this filesystem. A verified private copy still
-    # protects the original through a disconnect.
-    cat "$target" > "$backup" || stop E
-    ready=K
-    [ "$(hash "$backup")" = "$original" ] && [ "$(stamp "$target")" = "$before" ] || stop C
+[ "$(stamp "$target")" = "$before" ] && [ "$(stamp "$backup")" = "$new" ] || stop C
+# The path at .bak may belong to another writer from this point on.
+clean=
+if ! exchange "$backup" "$target"; then
+    if [ "$(stamp "$backup")" = "$new" ] && [ "$(stamp "$target")" = "$before" ]; then
+        clean=yes
+        stop U
+    fi
+    stop C
 fi
-[ ! -L "$target" ] && [ "$(stamp "$out")" = "$new" ] || stop C
-mv -f "$out" "$target" || stop E
-trap - EXIT
+[ -f "$target" ] && [ ! -L "$target" ] && [ -f "$backup" ] && [ ! -L "$backup" ] || stop C
 saved=$(stamp "$target") || stop C
 old=$(stamp "$backup") || stop C
+[ "${saved%|*}" = "${new%|*}" ] && [ "${old%|*}" = "${before%|*}" ] || stop C
 [ "$(hash "$backup")" = "$original" ] && [ "$(hash "$target")" = "$proposed" ] || stop C
-printf '%s' "$ready"
+printf X
 IFS= read -r answer && [ "$answer" = finish ] || stop C
 [ "$(stamp "$target")" = "$saved" ] && [ "$(stamp "$backup")" = "$old" ] || stop C
 rm -f "$backup" || stop E

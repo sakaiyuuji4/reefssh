@@ -98,12 +98,12 @@ Enable SFTP on the server to use **Files**. **User / Group** shows numeric UIDs 
 | Download | Select files and folders together with Ctrl on Windows or ⌘ on macOS, or use Shift for a range. Click **Download**. Local name conflicts get numbered suffixes. |
 | Upload | Browse to the destination and click **Upload** for files, or select **Upload folder** from the dropdown. Existing remote files and folders are never silently replaced or merged. |
 
-**Saving files** works over SSH with SFTP on Linux. No Python installation or manual setup is needed. If there is a conflict, keep your draft and check the remote file and any `.reefssh-*.bak` backup before retrying.
+**Saving files** does not require Python. If the server cannot safely replace the original, choose **Save a copy** in the built-in editor. External editing stops syncing and keeps the local draft. If a save is unconfirmed, check both the original path and the reported `.reefssh-*.bak` file before retrying. The backup may contain another editor’s changes.
 
 <details>
 <summary>How saving works and compatibility limits</summary>
 
-ReefSSH uses standard Linux tools to assemble files on the server, uploading only the selected range for segment edits. If those commands are unavailable, ReefSSH streams data over SFTP and may transfer the entire file. Saving stops if the server cannot replace the file while keeping the original path available.
+ReefSSH uploads the edited range, builds the new file on the server and checks the file displaced by an atomic exchange. It uses `mv --exchange` or the Linux system call through an existing Perl installation with `syscall.ph`. If exchange is unavailable, **Save a copy** creates a separate private file in the same folder over SFTP. This can transfer the entire file.
 
 You need read and write access to the file and permission to create and rename files in its directory. Allow space for a temporary copy and a backup. ReefSSH checks the owner, group and permission bits. Replacement can affect hard links, ACLs and extended attributes.
 

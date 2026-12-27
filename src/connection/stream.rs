@@ -61,9 +61,9 @@ impl Log {
                 }
             }
         }
-        let text = String::from_utf8_lossy(&self.bytes[..end])
-            .replace("\r\n", "\n")
-            .replace(components::unsafe_char, " ");
+        // The viewer joins partial rows before decoding ANSI. Replacing ESC or
+        // BEL here would turn control sequences into visible log content.
+        let text = String::from_utf8_lossy(&self.bytes[..end]).replace("\r\n", "\n");
         self.bytes.drain(..end);
         text
     }
@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn banner_header_and_unicode_at_every_byte_boundary() {
-        let bytes = "banner\r\nREEF_TEXT\n日志🐳\r\nREEF_TEXT\n尾\x1b".as_bytes();
+        let bytes = "banner\r\nREEF_TEXT\n\x1b[32m日志🐳\x1b[0m\r\nREEF_TEXT\n尾\x1b".as_bytes();
         for split in 0..=bytes.len() {
             let mut log = Log::default();
             log.append(&bytes[..split]).unwrap();
@@ -207,7 +207,7 @@ mod tests {
             log.append(&bytes[split..]).unwrap();
             log.finish(Some(0)).unwrap();
             text.push_str(&log.take(true));
-            assert_eq!(text, "日志🐳\nREEF_TEXT\n尾 ", "{split}");
+            assert_eq!(text, "\x1b[32m日志🐳\x1b[0m\nREEF_TEXT\n尾\x1b", "{split}");
         }
     }
 

@@ -125,6 +125,33 @@ fn terminal_clipboard_and_fullscreen_guards() {
     );
 }
 #[test]
+fn cd_follows_a_prompt_flushed_after_scrollback_fills() {
+    let (mut app, rx) = client();
+    let id = connect(&mut app);
+    app.receive(json!({"id":id,"type":"files","path":"/root","entries":[]}));
+    let output = |text: &str| json!({"id":id,"type":"output","text":text});
+    app.receive(output(&"log\r\n".repeat(3100)));
+    app.receive(output("root@host:~# "));
+    app.execute(id, "cd /data", true);
+    let sent = rx.try_iter().find(|c| c["op"] == "command").unwrap();
+    let token = sent["follow"].as_u64().unwrap();
+    app.receive(json!({"id":id,"type":"cdOrigin","token":token,"path":"/root","pid":123}));
+    app.receive(output("\x1b[?2026hcd /data\r\nroot@host:/data# "));
+    assert!(app.current().unwrap().term.busy());
+    assert!(!rx.try_iter().any(|c| c["op"] == "checkDirectory"));
+    step(&mut app, Msg::Terminal(id, terminal::Msg::FlushSync));
+    assert!(!app.current().unwrap().term.busy());
+    app.receive(output("\x1b[0m"));
+    let checks: Vec<_> = rx
+        .try_iter()
+        .filter(|c| c["op"] == "checkDirectory")
+        .collect();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["token"], token);
+    assert_eq!(checks[0]["pid"], 123);
+}
+
+#[test]
 fn cd_follows_only_a_matching_directory_and_respects_manual_navigation() {
     let (mut app, rx) = client();
     let id = connect(&mut app);

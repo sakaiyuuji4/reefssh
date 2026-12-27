@@ -306,6 +306,7 @@ impl Files {
                     | Msg::Cancel
                     | Msg::Edit(_)
                     | Msg::Save
+                    | Msg::CancelSegment
                     | Msg::CopyDraft
                     | Msg::Discard
             )
@@ -460,6 +461,7 @@ impl Files {
             Msg::Save => {
                 if let Some(ed) = self.dialog.as_mut().and_then(Dialog::editor_mut)
                     && !self.disconnected
+                    && !ed.blocked
                 {
                     self.error.clear();
                     return ed.request();

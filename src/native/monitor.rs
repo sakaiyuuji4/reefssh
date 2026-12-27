@@ -429,7 +429,18 @@ impl Monitor {
         {
             return None;
         }
-        self.frame()
+        // The sidebar stays live while the table is paused. A fresh PID
+        // always wins, even when its start time rules out the frozen row.
+        if let Some(p) = self.live.processes.iter().find(|p| p.pid == pid) {
+            return (p.start == Some(start)).then_some(p);
+        }
+        // Summary samples omit processes outside the sidebar rankings. Keep
+        // those frozen rows usable; the server checks start time before TERM.
+        let frozen = self.frozen.as_ref()?;
+        if !self.live.summary || frozen.boot != boot {
+            return None;
+        }
+        frozen
             .processes
             .iter()
             .find(|p| p.pid == pid && p.start == Some(start))
