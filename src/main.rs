@@ -2,11 +2,14 @@
 
 mod components;
 mod connection;
+mod credentials;
 mod files;
 mod hub;
 #[cfg(test)]
 mod integration_tests;
 mod metrics;
+#[cfg(all(test, windows))]
+mod password_tests;
 #[cfg(test)]
 mod perf_tests;
 mod permissions;
@@ -197,10 +200,11 @@ fn run() -> Result<()> {
             if req.uri() != "https://harbor.localhost/" && req.uri() != "harbor://localhost/" {
                 return;
             }
-            if req.body() == "quit" {
+            let body = zeroize::Zeroizing::new(req.into_body());
+            if body.as_str() == "quit" {
                 emit(json!({"type":"quit"}));
             } else {
-                hub.borrow_mut().handle(req.body());
+                hub.borrow_mut().handle(&body);
             }
         });
     #[cfg(windows)]

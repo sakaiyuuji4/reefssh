@@ -2984,6 +2984,7 @@ dependencies = [
  "dirs",
  "getrandom 0.4.4",
  "rfd",
+ "ring",
  "russh",
  "russh-sftp",
  "serde",

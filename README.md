@@ -31,7 +31,7 @@ Both installers let you open ReefSSH when installation finishes. Neither has a v
 ### First connection
 
 1. Start from **欢迎来到 ReefSSH** if your server list is empty and choose **新建 SSH 连接**. Subsequent launches show [your saved Linux servers](docs/home.png) with their names, addresses, and usernames. The installer contains no test servers, saved profiles, credentials, or plugins.
-2. Enter a name, host or IP address, SSH port (default `22`), and Linux username. Use a password or a local private key. Select **保存连接信息** to save the profile. Passwords, private key contents, and passphrases are never saved.
+2. Enter a name, host or IP address, SSH port (default `22`), and Linux username. Use a password or a local private key. **保存连接** saves the profile. To store an encrypted password after successful authentication, opt in to **记住密码** here or at the next password prompt. Private key contents and passphrases are never saved.
 3. Verify the server fingerprint through a trusted channel before accepting it. If the key changes, ReefSSH shows both fingerprints so you can investigate.
 4. Click a saved server to connect in the current quick-connect tab. Right-click to edit or remove it. The folder button opens a compact server list. Use **+** to start another session alongside the current one.
 5. Idle tabs close immediately. An active transfer or foreground program prompts for confirmation. With a custom shell prompt or limited process visibility, detection can be approximate. Drag a divider to resize a pane, or double-click it to restore the default.
@@ -126,6 +126,8 @@ Keep the entire data folder private. A single instance holds the configuration l
 - Notes and groups are plain text. History is session-only by default. Opt in to save up to 200 command-bar entries per connection, or start a command with a space to skip local history. Disabling persistent history clears its saved entries. The client skips common credentials in curl, MySQL, and authenticated URLs, but filters can miss secrets. Keep credentials out of saved commands.
 - History writes are batched. On macOS, the app restricts configuration and new download temporary files to the current account.
 - Process arguments are fetched only for a visible command-line column or the task manager. Access depends on server permissions. Some common secrets are masked, but others can remain visible.
+- Saved passwords are bound to the endpoint, username and verified SSH host key. Windows uses per-user [DPAPI](https://learn.microsoft.com/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata). macOS keeps an AES-256-GCM key in [Keychain](https://developer.apple.com/documentation/security/keychain-services). Only ciphertext is stored in `connections.json`. Someone with access to your unlocked desktop may be able to use the connection.
+- Right-click a profile and choose **忘记密码** to forget the password. Changing the endpoint, username, authentication method or trusted host key clears the old password. Renaming a profile keeps it. A rejected saved password is removed before another prompt.
 - Authentication supports passwords and private keys. Jump hosts and interactive MFA are not yet supported.
 
 ## Build from source

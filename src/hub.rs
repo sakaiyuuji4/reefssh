@@ -191,6 +191,7 @@ impl Hub {
                 let db = self.storage.lock().unwrap();
                 emit(json!({
                     "type":"init", "profiles":db.data.profiles, "options":db.data.options,
+                    "savedPasswords":db.data.saved_passwords(),
                     "downloadPath":db.downloads().ok(), "customDownload":db.data.download_dir.is_some(),
                     "commands":db.data.commands, "notes":db.data.notes, "groups":db.data.groups
                 }));
@@ -322,6 +323,14 @@ impl Hub {
                 self.pending.lock().unwrap().entries.remove(key);
                 emit(json!({"type":"historyCleared","key":key}));
             }
+            "forgetPassword" => {
+                let p: Profile = serde_json::from_value(cmd["profile"].take())?;
+                p.validate()?;
+                let mut db = self.storage.lock().unwrap();
+                ensure!(db.data.profiles.contains(&p), "原连接已被更改或移除");
+                db.forget_password(&p.id())?;
+                emit(db.data.password_event());
+            }
             "editProfile" => {
                 ensure!(
                     cmd["previous"].is_object() && cmd["profile"].is_object(),
@@ -347,8 +356,19 @@ impl Hub {
                         }
                     }
                     // Trust, history, notes and groups belong to their original keys.
-                    db.change(|data| data.profiles[index] = profile)?;
-                    json!({"type":"profiles","profiles":db.data.profiles,"edited":true})
+                    let changed = old_id != new_id || previous.key_path != profile.key_path;
+                    db.change(|data| {
+                        if changed {
+                            data.encrypted_passwords.remove(&old_id);
+                            data.encrypted_passwords.remove(&new_id);
+                        }
+                        data.profiles[index] = profile;
+                    })?;
+                    if changed {
+                        db.invalidate_password(&old_id);
+                        db.invalidate_password(&new_id);
+                    }
+                    json!({"type":"profiles","profiles":db.data.profiles,"edited":true,"savedPasswords":db.data.saved_passwords()})
                 };
                 emit(reply);
             }
@@ -357,7 +377,11 @@ impl Hub {
                 p.validate()?;
                 let key = p.id();
                 let mut db = self.storage.lock().unwrap();
+                let clear = op == "remove" || !p.key_path.is_empty();
                 db.change(|d| {
+                    if clear {
+                        d.encrypted_passwords.remove(&key);
+                    }
                     d.profiles.retain(|x| x.id() != p.id());
                     if op == "profile" {
                         d.profiles.insert(0, p)
@@ -365,10 +389,15 @@ impl Hub {
                         d.commands.remove(&p.id());
                     }
                 })?;
+                if clear {
+                    db.invalidate_password(&key);
+                }
                 if op == "remove" {
                     self.pending.lock().unwrap().entries.remove(&key);
                 }
-                emit(json!({"type":"profiles","profiles":db.data.profiles}));
+                emit(
+                    json!({"type":"profiles","profiles":db.data.profiles,"savedPasswords":db.data.saved_passwords()}),
+                );
             }
             "selectKey" => {
                 self.rt.spawn_blocking(move || {
@@ -570,7 +599,7 @@ mod tests {
         let reply = send(request);
         assert_eq!(
             reply,
-            json!({"type":"profiles","profiles":[first,new,last],"edited":true})
+            json!({"type":"profiles","profiles":[first,new,last],"edited":true,"savedPasswords":[]})
         );
         drop(send);
         let raw = fs::read_to_string(&scratch.0).unwrap();
@@ -579,6 +608,41 @@ mod tests {
         assert_eq!(persisted["profiles"], reply["profiles"]);
         for field in ["hosts", "commands", "groups", "notes"] {
             assert_eq!(persisted[field], initial[field]);
+        }
+    }
+
+    #[tokio::test]
+    async fn editing_and_removing_profiles_never_transfers_credentials() {
+        let scratch = Scratch::new("forget");
+        let p = json!({"name":"A","host":"one","port":22,"user":"u","keyPath":""});
+        let mut alias = p.clone();
+        alias["name"] = json!("B");
+        for field in ["host", "port", "user", "keyPath", "remove"] {
+            let key = "u@[one]:22";
+            let initial = json!({"profiles":[p],"hosts":{"[one]:22":"fp"},
+                "encrypted_passwords":{(key):"test-envelope"}});
+            fs::write(&scratch.0, initial.to_string()).unwrap();
+            let mut send = scratch.client();
+            let rename = send(json!({"op":"editProfile","previous":p,"profile":alias}));
+            assert_eq!(rename["savedPasswords"], json!([key]));
+            assert!(!rename.to_string().contains("test-envelope"));
+            let reply = if field == "remove" {
+                send(json!({"op":"remove","profile":alias}))
+            } else {
+                let mut change = alias.clone();
+                change[field] = if field == "port" {
+                    json!(2222)
+                } else {
+                    json!("other")
+                };
+                send(json!({"op":"editProfile","previous":alias,"profile":change}))
+            };
+            assert_eq!(reply["savedPasswords"], json!([]));
+            assert!(
+                !fs::read_to_string(&scratch.0)
+                    .unwrap()
+                    .contains("test-envelope")
+            );
         }
     }
 

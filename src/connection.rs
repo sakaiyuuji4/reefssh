@@ -1,5 +1,7 @@
 use crate::{
-    components, files, metrics,
+    components,
+    credentials::Credential,
+    files, metrics,
     store::{Profile, Store},
     transfer,
 };
@@ -25,7 +27,8 @@ use zeroize::Zeroizing;
 
 pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 pub type Storage = Arc<Mutex<Store>>;
-type SecretPrompt = Arc<Mutex<Option<oneshot::Sender<Zeroizing<String>>>>>;
+type LoginSecret = (Zeroizing<String>, bool);
+type SecretPrompt = Arc<Mutex<Option<oneshot::Sender<LoginSecret>>>>;
 const WAIT: Duration = Duration::from_secs(18);
 const LIGHT_INTERVAL: Duration = Duration::from_secs(30);
 const BACKGROUND_INTERVAL: Duration = Duration::from_secs(15);
@@ -126,10 +129,15 @@ impl client::Handler for Server {
             store.data.hosts.get(&self.endpoint) == old.as_ref(),
             "服务器密钥已在其他会话中更新，请重试"
         );
+        let before = store.data.encrypted_passwords.len();
         store.change(|data| {
+            data.forget_endpoint(&self.endpoint);
             data.hosts
                 .insert(self.endpoint.clone(), fingerprint.clone());
         })?;
+        if before != store.data.encrypted_passwords.len() {
+            (self.emit)(store.data.password_event());
+        }
         let _ = self.verified.set(fingerprint);
         Ok(true)
     }
@@ -199,8 +207,9 @@ impl Connection {
             server,
         };
         let size = dimensions(cmd);
+        let remember = cmd["rememberPassword"] == true && p.key_path.is_empty();
         let task = rt.spawn(async move {
-            let msg = match worker.start(p, password, size).await {
+            let msg = match worker.start(p, (password, remember), size).await {
                 Ok(()) => "会话已结束".to_owned(),
                 Err(e) => format!("{e:#}"),
             };
@@ -253,7 +262,7 @@ impl Connection {
                     .as_ref()
                     .and_then(|prompt| prompt.lock().unwrap().take())
                     .context("当前会话没有待确认的登录请求")?;
-                tx.send(value)
+                tx.send((value, cmd["rememberPassword"] == true))
                     .map_err(|_| anyhow::anyhow!("登录请求已过期"))?;
             }
             "trust" => {
@@ -335,10 +344,10 @@ fn dimensions(cmd: &Value) -> (u32, u32) {
 
 // A reply is accepted once, only after host-key verification. Session close
 // aborts the worker and drops the receiver without queuing a PTY command.
-async fn ask_secret(prompt: &SecretPrompt, emit: &Emit) -> Result<Zeroizing<String>> {
+async fn ask_secret(prompt: &SecretPrompt, emit: &Emit, reason: &str) -> Result<LoginSecret> {
     let (tx, rx) = oneshot::channel();
     *prompt.lock().unwrap() = Some(tx);
-    emit(json!({"type":"needSecret"}));
+    emit(json!({"type":"needSecret", "reason":reason}));
     let result = timeout(Duration::from_secs(120), rx).await;
     prompt.lock().unwrap().take();
     result
@@ -350,7 +359,7 @@ impl Worker {
     async fn start(
         self,
         p: Profile,
-        secret: Zeroizing<String>,
+        (secret, remember): LoginSecret,
         (cols, rows): (u32, u32),
     ) -> Result<()> {
         let Self {
@@ -367,6 +376,7 @@ impl Worker {
             settings,
         } = self;
         let account = p.id();
+        let storage = server.store.clone();
         let verified = server.verified.clone();
         let transfers_root = server.store.lock().unwrap().transfer_dir();
         let mut config = client::Config::default();
@@ -390,18 +400,67 @@ impl Worker {
         .context("SSH 握手未完成")?;
         let fingerprint = verified.get().context("未确认主机指纹")?;
         let auth = if p.key_path.is_empty() {
-            let secret = match &prompt {
-                Some(prompt) => ask_secret(prompt, &emit).await?,
-                None => secret,
+            // No password is decrypted before check_server_key has verified this host.
+            let mut from_store = false;
+            let saved = Credential::snapshot(&storage, &p, fingerprint);
+            let (mut password, mut remember) = match &prompt {
+                Some(prompt) => {
+                    let loaded = match &saved {
+                        Some(record) => record.load(&storage).await,
+                        None => Ok(None),
+                    };
+                    match loaded {
+                        Ok(Some(password)) => {
+                            from_store = true;
+                            (password, false)
+                        }
+                        Ok(None) => ask_secret(prompt, &emit, "").await?,
+                        Err(_) => {
+                            ask_secret(prompt, &emit, "无法读取已保存的密码，请重新输入").await?
+                        }
+                    }
+                }
+                None => (secret, remember),
             };
-            let auth = timeout(
-                WAIT,
-                session.authenticate_password(&p.user, secret.as_str()),
-            )
-            .await
-            .context("登录超时")??;
-            drop(secret);
-            auth
+            loop {
+                let save_to = remember
+                    .then(|| Credential::snapshot(&storage, &p, fingerprint))
+                    .flatten();
+                let auth = timeout(
+                    WAIT,
+                    session.authenticate_password(&p.user, password.as_str()),
+                )
+                .await
+                .context("登录超时")??;
+                if auth.success() {
+                    if remember {
+                        let result = match save_to {
+                            Some(record) => record.save(&storage, &emit, password).await,
+                            None => Err(anyhow::anyhow!("连接未保存")),
+                        };
+                        if result.is_err() {
+                            emit(json!({"type":"notice","text":"已登录，但未能加密保存密码"}));
+                        }
+                    }
+                    break auth;
+                }
+                if !from_store {
+                    break auth;
+                }
+                // Do not keep retrying a rejected credential. Network errors above
+                // leave the saved record untouched.
+                drop(password);
+                from_store = false;
+                if let Some(record) = &saved {
+                    record.rejected(&storage, &emit)?;
+                }
+                (password, remember) = ask_secret(
+                    prompt.as_ref().context("请重新连接")?,
+                    &emit,
+                    "已保存的密码未通过验证，请重新输入",
+                )
+                .await?;
+            }
         } else {
             let path = p.key_path.clone();
             let quick = prompt.is_some();
@@ -429,7 +488,7 @@ impl Worker {
             let key = if let (Some(prompt), Err(russh::keys::Error::KeyIsEncrypted)) =
                 (&prompt, &first)
             {
-                let phrase = ask_secret(prompt, &emit).await?;
+                let (phrase, _) = ask_secret(prompt, &emit, "").await?;
                 tokio::task::spawn_blocking(move || {
                     load_secret_key(p.key_path, Some(phrase.as_str()))
                 })

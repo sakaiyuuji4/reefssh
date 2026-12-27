@@ -76,6 +76,10 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
+        Self::with_observer(|_| {}).await
+    }
+
+    async fn with_observer(observe: impl Fn(&Value) + Send + Sync + 'static) -> Self {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let name = format!(
             "ssh-test-{}-{}",
@@ -105,6 +109,7 @@ impl Harness {
         let hub = Hub::new(
             Arc::new(Mutex::new(store)),
             Arc::new(move |msg| {
+                observe(&msg);
                 let _ = tx.send(msg);
             }),
             Handle::current(),
@@ -1473,4 +1478,144 @@ async fn quick_connect_prompts_after_trust_and_only_for_required_secrets() {
     let missing = h.scratch.0.join("missing.key");
     quick(&mut h, missing.to_str().unwrap());
     h.event("closed").await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn saved_password_requires_opt_in_valid_login_matching_identity_and_host_key() {
+    fn connect(h: &mut Harness, profile: &Value, manual: Option<(&str, bool)>) {
+        if h.id != 0 {
+            h.send(json!({"op":"close"}));
+            h.pending.clear();
+        }
+        h.id += 1;
+        let mut cmd = json!({"op":"connect","profile":profile,"quick":manual.is_none()});
+        if let Some((password, remember)) = manual {
+            cmd["password"] = json!(password);
+            cmd["rememberPassword"] = json!(remember);
+        }
+        h.send(cmd);
+    }
+
+    // Global replies have no session id. Ignore trailing PTY and monitor output.
+    async fn global(h: &mut Harness, cmd: Value, kind: &str) -> Value {
+        h.send(cmd);
+        timeout(WAIT, async {
+            loop {
+                let reply = h.rx.recv().await.expect("hub stopped");
+                if reply.get("id").is_none() {
+                    assert_eq!(reply["type"], kind);
+                    return reply;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for global {kind}"))
+    }
+
+    const REJECTED: &str = "loopback-invalid-password";
+    let events = Arc::new(Mutex::new(String::new()));
+    let log = events.clone();
+    let mut h = Harness::with_observer(move |msg| {
+        log.lock().unwrap().push_str(&msg.to_string());
+    })
+    .await;
+    let profile = json!({
+        "host":"127.0.0.1","port":h.server.port,"user":"dev","keyPath":"","name":"Loopback"
+    });
+    let key = format!("dev@[127.0.0.1]:{}", h.server.port);
+    let config = h.scratch.0.join("connections.json");
+    let stored = || {
+        let raw = fs::read_to_string(&config).unwrap();
+        assert!(!raw.contains(PASSWORD) && !raw.contains(REJECTED));
+        let db: Value = serde_json::from_str(&raw).unwrap();
+        db.get("encrypted_passwords").map(|map| {
+            assert_eq!(map.as_object().unwrap().len(), 1);
+            let encrypted = map[&key].as_str().unwrap();
+            assert!(!encrypted.is_empty() && encrypted != STANDARD.encode(PASSWORD));
+            encrypted.to_owned()
+        })
+    };
+
+    global(
+        &mut h,
+        json!({"op":"profile","profile":profile}),
+        "profiles",
+    )
+    .await;
+    connect(&mut h, &profile, Some((PASSWORD, false)));
+    h.trust(None, true).await;
+    assert!(stored().is_none());
+
+    connect(&mut h, &profile, None);
+    h.event("needSecret").await;
+    h.send(json!({"op":"provideSecret","password":PASSWORD,"rememberPassword":true}));
+    assert_eq!(
+        h.event("savedPasswords").await["savedPasswords"],
+        json!([key])
+    );
+    h.event("ready").await;
+    let first = stored().expect("prompted password was not saved");
+    let init = global(&mut h, json!({"op":"init"}), "init").await;
+    assert_eq!(init["savedPasswords"], json!([key]));
+
+    // A quick connection sends no password and must not prompt on a pinned host.
+    connect(&mut h, &profile, None);
+    h.event("ready").await;
+    h.shell("whoami", "dev").await;
+    let mut other = profile.clone();
+    other["user"] = json!("other");
+    global(&mut h, json!({"op":"profile","profile":other}), "profiles").await;
+    connect(&mut h, &other, None);
+    h.event("needSecret").await;
+    assert!(stored().is_some());
+
+    // Accepting a replacement key must never replay the old password.
+    let previous = h.server.fingerprint.clone();
+    h.rotate().await;
+    connect(&mut h, &profile, None);
+    let changed = h.event("hostKey").await;
+    assert_eq!(changed["previous"], previous);
+    assert_eq!(changed["fingerprint"], h.server.fingerprint);
+    h.send(json!({"op":"trust","accept":true}));
+    assert_eq!(h.event("savedPasswords").await["savedPasswords"], json!([]));
+    h.event("needSecret").await;
+    assert!(stored().is_none());
+    h.send(json!({"op":"provideSecret","password":REJECTED,"rememberPassword":true}));
+    h.event("closed").await;
+    assert!(stored().is_none());
+
+    connect(&mut h, &profile, Some((PASSWORD, true)));
+    assert_eq!(
+        h.event("savedPasswords").await["savedPasswords"],
+        json!([key])
+    );
+    h.event("ready").await;
+    let second = stored().expect("manually entered password was not saved");
+    connect(&mut h, &profile, None);
+    h.event("ready").await;
+    let forgotten = global(
+        &mut h,
+        json!({"op":"forgetPassword","profile":profile}),
+        "savedPasswords",
+    )
+    .await;
+    assert_eq!(forgotten["savedPasswords"], json!([]));
+    assert!(stored().is_none());
+    connect(&mut h, &profile, None);
+    h.event("needSecret").await;
+
+    // Removing a profile while its prompt is open must prevent a late save.
+    global(&mut h, json!({"op":"remove","profile":profile}), "profiles").await;
+    h.send(json!({"op":"provideSecret","password":PASSWORD,"rememberPassword":true}));
+    h.event("notice").await;
+    h.event("ready").await;
+    assert!(stored().is_none());
+
+    // Inspect every outgoing WebView message, including events skipped by event().
+    let sent = events.lock().unwrap();
+    for secret in [PASSWORD, REJECTED, first.as_str(), second.as_str()] {
+        assert!(!sent.contains(secret), "credential exposed to the WebView");
+    }
 }

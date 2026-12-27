@@ -124,6 +124,8 @@ pub struct Settings {
     pub download_dir: Option<PathBuf>,
     pub profiles: Vec<Profile>,
     pub hosts: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub encrypted_passwords: BTreeMap<String, String>,
     pub commands: BTreeMap<String, Vec<String>>,
     pub notes: BTreeMap<String, String>,
     pub groups: BTreeMap<String, Vec<CommandGroup>>,
@@ -136,6 +138,8 @@ pub struct Store {
     _lease: fs::File,
     path: PathBuf,
     pub data: Settings,
+    // Cancels pending credential requests when the user forgets or removes a profile.
+    pub password_epochs: BTreeMap<String, u64>,
 }
 
 pub fn prepare_data_directory(dir: &Path) -> Result<()> {
@@ -309,6 +313,7 @@ impl Store {
         let mut db = Self {
             path,
             data,
+            password_epochs: BTreeMap::new(),
             _lease: lease,
         };
         if removed {

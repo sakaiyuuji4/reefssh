@@ -72,6 +72,7 @@ const sessions = new Map();
 let active,
   counter = 0,
   profiles = [],
+  savedPasswords = new Set(),
   previous = {},
   options = { font: 15, interval: 2, keep: false, blink: false, downloadLimit: 0, retries: 3, lowLoad: false };
 let downloadPath = '', customDownload = false;
@@ -82,6 +83,7 @@ const profileId = (p) => p.user + '@[' + p.host.toLowerCase() + ']:' + p.port;
 function closeDialog() {
   closePreview();
   releaseProcesses();
+  if ($('secret')) $('secret').value = '';
   modalCancel = null;
   delete modal.dataset.trust;
   delete modal.dataset.credential;
@@ -129,24 +131,30 @@ function confirmBox(title, text, action, fn) {
     fn();
   });
 }
-function quickConnect(p) {
-  if (p && !modal.open) create(p, '', true);
+function quickConnect(p, replaceId) {
+  if (!p || modal.open) return;
+  if (replaceId) removeSession(replaceId, false);
+  create(p, '', true);
 }
 function profileMenu(p, anchor) {
   if (!p || modal.open) return;
-  menu(anchor, [
-    ['编辑', 'Pencil', () => login(p, null, true)],
-    ['移除', 'Trash2', () => confirmBox('移除连接', '移除 ' + (p.name || p.host) + ' 和本地命令记录？', '移除', () => {
-      const key = profileId(p);
-      bridge('remove', { profile: p });
-      delete previous[key];
-      for (const s of sessions.values()) if (s.keyId === key) s.commands = [];
-      if (active?.pane === 'commands') renderDetails(active, true);
-    })],
-  ]);
+  const key = profileId(p);
+  const items = [['编辑', 'Pencil', () => login(p, true)]];
+  if (savedPasswords.has(key))
+    items.push(['忘记密码', 'LockKeyhole', () => bridge('forgetPassword', { profile: p })]);
+  items.push(['移除', 'Trash2', () => confirmBox('移除连接', '移除 ' + (p.name || p.host) + ' 和本地命令记录？', '移除', () => {
+    bridge('remove', { profile: p });
+    delete previous[key];
+    for (const s of sessions.values()) if (s.keyId === key) s.commands = [];
+    if (active?.pane === 'commands') renderDetails(active, true);
+  })]);
+  menu(anchor, items);
   $('popover').firstElementChild.id = 'quickEdit';
 }
-function login(p = { host: '', port: 22, user: '', name: '', keyPath: '' }, replaceId, editing = false) {
+function rememberPasswordField(saveConnection = false) {
+  return `<label class="check"><input type="checkbox" id="rememberPassword"> 记住密码${saveConnection ? '（同时保存连接）' : ''}</label>`;
+}
+function login(p = { host: '', port: 22, user: '', name: '', keyPath: '' }, editing = false) {
   dialog(
     editing ? '编辑连接' : p.host ? '连接服务器' : '新建 SSH 连接',
     'SquareTerminal',
@@ -158,7 +166,8 @@ function login(p = { host: '', port: 22, user: '', name: '', keyPath: '' }, repl
     <label>认证方式<select class="entry" id="auth"><option value="pw">密码</option><option value="key">私钥文件</option></select></label></div>
     <label id="keyBlock" hidden>私钥文件<div class="keyField"><input id="keyPath" class="entry" placeholder="选择本地私钥" spellcheck="false"><button id="pick" title="浏览" type="button">${icon('FolderOpen')}</button></div></label>
     ${editing ? '' : `<label><span id="passLabel"></span><input type="password" maxlength="4096" class="entry" id="secret" autocomplete="new-password"></label>
-    <label class="check"><input type="checkbox" id="remember" checked> 保存连接（不含密码）</label>`}`,
+    <div class="fields"><label class="check"><input type="checkbox" id="remember" checked> 保存连接</label>
+    ${rememberPasswordField()}</div>`}`,
     editing ? '保存' : '连接',
     () => {
       const profile = {
@@ -179,11 +188,10 @@ function login(p = { host: '', port: 22, user: '', name: '', keyPath: '' }, repl
         return;
       }
       const secret = $('secret').value;
-      $('secret').value = '';
+      const rememberPassword = !profile.keyPath && $('remember').checked && $('rememberPassword').checked;
       if ($('remember').checked) bridge('profile', { profile });
       closeDialog();
-      if (replaceId) removeSession(replaceId, false);
-      create(profile, secret);
+      create(profile, secret, false, rememberPassword);
     },
   );
   $('alias').value = p.name;
@@ -194,11 +202,21 @@ function login(p = { host: '', port: 22, user: '', name: '', keyPath: '' }, repl
   $('auth').value = p.keyPath ? 'key' : 'pw';
   $('keyPath').value = p.keyPath || '';
   $('pick').onclick = () => bridge('selectKey');
+  if (!editing) {
+    $('remember').onchange = () => {
+      if (!$('remember').checked) $('rememberPassword').checked = false;
+    };
+    $('rememberPassword').onchange = () => {
+      if ($('rememberPassword').checked) $('remember').checked = true;
+    };
+  }
   $('auth').onchange = () => {
     const key = $('auth').value === 'key';
     $('keyBlock').hidden = !key;
     if (editing) return;
     $('secret').value = '';
+    $('rememberPassword').checked = false;
+    $('rememberPassword').parentElement.hidden = key;
     $('passLabel').textContent = key ? '私钥口令（可选）' : '密码';
   };
   $('auth').onchange();
@@ -283,23 +301,28 @@ function nextPending() {
       return;
     }
     if (s.needSecret) {
+      const reason = s.needSecret.reason;
       s.needSecret = false;
       activate(s);
       const p = s.profile;
+      const saved = profiles.some((profile) => profileId(profile) === s.keyId && !profile.keyPath);
       dialog(
         p.user + '@' + p.host + (p.port === 22 ? '' : ':' + p.port),
         'LockKeyhole',
-        `<label>${p.keyPath ? '私钥口令' : '密码'}<input type="password" maxlength="4096" class="entry" id="secret" autocomplete="new-password"></label>`,
+        `<label>${p.keyPath ? '私钥口令' : '密码'}<input type="password" maxlength="4096" class="entry" id="secret" autocomplete="new-password"></label>
+        ${p.keyPath ? '' : rememberPasswordField(!saved)}`,
         '连接',
         () => {
           const password = $('secret').value;
-          $('secret').value = '';
+          const rememberPassword = !p.keyPath && $('rememberPassword').checked;
+          if (rememberPassword && !saved) bridge('profile', { profile: p });
           closeDialog();
-          send(s, { op: 'provideSecret', password });
+          send(s, { op: 'provideSecret', password, rememberPassword });
         },
         () => removeSession(s.id, true, true),
       );
       modal.dataset.credential = String(s.id);
+      if (reason) error(reason);
       $('secret').focus();
       return;
     }
@@ -545,7 +568,7 @@ function showStart(page = addPage()) {
   delete $('volumes').dataset.session;
   $('monitor').querySelector('.measurements').scrollTop = 0;
 }
-function create(profile, password = '', quick = false) {
+function create(profile, password = '', quick = false, rememberPassword = false) {
   const id = ++counter;
   const term = new Terminal({
     fontSize: options.font,
@@ -651,6 +674,7 @@ function create(profile, password = '', quick = false) {
     quick,
     profile,
     password,
+    rememberPassword,
     monitor: s.monitor,
     interval: options.interval,
     cols: term.cols,
@@ -730,7 +754,7 @@ function activate(s) {
     b.id = 'reconnect';
     b.className = 'primary';
     b.textContent = '重新连接';
-    b.onclick = () => login(s.profile, s.id);
+    b.onclick = () => quickConnect(s.profile, s.id);
     $('terminal').append(b);
   }
 }
@@ -807,6 +831,10 @@ function terminalBytes(encoded) {
   return bytes;
 }
 function receive(m) {
+  if (m.type === 'init' || m.type === 'profiles' || m.type === 'savedPasswords') {
+    savedPasswords = new Set(m.savedPasswords || []);
+    if (m.type === 'savedPasswords') return;
+  }
   if (m.type === 'pluginDirectory') return pluginDirectoryUpdated(m);
   if (m.type === 'init' || m.type === 'downloads') {
     downloadPath = m.downloadPath || '';
@@ -880,7 +908,7 @@ function receive(m) {
       receiveForeground(s, m);
       break;
     case 'needSecret':
-      s.needSecret = true;
+      s.needSecret = { reason: String(m.reason || '').split(/[\r\n]/, 1)[0].slice(0, 160) };
       nextPending();
       break;
     case 'hostKey':
