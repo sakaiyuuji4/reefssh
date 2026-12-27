@@ -992,6 +992,9 @@ impl App {
         if !Self::valid_line(line) {
             return self.notify(tr("仅支持单行命令", "Enter a single-line command"));
         }
+        let follow = self.bottom_visible()
+            && id == self.active
+            && line.split_whitespace().next() == Some("cd");
         let Some(s) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -1002,13 +1005,17 @@ impl App {
             return self.notify(tr("请先退出全屏程序", "Exit the full-screen program first"));
         }
         self.checking = None;
+        let token = s.files.command_started(follow && s.pane == "files");
         s.term.submit();
-        s.term.bottom();
-        if record {
-            self.send(id, json!({"op":"command","command":line}))
+        let mut cmd = if record {
+            json!({"op":"command","command":line})
         } else {
-            self.send(id, json!({"op":"input","data":format!("{line}\r")}))
+            json!({"op":"input","data":format!("{line}\r")})
+        };
+        if let Some(token) = token {
+            cmd["follow"] = json!(token);
         }
+        self.send(id, cmd);
         self.panel = None;
         self.focus_terminal();
     }
@@ -1214,8 +1221,10 @@ impl App {
             }
             _ => {
                 let catch_up = kind == "preview" && self.active == id && self.bottom_visible();
+                let low = self.low();
                 let s = self.sessions.get_mut(&id).unwrap();
                 match kind {
+                    "cdOrigin" | "cdTarget" if low => {}
                     "output" => {
                         if let Some(data) = m["base64"].as_str() {
                             if let Ok(bytes) = STANDARD.decode(data) {
@@ -1226,6 +1235,9 @@ impl App {
                         }
                         if m["ack"] == true {
                             out.push(json!({"op":"ack"}))
+                        }
+                        if !s.term.busy() && !low {
+                            out.extend(s.files.shell_prompt());
                         }
                     }
                     "ready" => {

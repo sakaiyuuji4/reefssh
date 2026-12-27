@@ -502,7 +502,7 @@ function sample(detailed) {
     '',
   ].join('\n');
 }
-function shell(ch, pty) {
+function shell(ch, pty, state) {
   const prompt = '\x1b[1;32mdev@lab\x1b[0m:\x1b[1;34m~\x1b[0m$ ';
   ch.write(
     'Welcome to Ubuntu 24.04 LTS (GNU/Linux 6.8.0 x86_64)\r\nLocal SSH test session\r\n\r\n' + prompt,
@@ -534,7 +534,12 @@ function shell(ch, pty) {
           return;
         }
         let result = '';
-        if (cmd === 'pwd') result = HOME;
+        if (cmd === 'pwd') result = state.cwd;
+        else if (cmd.startsWith('cd ')) {
+          const target = posix.resolve(state.cwd, cmd.slice(3));
+          if (files.get(target)?.dir) state.cwd = target;
+          else result = 'cd: no such directory';
+        }
         else if (cmd === 'whoami') result = 'dev';
         else if (cmd === 'hostname') result = 'lab';
         else if (cmd === 'uname -a') result = 'Linux lab 6.8.0 x86_64 GNU/Linux';
@@ -626,6 +631,7 @@ function editServer(ch) {
 
 const requests = { light: 0, full: 0, sftp: 0 };
 let rejectSftpOnce = false;
+let rejectCwdOnce = false;
 
 // This account accepts only keyboard-interactive. Each round needs exactly
 // one response packet, even when the client asks its user one question at a time.
@@ -664,6 +670,7 @@ function server(hostKey) {
       auth.reject(['publickey', 'password']);
     });
     client.on('ready', () => {
+      const state = { cwd: HOME };
       client.on('session', (accept) => {
         const session = accept(),
           pty = { rows: 24, cols: 80 };
@@ -673,7 +680,7 @@ function server(hostKey) {
         }
         session.on('pty', size).on('window-change', size);
         session.on('env', (ok) => ok?.());
-        session.on('shell', (ok) => shell(ok(), pty));
+        session.on('shell', (ok) => shell(ok(), pty, state));
         session.on('sftp', (ok, reject) => {
           requests.sftp++;
           if (rejectSftpOnce) {
@@ -683,6 +690,16 @@ function server(hostKey) {
           sftpServer(ok());
         });
         session.on('exec', (ok, no, info) => {
+          if (info.command.startsWith('# REEFSSH_CWD\n')) {
+            if (rejectCwdOnce) {
+              rejectCwdOnce = false;
+              return no();
+            }
+            const ch = ok();
+            ch.write(`REEFSSH_CWD 123 ${state.cwd}\n`);
+            ch.exit(0);
+            return ch.end();
+          }
           if (info.command.startsWith('# REEFSSH_SAFE_SAVE_V2\n')) {
             if (saveFault.startsWith('sftp-only') || !info.command.includes('sha256sum') ||
                 info.command.includes('python3')) return no();
@@ -761,6 +778,10 @@ const control = createInterface({ input: process.stdin });
 control.on('line', (line) => {
   if (line === 'rotate') rotate();
   if (line === 'requests') console.log(JSON.stringify(requests));
+  if (line === 'reject-cwd-once') {
+    rejectCwdOnce = true;
+    console.log(JSON.stringify({armed: true}));
+  }
   if (line === 'reject-sftp-once') {
     rejectSftpOnce = true;
     console.log(JSON.stringify({armed: true}));

@@ -205,7 +205,10 @@ impl Harness {
 
     async fn shell(&mut self, command: &str, result: &str) {
         self.send(json!({"op":"input","data":format!("{command}\r")}));
-        let expected = format!("\r\n{result}\r\n");
+        self.output_until(&format!("\r\n{result}\r\n")).await;
+    }
+
+    async fn output_until(&mut self, expected: &str) -> String {
         let mut output = Vec::new();
         loop {
             let chunk = self.event("output").await;
@@ -214,8 +217,9 @@ impl Harness {
             } else {
                 output.extend(STANDARD.decode(chunk["base64"].as_str().unwrap()).unwrap());
             }
-            if String::from_utf8_lossy(&output).contains(&expected) {
-                break;
+            let text = String::from_utf8_lossy(&output);
+            if text.contains(expected) {
+                return text.into_owned();
             }
             assert!(output.len() < 65536, "unexpectedly long response");
         }
@@ -310,6 +314,49 @@ async fn first_contact_and_host_key_change() {
         db["hosts"][format!("[127.0.0.1]:{}", h.server.port)],
         h.server.fingerprint
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn cd_follows_the_same_shell_and_directory_without_rewriting_input() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    let home = h.event("files").await["path"].clone();
+    let welcome = h.output_until("$ ").await;
+    let prompt = welcome.rsplit_once("\r\n").unwrap().1;
+    h.send(json!({"op":"command","command":"cd 资料","follow":1}));
+    let origin = h.event("cdOrigin").await;
+    assert_eq!(origin["token"], 1);
+    assert_eq!(origin["pid"], 123);
+    assert_eq!(origin["path"], home);
+    assert_eq!(h.output_until(prompt).await, format!("cd 资料\r\n{prompt}"));
+
+    // Stale directory or shell identity must not produce an earlier target.
+    let check = |token: u64, pid: u32, path: &str| json!({"op":"checkDirectory","token":token,"pid":pid,"path":path});
+    h.send(check(2, 123, "/tmp"));
+    h.send(check(3, 999, "/home/dev"));
+    let target = h.request(check(1, 123, "/home/dev"), "cdTarget").await;
+    assert_eq!(target["token"], 1);
+    assert_eq!(target["from"], home);
+    assert_eq!(target["path"], "/home/dev/资料");
+    let list = json!({"op":"list","path":target["path"]});
+    assert_eq!(
+        h.request(list.clone(), "files").await["path"],
+        target["path"]
+    );
+
+    h.send(json!({"op":"command","command":"cd /missing","follow":4}));
+    assert_eq!(h.event("cdOrigin").await["path"], target["path"]);
+    assert!(h.output_until(prompt).await.contains("no such directory"));
+    h.send(check(4, 123, "/home/dev/资料"));
+    // The file queue is ordered. A spurious cdTarget before this reply fails event().
+    assert_eq!(h.request(list, "files").await["path"], target["path"]);
+
+    assert_eq!(h.fixture("reject-cwd-once").await["armed"], true);
+    h.send(json!({"op":"command","command":"cd ..","follow":5}));
+    assert_eq!(h.output_until(prompt).await, format!("cd ..\r\n{prompt}"));
+    h.shell("pwd", "/home/dev").await;
 }
 
 #[tokio::test]

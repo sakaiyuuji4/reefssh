@@ -126,6 +126,8 @@ Click the transfer icon or progress text to open **Transfers** at the bottom rig
 
 ## Commands
 
+When **Files** shows the shell’s current directory, running `cd` in the command bar takes the pane to the new directory. If you browse elsewhere, the command fails, or ReefSSH cannot verify the shell directory, the pane stays put.
+
 Open **Commands** to switch between **History** and **Saved groups**. For a command-bar entry, choose **Insert**, **Run**, or **Save as group**. The remote shell manages commands typed directly in the terminal.
 
 Choose **New group**, name it, and enter one or more commands. Use the folder open in **Files** as the working directory or leave it blank for the current shell directory. Each group runs in a separate `sh` and leaves the interactive shell’s directory unchanged. Failure to enter the requested directory stops the group. Each connection can store up to 100 groups with 8,192 bytes of commands per group.

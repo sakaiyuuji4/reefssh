@@ -372,15 +372,15 @@ impl Connection {
                     "Turn off low-load mode to browse files"
                 ))
             }
-            "list" | "tree" | "open" | "save" | "mkdir" | "move" | "rename" | "createFile"
-            | "permissions" | "chmod" | "preview" | "saveSegment" | "cancelSegment" => {
-                self.file.try_send(cmd).map_err(|_| {
-                    anyhow::anyhow!(tr(
-                        "SFTP 不可用或队列已满",
-                        "SFTP unavailable or request queue full"
-                    ))
-                })?
-            }
+            "checkDirectory" if self.settings.borrow().low_load => {}
+            "checkDirectory" | "list" | "tree" | "open" | "save" | "mkdir" | "move" | "rename"
+            | "createFile" | "permissions" | "chmod" | "preview" | "saveSegment"
+            | "cancelSegment" => self.file.try_send(cmd).map_err(|_| {
+                anyhow::anyhow!(tr(
+                    "SFTP 不可用或队列已满",
+                    "SFTP unavailable or request queue full"
+                ))
+            })?,
             "externalEdit" | "externalStop" => self.external.try_send(cmd).map_err(|_| {
                 anyhow::anyhow!(tr(
                     "本地编辑同步不可用或队列已满",
@@ -702,6 +702,7 @@ impl Worker {
             emit(terminal_output(startup));
         }
         emit(json!({"type":"ready"}));
+        let terminal_settings = settings.clone();
         let terminal = async {
             // Only throttle reading output. Even with all credits in use,
             // input (including Ctrl+C), resize and shutdown must keep flowing.
@@ -714,7 +715,16 @@ impl Worker {
                             let (cols,rows)=dimensions(&v);
                             shell.window_change(cols,rows,0,0).await?;
                         }
-                        Some(v)=>if let Some(s)=v["data"].as_str(){shell.data(s.as_bytes()).await?},
+                        Some(v)=>if let Some(s)=v["data"].as_str(){
+                            // The interactive shell must receive exactly the user's input, once.
+                            if let Some(token) = v["follow"].as_u64()
+                                && !terminal_settings.borrow().low_load
+                                && let Some((pid,path)) = shell_directory(&session).await
+                            {
+                                emit(json!({"type":"cdOrigin","token":token,"pid":pid,"path":path}));
+                            }
+                            shell.data(s.as_bytes()).await?
+                        },
                     },
                     permit=credit.acquire(), if pending.is_some()=>{
                         permit?.forget();
@@ -892,9 +902,9 @@ fn foreground_state(bytes: &[u8]) -> Option<bool> {
     (known && fg == group && state == "S").then_some(false)
 }
 
-async fn check_foreground(session: &Session) -> Option<bool> {
+async fn probe_output(session: &Session, script: &str) -> Option<Vec<u8>> {
     let mut channel = session.channel_open_session().await.ok()?;
-    channel.exec(true, FOREGROUND_CHECK).await.ok()?;
+    channel.exec(true, script).await.ok()?;
     let mut bytes = Vec::new();
     let mut success = false;
     while let Some(msg) = channel.wait().await {
@@ -910,11 +920,40 @@ async fn check_foreground(session: &Session) -> Option<bool> {
             _ => {}
         }
     }
-    if success {
-        foreground_state(&bytes)
-    } else {
-        None
+    success.then_some(bytes)
+}
+
+async fn check_foreground(session: &Session) -> Option<bool> {
+    foreground_state(&probe_output(session, FOREGROUND_CHECK).await?)
+}
+
+// Match only this SSH connection's foreground PTY leader. The physical cwd
+// matches SFTP realpath even after cd via a symlink. No user data in the script.
+const SHELL_DIRECTORY: &str = r#"# REEFSSH_CWD
+export LC_ALL=C
+row=$(ps --ppid "$PPID" -o pid=,sid=,pgid=,tpgid=,tty=,comm= |
+  awk '$5 ~ /^pts\// { n++; row=$0 } END { if (n != 1) exit 1; print row }') || exit 1
+set -f
+set -- $row
+[ "$#" = 6 ] && [ "$1" = "$2" ] && [ "$1" = "$3" ] && [ "$1" = "$4" ] || exit 1
+case ${6#-} in sh|bash|dash|ash|zsh|fish|ksh|mksh|tcsh|csh|nu) ;; *) exit 1;; esac
+printf 'REEFSSH_CWD %s ' "$1"
+readlink "/proc/$1/cwd"
+"#;
+
+pub(crate) async fn shell_directory(session: &Session) -> Option<(u32, String)> {
+    let bytes = timeout(
+        Duration::from_millis(900),
+        probe_output(session, SHELL_DIRECTORY),
+    )
+    .await
+    .ok()??;
+    let line = std::str::from_utf8(&bytes).ok()?.strip_suffix('\n')?;
+    let (pid, path) = line.strip_prefix("REEFSSH_CWD ")?.split_once(' ')?;
+    if (path != "/" && !files::remote_path(path)) || path.chars().any(char::is_control) {
+        return None;
     }
+    Some((pid.parse().ok()?, path.to_owned()))
 }
 
 #[test]

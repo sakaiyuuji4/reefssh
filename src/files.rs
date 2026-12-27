@@ -1755,6 +1755,15 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
         let result: Result<()> = async {
             let path = field(&cmd, "path")?;
             ensure!(!path.contains('\0'), tr("无效的路径", "Invalid path"));
+            if op == "checkDirectory" {
+                if cwd == path
+                    && let Some((pid, target)) = crate::connection::shell_directory(session).await
+                    && cmd["pid"] == pid && target != cwd
+                {
+                    emit(json!({"type":"cdTarget","token":cmd["token"],"from":cwd,"path":target}));
+                }
+                return Ok(());
+            }
             if channel.is_none() {
                 channel = Some(reopen().await.context(tr("无法重新建立 SFTP 通道", "Could not reopen the SFTP channel."))?);
             }

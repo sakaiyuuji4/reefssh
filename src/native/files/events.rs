@@ -9,6 +9,8 @@ impl Files {
         if !matches!(path, "." | "..") && !path.starts_with('/') {
             return vec![toast(tr("请输入绝对路径", "Enter an absolute path"))];
         }
+        // Manual navigation wins even while the requested listing is in flight.
+        self.command_started(false);
         self.context = None;
         self.rename = None;
         self.pending_pos = pos;

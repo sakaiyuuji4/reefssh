@@ -360,6 +360,7 @@ impl Files {
         self.listing_error.clear();
         let mut effects = vec![];
         if changed {
+            self.command_started(false);
             self.path = path.into();
             self.offset = 0.;
             self.filter.clear();

@@ -420,9 +420,11 @@ impl Hub {
                     .sessions
                     .get_mut(&id)
                     .context(tr("会话未连接", "Not connected"))?;
-                session
-                    .link
-                    .dispatch(json!({"op":"input","data":format!("{command}\r")}))?;
+                let mut input = json!({"op":"input","data":format!("{command}\r")});
+                if let Some(token) = cmd["follow"].as_u64() {
+                    input["follow"] = json!(token);
+                }
+                session.link.dispatch(input)?;
                 let key = session.key.clone();
                 self.record(&key, command);
             }

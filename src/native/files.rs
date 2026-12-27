@@ -124,6 +124,7 @@ pub struct Files {
     listing_error: String,
     partial: bool,
     token: u64,
+    cd_pid: Option<u32>,
     disconnected: bool,
     open_pending: Option<(u64, String)>,
     pending: Option<(&'static str, String)>,
@@ -172,6 +173,32 @@ impl Files {
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    fn can_follow(&self) -> bool {
+        !self.path.is_empty()
+            && !self.disconnected
+            && !self.editing_path
+            && self.rename.is_none()
+            && self.dialog.is_none()
+            && self.pending.is_none()
+            && self.open_pending.is_none()
+            && self.pending_pos.is_none()
+            && self.press.is_none()
+            && self.context.is_none()
+            && !self.blank_context
+    }
+
+    pub(super) fn command_started(&mut self, follow: bool) -> Option<u64> {
+        self.token = self.token.wrapping_add(1);
+        self.cd_pid = None;
+        (follow && self.can_follow()).then_some(self.token)
+    }
+
+    pub(super) fn shell_prompt(&mut self) -> Option<Value> {
+        let pid = self.cd_pid.take()?;
+        self.can_follow()
+            .then(|| json!({"op":"checkDirectory","pid":pid,"token":self.token,"path":self.path}))
     }
 
     pub fn dirty(&self) -> bool {
@@ -294,6 +321,24 @@ impl Files {
     }
 
     pub fn receive(&mut self, m: &Value) -> Vec<Value> {
+        if m["type"] == "cdOrigin" {
+            if m["token"] == self.token && m["path"] == self.path && self.can_follow() {
+                self.cd_pid = m["pid"].as_u64().and_then(|id| id.try_into().ok());
+            }
+            return vec![];
+        }
+        if m["type"] == "cdTarget" {
+            let path = field(m, "path");
+            if m["token"] == self.token
+                && m["from"] == self.path
+                && self.can_follow()
+                && path.starts_with('/')
+                && path != self.path
+            {
+                return self.update(Msg::Navigate(path.to_owned()));
+            }
+            return vec![];
+        }
         if matches!(
             field(m, "type"),
             "files" | "tree" | "renamed" | "moved" | "closed"

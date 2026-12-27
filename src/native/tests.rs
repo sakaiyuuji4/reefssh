@@ -125,6 +125,57 @@ fn terminal_clipboard_and_fullscreen_guards() {
     );
 }
 #[test]
+fn cd_follows_only_a_matching_directory_and_respects_manual_navigation() {
+    let (mut app, rx) = client();
+    let id = connect(&mut app);
+    let list = |path: &str| json!({"id":id,"type":"files","path":path,"entries":[]});
+    app.receive(list("/root"));
+    let run = |app: &mut App, line: &str, origin: &str| {
+        step(app, Msg::Line(line.into()));
+        step(app, Msg::Execute);
+        let sent = rx.try_iter().find(|c| c["op"] == "command").unwrap();
+        assert_eq!(sent["command"], line);
+        let token = sent["follow"].as_u64().unwrap();
+        app.receive(json!({"id":id,"type":"cdOrigin","token":token,"path":origin,"pid":123}));
+        app.receive(json!({"id":id,"type":"output","text":"cd x\r\n"}));
+        assert!(!rx.try_iter().any(|c| c["op"] == "checkDirectory"));
+        app.receive(json!({"id":id,"type":"output","text":"[root@server data]# "}));
+        token
+    };
+    run(&mut app, "cd /data", "/tmp");
+    assert!(!rx.try_iter().any(|c| c["op"] == "checkDirectory"));
+    let target = |t| json!({"id":id,"type":"cdTarget","token":t,"from":"/root","path":"/data"});
+    let first = run(&mut app, "cd /data/", "/root");
+    assert!(
+        rx.try_iter()
+            .any(|c| c["op"] == "checkDirectory" && c["token"] == first)
+    );
+    step(
+        &mut app,
+        Msg::Files(id, files::Msg::Navigate("/var".into())),
+    );
+    app.receive(target(first));
+    let requests: Vec<_> = rx.try_iter().filter(|c| c["op"] == "list").collect();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["path"], "/var");
+    app.receive(list("/var"));
+    app.receive(list("/root"));
+    let second = run(&mut app, " cd '../data'", "/root");
+    app.receive(target(first));
+    app.receive(target(second));
+    let requests: Vec<_> = rx.try_iter().filter(|c| c["op"] == "list").collect();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["path"], "/data");
+    app.receive(list("/data"));
+    assert_eq!(app.current().unwrap().files.path(), "/data");
+    step(&mut app, Msg::Files(id, files::Msg::History(-1)));
+    assert!(
+        rx.try_iter()
+            .any(|c| c["op"] == "list" && c["path"] == "/root")
+    );
+}
+
+#[test]
 fn passwords_and_invalid_lines_never_reach_command_bar() {
     let (mut app, rx) = client();
     let id = connect(&mut app);
