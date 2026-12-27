@@ -1,11 +1,11 @@
 use super::model::{FIELDS, Field, NETWORK, STATES, Sort, bytes};
-use super::{Monitor, Msg};
+use super::{Monitor, Msg, ProcessMenu};
 use crate::i18n::{english, tr};
 use crate::native::{Phase, icons::icon, view::input_style};
 use crate::trf;
 use iced::widget::{
-    Column, Row, button, canvas, checkbox, column, container, mouse_area, pick_list, progress_bar,
-    responsive, row, scrollable, space, stack, text, text_input, tooltip,
+    Column, Row, button, canvas, checkbox, column, container, mouse_area, opaque, pick_list, pin,
+    progress_bar, responsive, row, scrollable, space, stack, text, text_input, tooltip,
 };
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Point, Rectangle, Renderer, Theme, color, font,
@@ -589,12 +589,11 @@ impl Monitor {
                     .padding([0, 6])
                     .clip(true)
             ];
-            mini = mini.push(line_button(
-                row,
-                stripe(i),
-                Msg::Select(p.identity(data.boot)),
-                25,
-            ));
+            let id = p.identity(data.boot);
+            mini = mini.push(
+                mouse_area(line_button(row, stripe(i), Msg::Select(id), 25))
+                    .on_right_press(Msg::Context(id)),
+            );
         }
         let process_count = if loaded {
             data.process_count.to_string()
@@ -1043,7 +1042,10 @@ impl Monitor {
                     } else {
                         stripe(i)
                     };
-                    body = body.push(line_button(line, bg, Msg::Select(id), height));
+                    body = body.push(
+                        mouse_area(line_button(line, bg, Msg::Select(id), height))
+                            .on_right_press(Msg::Context(id)),
+                    );
                 }
                 body = body.push(space::vertical().height(tail as f32 * height as f32));
             }
@@ -1271,6 +1273,106 @@ impl Monitor {
         .spacing(5)
         .width(Fill)
         .into()
+    }
+
+    pub fn context_menu(&self, cursor: Point, size: iced::Size) -> Option<View<'_>> {
+        let menu = self.menu.as_ref()?;
+        let backdrop = mouse_area(space().width(Fill).height(Fill))
+            .on_press(Msg::Close)
+            .on_right_press(Msg::Close);
+        let stop = tr("停止任务", "Stop task");
+        let danger = color!(0xbc4035);
+        match menu {
+            ProcessMenu::Actions(id) => {
+                let id = *id;
+                let item = |symbol, label: &'static str, tone, msg: Option<Msg>| {
+                    let tone = if msg.is_some() { tone } else { DIM };
+                    button(
+                        row![icon(symbol, 14, tone), text(label).size(13).color(tone)]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                    )
+                    .padding([5, 9])
+                    .height(28)
+                    .width(Fill)
+                    .style(|_, s| cell_style(s, Color::WHITE))
+                    .on_press_maybe(msg)
+                };
+                let entries = column![
+                    item(
+                        "Activity",
+                        tr("进程详情", "Process details"),
+                        INK,
+                        Some(Msg::Select(id))
+                    ),
+                    item(
+                        "Square",
+                        stop,
+                        danger,
+                        self.stop_target(id).map(|_| Msg::AskStop(id))
+                    )
+                ];
+                let width = if english() { 162. } else { 132. };
+                let panel = container(entries)
+                    .width(width)
+                    .padding(5)
+                    .style(crate::native::view::card);
+                let x = cursor.x.clamp(4., (size.width - width - 4.).max(4.));
+                let y = cursor.y.clamp(4., (size.height - 70.).max(4.));
+                Some(stack![backdrop, pin(opaque(panel)).x(x).y(y)].into())
+            }
+            ProcessMenu::Confirm(id, name) => {
+                let valid = self.stop_target(*id).is_some_and(|p| p.command == *name);
+                let mut body = column![
+                    row![
+                        icon("CircleAlert", 18, danger),
+                        title(tr("停止任务？", "Stop task?"))
+                    ]
+                    .align_y(Alignment::Center)
+                    .spacing(8),
+                    row![
+                        clip(name.as_str(), Fill, INK),
+                        text(format!("PID {}", id.1)).size(13).color(DIM)
+                    ]
+                    .align_y(Alignment::Center)
+                    .spacing(8)
+                ]
+                .spacing(14);
+                if !valid {
+                    body = body.push(
+                        text(tr(
+                            "进程信息已变化，请重新选择",
+                            "Process changed. Select it again.",
+                        ))
+                        .size(13)
+                        .color(AMBER),
+                    );
+                }
+                let buttons = row![
+                    space::horizontal(),
+                    button(text(tr("取消", "Cancel")).size(13))
+                        .padding([6, 14])
+                        .style(control)
+                        .on_press(Msg::Close),
+                    button(text(stop).size(13))
+                        .padding([6, 14])
+                        .style(button::danger)
+                        .on_press_maybe(valid.then_some(Msg::ConfirmStop(*id)))
+                ]
+                .spacing(8);
+                let panel = container(body.push(buttons))
+                    .width(360)
+                    .padding(18)
+                    .style(crate::native::view::card);
+                Some(
+                    stack![
+                        container(backdrop).style(|_| strip(color!(0x112b45, 0.31))),
+                        container(opaque(panel)).center(Fill)
+                    ]
+                    .into(),
+                )
+            }
+        }
     }
 
     pub fn overlay(&self) -> Option<View<'_>> {

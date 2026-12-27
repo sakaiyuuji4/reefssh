@@ -1777,6 +1777,39 @@ async fn terminal_resize_and_input_survive_a_stalled_renderer() {
 
 #[tokio::test]
 #[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn stop_process_verifies_identity_and_never_writes_to_the_pty() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    h.output_until("$ ").await;
+    for (pid, start, ok) in [
+        (4316, 50110, true),
+        (4316, 50111, false), // PID reused
+        (7401, 67521, false), // permission denied
+        (9999, 12345, false), // gone
+        (2482, 50000, false), // identity unavailable
+        (0, 12345, false),    // invalid, rejected locally
+    ] {
+        let cmd = json!({"op":"stopProcess","pid":pid,"start":start});
+        let reply = h.request(cmd, "processStop").await;
+        assert_eq!(reply["pid"], pid);
+        assert_eq!(reply["start"], start);
+        assert_eq!(reply["ok"], ok, "{reply}");
+        if !ok {
+            assert!(!reply["text"].as_str().unwrap().is_empty());
+        }
+    }
+    assert_eq!(h.requests().await["stop"], 5);
+    h.send(json!({"op":"input","data":"pwd\r"}));
+    assert!(
+        h.output_until("$ ")
+            .await
+            .starts_with("pwd\r\n/home/dev\r\n")
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
 async fn monitor_visibility_and_frame_backpressure_are_independent_of_terminal_ack() {
     let mut h = Harness::new().await;
     h.id = 1;

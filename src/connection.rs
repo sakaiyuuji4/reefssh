@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 
 mod agent;
 mod interactive;
+mod stop_process;
 
 pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 pub type Storage = Arc<Mutex<Store>>;
@@ -76,6 +77,7 @@ pub struct Connection {
     external: mpsc::Sender<Value>,
     transfers: mpsc::Sender<Value>,
     tools: mpsc::Sender<Value>,
+    stops: mpsc::Sender<Value>,
     foreground: mpsc::Sender<u64>,
     trust: Option<oneshot::Sender<bool>>,
     prompt: Option<SecretPrompt>,
@@ -168,6 +170,7 @@ struct Worker {
     external: mpsc::Receiver<Value>,
     transfers: mpsc::Receiver<Value>,
     tools: mpsc::Receiver<Value>,
+    stops: mpsc::Receiver<Value>,
     foreground: mpsc::Receiver<u64>,
     credit: Arc<Semaphore>,
     frame_ack: watch::Receiver<u64>,
@@ -189,6 +192,7 @@ impl Connection {
         let (external, edit_rx) = mpsc::channel(4);
         let (transfers, transfer_rx) = mpsc::channel(32);
         let (tools, requests) = mpsc::channel(2);
+        let (stops, stop_rx) = mpsc::channel(1);
         let (foreground, checks) = mpsc::channel(1);
         let (trust, check) = oneshot::channel();
         let prompt = (cmd["quick"] == true || p.auth_method == AuthMethod::Interactive)
@@ -225,6 +229,7 @@ impl Connection {
             external: edit_rx,
             transfers: transfer_rx,
             tools: requests,
+            stops: stop_rx,
             foreground: checks,
             credit: credit.clone(),
             frame_ack: frames,
@@ -245,6 +250,7 @@ impl Connection {
             external,
             transfers,
             tools,
+            stops,
             foreground,
             trust: Some(trust),
             prompt,
@@ -343,6 +349,12 @@ impl Connection {
                 anyhow::anyhow!(tr(
                     "终端未连接或输入过快",
                     "Terminal disconnected or input queue full"
+                ))
+            })?,
+            "stopProcess" => self.stops.try_send(cmd).map_err(|_| {
+                anyhow::anyhow!(tr(
+                    "无法提交停止请求，请刷新进程列表",
+                    "Could not submit the request. Refresh the process list."
                 ))
             })?,
             "component" if self.settings.borrow().low_load => bail!(tr(
@@ -458,6 +470,7 @@ impl Worker {
             external,
             transfers,
             mut tools,
+            mut stops,
             mut foreground,
             credit,
             frame_ack,
@@ -783,6 +796,19 @@ impl Worker {
                 emit(json!({"type":"foreground","running":running,"probe":probe}));
             }
         };
+        let stop_loop = async {
+            while let Some(cmd) = stops.recv().await {
+                let result = stop_process::stop(&session, &cmd).await;
+                let ok = result.is_ok();
+                let text = match result {
+                    Ok(()) => tr("已发送终止信号", "Termination signal sent.").to_owned(),
+                    Err(e) => e.to_string(),
+                };
+                emit(
+                    json!({"type":"processStop","pid":cmd["pid"],"start":cmd["start"],"ok":ok,"text":text}),
+                );
+            }
+        };
         let components_settings = settings.clone();
         let components_loop = async {
             while let Some(mut cmd) = tools.recv().await {
@@ -814,6 +840,7 @@ impl Worker {
         tokio::select! {
             result=terminal=>result,
             _=foreground_loop=>Ok(()),
+            _=stop_loop=>Ok(()),
             _=components_loop=>Ok(()),
             _=transfer::serve(session.clone(), transfers, emit.clone(), task_dir)=>Ok(()),
             _=file_loop=>Ok(()),

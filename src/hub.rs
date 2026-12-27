@@ -191,6 +191,12 @@ impl Hub {
                 );
                 return;
             }
+            if op == "stopProcess" {
+                (self.emit)(
+                    json!({"type":"processStop","id":id,"pid":cmd["pid"],"start":cmd["start"],"ok":false,"text":e.to_string()}),
+                );
+                return;
+            }
             if op == "component" {
                 (self.emit)(
                     json!({"type":"component","id":id,"tool":cmd["tool"],"action":cmd["action"],"items":[],"ok":false,"text":e.to_string()}),
@@ -615,6 +621,13 @@ impl Hub {
             }
             "close" => {
                 self.sessions.remove(&id);
+            }
+            "stopProcess" => {
+                self.sessions
+                    .get_mut(&id)
+                    .context(tr("会话未连接", "Not connected"))?
+                    .link
+                    .dispatch(cmd.clone())?;
             }
             "component" => {
                 // Keep routing fields for dispatch errors without cloning the script.

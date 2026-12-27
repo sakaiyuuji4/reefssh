@@ -735,6 +735,22 @@ function server(hostKey) {
             ch.end();
             return;
           }
+          if (info.command.startsWith('# REEFSSH_STOP_V1\n')) {
+            // Simulate the identity check and result. No real process is touched.
+            requests.stop = (requests.stop || 0) + 1;
+            const stop = /^# REEFSSH_STOP_V1\npid=(\d+) start=(\d+)\n/.exec(info.command);
+            if (!stop || !info.command.includes('/proc/$pid/stat') ||
+                !info.command.includes('kill -TERM "$pid"')) return no();
+            const [, pid, start] = stop;
+            let result = 'GONE';
+            if (pid === '4316') result = start === '50110' ? 'SENT' : 'CHANGED';
+            if (pid === '7401') result = 'DENIED';
+            if (pid === '2482') result = 'UNAVAILABLE';
+            const ch = ok();
+            ch.write('__REEFSSH_STOP__ ' + result + '\n');
+            ch.exit(0);
+            return ch.end();
+          }
           if (!info.command.includes('__RUST_SSH_METRICS_V1__')) return no();
           requests.full++;
           const ch = ok();

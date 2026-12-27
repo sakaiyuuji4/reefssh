@@ -1185,6 +1185,17 @@ impl App {
                 .get(&id)
                 .is_none_or(|s| s.phase == Phase::Closed) => {}
             "hostKey" => self.ask(Prompt::Trust(id, m)),
+            "processStop" => {
+                let s = self.sessions.get_mut(&id).unwrap();
+                out.extend(s.monitor.receive(&m));
+                let notice = format!(
+                    "{} · PID {} · {}",
+                    s.profile.name,
+                    m["pid"],
+                    val(&m, "text")
+                );
+                self.notify(notice);
+            }
             "needSecret" => self.ask(Prompt::Password(
                 id,
                 val(&m, "reason")
@@ -1251,6 +1262,7 @@ impl App {
                     }
                     "closed" => {
                         s.phase = Phase::Closed;
+                        out.extend(s.monitor.receive(&m));
                         self.plugins.disconnected(id);
                         s.error = val(&m, "text")
                             .chars()

@@ -66,6 +66,7 @@ Only encrypted passwords go into `connections.json`. Windows uses per-user [DPAP
 
 Click **More** next to **Processes** to open **Process Manager**. Select a process to inspect its full command line, parent PID, threads, memory, and runtime.
 
+- Right-click a process and choose **Stop task**. After confirmation, ReefSSH checks its PID and start time and sends `SIGTERM` as the current user. The process may take time to exit or ignore the signal.
 - Click a column heading to sort, then click again to reverse the order. Right-click a heading or choose **Columns** to show or hide fields. Each table remembers its own settings. Scroll horizontally to see additional columns.
 - Pick from 21 fields including RSS, virtual memory, CPU time, priority, nice value, CPU core, UID, process group, and page faults. Search by name, PID, user, note, or loaded command line. Filter by state or use **Pause** to stop refreshing.
 - Enter a local note of up to 50 characters and press Enter or click **Save**. To remove it, clear the field and save. Reconnecting keeps the note for the same process. A restarted process needs a new note.

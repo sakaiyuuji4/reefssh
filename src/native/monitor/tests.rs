@@ -3,6 +3,126 @@ use super::*;
 const HOST: &str = "dev@[example.com]:22";
 
 #[test]
+fn right_click_targets_the_same_process_in_all_three_views() {
+    use iced::advanced::clipboard;
+    use iced::{Event, Point, Size, mouse};
+    use iced_runtime::user_interface::{Cache, UserInterface};
+
+    let mut m = Monitor::default();
+    m.receive(&sample());
+    let mut manager = Monitor::default();
+    manager.receive(&sample());
+    manager.update(Msg::Manage);
+    let mut renderer = iced::Renderer::new(crate::native::ui_font(), iced::Pixels(14.));
+    for (view, width) in [
+        (m.sidebar("dev", Some(crate::native::Phase::Ready)), 282.),
+        (m.view(false), 1050.),
+        (manager.overlay().unwrap(), 1130.),
+    ] {
+        let mut ui =
+            UserInterface::build(view, Size::new(width, 720.), Cache::new(), &mut renderer);
+        // Locate the row without tying the test to font metrics or language.
+        assert!((0..720).step_by(12).any(|y| {
+            let mut events = vec![];
+            let _ = ui.update(
+                &[Event::Mouse(mouse::Event::ButtonPressed(
+                    mouse::Button::Right,
+                ))],
+                mouse::Cursor::Available(Point::new(64., y as f32)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut events,
+            );
+            events
+                .iter()
+                .any(|msg| matches!(msg, Msg::Context((120, 2, 31))))
+        }));
+    }
+}
+
+#[test]
+fn stopping_requires_confirmation_and_preserves_the_note_editor() {
+    let mut m = Monitor::default();
+    m.receive(&sample());
+    m.update(Msg::Manage);
+    m.update(Msg::Pause);
+    m.update(Msg::Edit("draft".into()));
+    let id = (120, 3, 32);
+    assert!(m.update(Msg::Context(id)).is_empty());
+    assert!(m.update(Msg::ConfirmStop(id)).is_empty());
+    assert!(m.update(Msg::AskStop(id)).is_empty());
+    assert!(matches!(&m.menu, Some(ProcessMenu::Confirm(_, name)) if name == "bash"));
+    assert!(m.update(Msg::Close).is_empty());
+    assert!(m.menu.is_none() && m.managing());
+    assert!(m.update(Msg::ConfirmStop(id)).is_empty());
+
+    m.update(Msg::Context(id));
+    m.update(Msg::AskStop(id));
+    let mut next = sample();
+    next["data"]["processes"].as_array_mut().unwrap().swap(0, 2);
+    m.receive(&next);
+    assert!(m.update(Msg::ConfirmStop((120, 2, 31))).is_empty());
+    assert_eq!(
+        m.update(Msg::ConfirmStop(id)),
+        [json!({"op":"stopProcess","pid":3,"start":32})]
+    );
+    assert!(m.update(Msg::ConfirmStop(id)).is_empty());
+    assert_eq!(m.current().unwrap().pid, 2);
+    assert_eq!(m.drafts[&(120, 2, 31)], "draft");
+    m.receive(&json!({"type":"processStop","pid":3,"start":30,"ok":true}));
+    assert!(m.stop_target(id).is_none());
+    m.receive(&json!({"type":"processStop","pid":3,"start":32,"ok":false}));
+    assert!(m.stop_target(id).is_some());
+}
+
+#[test]
+fn stop_rechecks_identity_after_refresh_pause_and_disconnect() {
+    let id = (120, 2, 31);
+    for change in ["exit", "reuse", "boot", "rename", "pause", "closed"] {
+        let mut m = Monitor::default();
+        m.receive(&sample());
+        m.update(Msg::Context(id));
+        m.update(Msg::AskStop(id));
+        let mut next = sample();
+        match change {
+            "exit" => next["data"]["processes"] = json!([]),
+            "reuse" => next["data"]["processes"][1]["start"] = json!(88),
+            "boot" => next["data"]["boot"] = json!(999),
+            "rename" => next["data"]["processes"][1]["command"] = json!("other"),
+            "pause" => {
+                m.update(Msg::Pause);
+            }
+            _ => next = json!({"type":"closed"}),
+        }
+        m.receive(&next);
+        assert!(m.update(Msg::ConfirmStop(id)).is_empty(), "{change}");
+    }
+}
+
+#[test]
+fn sidebar_stop_uses_raw_ticks_and_rejects_missing_or_protected_identities() {
+    let mut m = Monitor::default();
+    let ticks = 9_007_199_254_740_993_u64;
+    m.receive(&json!({"type":"metrics","data":{"summary":true,"boot":120,
+        "processes":[{"pid":0,"start":7},{"pid":1,"start":9},{"pid":2},
+                     {"pid":3,"start":0},{"pid":4,"start":ticks,"command":"dev"}]}}));
+    for id in [(120, 0, 7), (120, 1, 9), (120, 2, u64::MAX), (120, 3, 0)] {
+        m.update(Msg::Context(id));
+        m.update(Msg::AskStop(id));
+        assert!(matches!(m.menu, Some(ProcessMenu::Actions(_))));
+        assert!(m.update(Msg::ConfirmStop(id)).is_empty());
+    }
+    let id = (120, 4, ticks);
+    m.update(Msg::Context(id));
+    m.update(Msg::AskStop(id));
+    assert_eq!(
+        m.update(Msg::ConfirmStop(id)),
+        [json!({"op":"stopProcess","pid":4,"start":ticks})]
+    );
+    assert!(!m.overlay_open());
+}
+
+#[test]
 fn manager_reuses_order_and_revalidates_cached_selection_after_new_sample() {
     let mut m = Monitor::default();
     m.receive(&sample());

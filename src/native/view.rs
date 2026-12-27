@@ -209,7 +209,7 @@ fn divider<'a>(height: f32, tone: Color) -> El<'a> {
         .style(move |_| bg(tone))
         .into()
 }
-fn card(_: &Theme) -> container::Style {
+pub(super) fn card(_: &Theme) -> container::Style {
     container::Style {
         border: edge(color!(0xc3d4e9), 8.),
         shadow: lift(7., 22., 0.20),
@@ -435,9 +435,9 @@ fn dismiss_area<'a>() -> El<'a> {
         .into()
 }
 
-// Read window coordinates before the scrollable offsets the cursor for tab hit testing.
-struct TabAnchor;
-impl canvas::Program<Msg> for TabAnchor {
+// Read window coordinates before tab and process scrollables offset the cursor.
+struct MenuAnchor;
+impl canvas::Program<Msg> for MenuAnchor {
     type State = ();
 
     fn update(
@@ -608,8 +608,19 @@ impl App {
                 );
             } else if let Some(dialog) = s.files.overlay() {
                 ui = ui.push(overlay(dialog.map(move |m| Msg::Files(id, m))));
-            } else if let Some(dialog) = s.monitor.overlay() {
-                ui = ui.push(overlay(dialog.map(move |m| Msg::Monitor(id, m))));
+            } else {
+                let menu = s.monitor.context_menu(self.cursor, self.size);
+                if let Some(dialog) = s.monitor.overlay() {
+                    let layer = overlay(dialog.map(move |m| Msg::Monitor(id, m)));
+                    ui = ui.push(if menu.is_some() {
+                        passive(layer)
+                    } else {
+                        layer
+                    });
+                }
+                if let Some(menu) = menu {
+                    ui = ui.push(menu.map(move |m| Msg::Monitor(id, m)));
+                }
             }
         }
         if let Some((notice, _)) = &self.toast {
@@ -624,7 +635,7 @@ impl App {
                 notice.align_top(Fill).padding(Padding::new(16.).top(54))
             });
         }
-        ui.into()
+        ui.push(canvas(MenuAnchor).width(Fill).height(Fill)).into()
     }
 
     fn toolbar(&self) -> El<'_> {
@@ -745,16 +756,15 @@ impl App {
                 false
             ))
             .padding([0, 5]),
-            container(stack![
+            container(
                 scrollable(tabs)
                     .direction(scrollable::Direction::Horizontal(
                         scrollable::Scrollbar::new().width(2).scroller_width(2)
                     ))
                     .width(Fill)
                     .height(39)
-                    .id("tabs"),
-                canvas(TabAnchor).width(Fill).height(Fill)
-            ])
+                    .id("tabs")
+            )
             .width(Fill)
             .padding(Padding::new(0.).top(5)),
             button(text(tr("低负载", "Low load")).size(13))

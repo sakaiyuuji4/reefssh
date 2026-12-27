@@ -31,6 +31,9 @@ pub enum Msg {
     Manage,
     Expand,
     Select(Identity),
+    Context(Identity),
+    AskStop(Identity),
+    ConfirmStop(Identity),
     Edit(String),
     Save,
     Discard,
@@ -39,6 +42,11 @@ pub enum Msg {
     Hide(Field),
     Reset,
     Close,
+}
+
+enum ProcessMenu {
+    Actions(Identity),
+    Confirm(Identity, String),
 }
 
 #[derive(Default)]
@@ -111,6 +119,9 @@ pub struct Monitor {
     managing: bool,
     expanded: bool,
     chooser: Option<Option<Field>>,
+    menu: Option<ProcessMenu>,
+    stopping: Option<Identity>,
+    disconnected: bool,
     selected: Option<Identity>,
     selected_index: Option<usize>,
     notes: HashMap<Identity, String>,
@@ -146,6 +157,9 @@ impl Default for Monitor {
             managing: false,
             expanded: false,
             chooser: None,
+            menu: None,
+            stopping: None,
+            disconnected: false,
             selected: None,
             selected_index: None,
             notes: HashMap::new(),
@@ -175,6 +189,7 @@ impl Monitor {
             self.mini_order.clear();
             self.managing = false;
             self.chooser = None;
+            self.menu = None;
             self.error = None;
         }
         if let Some(notes) = notes.as_object() {
@@ -281,7 +296,7 @@ impl Monitor {
     }
 
     pub fn overlay_open(&self) -> bool {
-        self.managing || self.chooser.is_some()
+        self.managing || self.chooser.is_some() || self.menu.is_some()
     }
 
     pub fn paused(&self) -> bool {
@@ -312,7 +327,7 @@ impl Monitor {
     }
 
     pub fn dismiss(&mut self) {
-        if self.chooser.take().is_some() || !self.managing {
+        if self.menu.take().is_some() || self.chooser.take().is_some() || !self.managing {
             return;
         }
         self.managing = false;
@@ -400,6 +415,26 @@ impl Monitor {
             .filter(|p| p.identity(data.boot) == identity)
     }
 
+    // A right click does not change the note editor's selection. Resolve
+    // the target against the current sample, independent of row ordering.
+    fn stop_target(&self, (boot, pid, start): Identity) -> Option<&Process> {
+        if self.disconnected
+            || self.low
+            || self.error.is_some()
+            || self.stopping.is_some()
+            || boot == 0
+            || boot != self.live.boot
+            || !(2..=i32::MAX as u64).contains(&pid)
+            || !(1..u64::MAX).contains(&start)
+        {
+            return None;
+        }
+        self.frame()
+            .processes
+            .iter()
+            .find(|p| p.pid == pid && p.start == Some(start))
+    }
+
     fn save(&mut self) -> Option<Value> {
         let id = self.selected?;
         self.save_note(id)
@@ -440,6 +475,19 @@ impl Monitor {
 
     pub fn receive(&mut self, m: &Value) -> Vec<Value> {
         match m["type"].as_str().unwrap_or_default() {
+            "closed" => {
+                self.disconnected = true;
+                self.menu = None;
+                self.stopping = None;
+            }
+            "processStop" => {
+                if let Some((_, pid, start)) = self.stopping
+                    && m["pid"] == pid
+                    && m["start"] == start
+                {
+                    self.stopping = None;
+                }
+            }
             "metrics" if !self.low => {
                 if self.managing && self.paused() {
                     return vec![];
@@ -561,6 +609,7 @@ impl Monitor {
             Msg::NetScroll(y) => self.network_scroll = y.max(0.0),
             Msg::Scroll(y) => self.table().scroll = y.max(0.0),
             Msg::Pause => {
+                self.menu = None;
                 self.frozen = if self.paused() {
                     None
                 } else {
@@ -576,7 +625,30 @@ impl Monitor {
                 self.open_manager()
             }
             Msg::Expand => self.expanded = !self.expanded,
+            Msg::Context(id) => {
+                if !self.low && !self.disconnected && self.chooser.is_none() {
+                    self.menu = Some(ProcessMenu::Actions(id));
+                }
+            }
+            Msg::AskStop(id) => {
+                if matches!(self.menu, Some(ProcessMenu::Actions(target)) if target == id)
+                    && let Some(p) = self.stop_target(id)
+                {
+                    self.menu = Some(ProcessMenu::Confirm(id, p.command.clone()));
+                }
+            }
+            Msg::ConfirmStop(id) => {
+                if let Some(ProcessMenu::Confirm(target, name)) = &self.menu
+                    && *target == id
+                    && self.stop_target(id).is_some_and(|p| p.command == *name)
+                {
+                    self.menu = None;
+                    self.stopping = Some(id);
+                    return vec![json!({"op":"stopProcess","pid":id.1,"start":id.2})];
+                }
+            }
             Msg::Select(id) => {
+                self.menu = None;
                 let mut out = Vec::new();
                 if self.managing && self.selected != Some(id) {
                     out.extend(self.save());
@@ -638,7 +710,7 @@ impl Monitor {
                 ];
             }
             Msg::Close => {
-                let save = if self.chooser.is_none() {
+                let save = if self.chooser.is_none() && self.menu.is_none() {
                     self.save_drafts()
                 } else {
                     vec![]
