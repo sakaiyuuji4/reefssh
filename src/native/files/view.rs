@@ -1,3 +1,4 @@
+use super::model::EntryKind;
 use super::*;
 use crate::native::{
     icons::icon,
@@ -131,17 +132,15 @@ fn folder() -> Element<'static, Msg> {
     .into()
 }
 
-fn glyph(item: &Entry) -> Element<'static, Msg> {
-    if item.dir {
-        return folder();
-    }
-    let (symbol, tint) = match item.kind() {
-        "符号链接" => ("FileSymlink", color!(0x009779)),
-        "压缩文件" => ("FileArchive", color!(0x9763c7)),
-        "配置文件" => ("FileCog", color!(0x607fa3)),
-        "脚本文件" => ("FileTerminal", color!(0x008777)),
-        "文本文件" => ("FileText", color!(0x4786bd)),
-        _ => ("File", color!(0x8195ac)),
+fn glyph(kind: EntryKind) -> Element<'static, Msg> {
+    let (symbol, tint) = match kind {
+        EntryKind::Folder => return folder(),
+        EntryKind::Symlink => ("FileSymlink", color!(0x009779)),
+        EntryKind::Archive => ("FileArchive", color!(0x9763c7)),
+        EntryKind::Config => ("FileCog", color!(0x607fa3)),
+        EntryKind::Script => ("FileTerminal", color!(0x008777)),
+        EntryKind::Text => ("FileText", color!(0x4786bd)),
+        EntryKind::File => ("File", color!(0x8195ac)),
     };
     icon(symbol, 17, tint)
 }
@@ -374,7 +373,7 @@ impl Files {
             let dir = tree.path(i);
             let current = self.path == dir;
             let label = if dir == "/" {
-                "根目录".into()
+                tr("根目录", "Root").into()
             } else {
                 display(basename(&dir))
             };
@@ -442,20 +441,22 @@ impl Files {
     }
 
     fn list_view(&self, width: f32, h: f32) -> Element<'_, Msg> {
-        let width = width.max(704.);
-        let sizes = if width < 835. {
+        let width = width.max(if english() { 748. } else { 704. });
+        let sizes = if english() {
+            [width - 599., 89., 99., 164., 122., 125.]
+        } else if width < 835. {
             [width - 551., 85., 79., 164., 108., 115.]
         } else {
             [width - 592., 96., 96., 164., 116., 120.]
         };
         let mut header = row![].align_y(Alignment::Center).height(ROW);
         for (i, title) in [
-            "文件名",
-            "大小",
-            "类型",
-            "修改时间 (UTC)",
-            "权限",
-            "用户 / 组",
+            tr("文件名", "Name"),
+            tr("大小", "Size"),
+            tr("类型", "Type"),
+            tr("修改时间 (UTC)", "Modified (UTC)"),
+            tr("权限", "Permissions"),
+            tr("用户 / 组", "User / Group"),
         ]
         .iter()
         .enumerate()
@@ -513,13 +514,14 @@ impl Files {
             let item = &self.list[self.order[i]];
             let target = item.target(&self.path);
             let mut cells = row![].align_y(Alignment::Center).height(ROW);
+            let kind = item.kind();
             let mut editing = false;
             if let Some((path, name)) = &self.rename
                 && path == &target.path
             {
                 editing = true;
                 cells = cells.push(
-                    text_input("文件名", name)
+                    text_input(tr("文件名", "Name"), name)
                         .id(NAME)
                         .style(input_style)
                         .padding([2, 5])
@@ -532,7 +534,7 @@ impl Files {
                 let name = display(&item.name);
                 let label = container(
                     row![
-                        glyph(item),
+                        glyph(kind),
                         text(name.clone()).wrapping(text::Wrapping::None).size(13)
                     ]
                     .spacing(6)
@@ -552,7 +554,7 @@ impl Files {
             }
             cells = cells
                 .push(clip(item.size_text(), sizes[1], false))
-                .push(clip(item.kind().into(), sizes[2], false))
+                .push(clip(kind.label().into(), sizes[2], false))
                 .push(clip(item.date(), sizes[3], false))
                 .push(clip(item.mode.clone(), sizes[4], true))
                 .push(clip(item.owner(), sizes[5], false));
@@ -572,11 +574,11 @@ impl Files {
             let caption = if !self.listing_error.is_empty() {
                 &self.listing_error
             } else if self.path.is_empty() {
-                "等待文件服务"
+                tr("等待文件服务", "Waiting for SFTP")
             } else if self.filter.is_empty() {
-                "空文件夹"
+                tr("空文件夹", "Empty folder")
             } else {
-                "没有匹配的文件"
+                tr("没有匹配的文件", "No matching files")
             };
             rows = rows.push(container(text(caption).size(13).color(DIM)).padding(14));
         }
@@ -615,25 +617,35 @@ impl Files {
         let mut lines = 0;
         for (label, symbol, action, visible) in [
             (
-                "打开",
+                tr("打开", "Open"),
                 if ctx.dir { "FolderOpen" } else { "FileText" },
                 "open",
                 single,
             ),
-            ("预览", "Eye", "preview", single && !ctx.dir && !ctx.link),
-            ("刷新", "RefreshCw", "refresh", true),
-            ("复制路径", "Copy", "copy", true),
             (
-                "下载到本机",
+                tr("预览", "Preview"),
+                "Eye",
+                "preview",
+                single && !ctx.dir && !ctx.link,
+            ),
+            (tr("刷新", "Refresh"), "RefreshCw", "refresh", true),
+            (tr("复制路径", "Copy path"), "Copy", "copy", true),
+            (
+                tr("下载到本机", "Download"),
                 "Download",
                 "download",
                 !self.blank_context && ctx.path != "/",
             ),
-            ("新建文件夹", "FolderPlus", "mkdir", true),
-            ("新建文件", "File", "createFile", true),
-            ("重命名", "Pencil", "rename", single && ctx.path != "/"),
+            (tr("新建文件夹", "New folder"), "FolderPlus", "mkdir", true),
+            (tr("新建文件", "New file"), "File", "createFile", true),
             (
-                "文件权限",
+                tr("重命名", "Rename"),
+                "Pencil",
+                "rename",
+                single && ctx.path != "/",
+            ),
+            (
+                tr("文件权限", "Permissions"),
                 "LockKeyhole",
                 "permissions",
                 single && ctx.path != "/",
@@ -679,7 +691,7 @@ impl Files {
 
     fn address_bar(&self, width: f32) -> Element<'_, Msg> {
         if self.editing_path || self.path.is_empty() {
-            return text_input("绝对路径", &self.address)
+            return text_input(tr("绝对路径", "Absolute path"), &self.address)
                 .id(ADDRESS)
                 .on_input(Msg::Address)
                 .on_submit(Msg::Go)
@@ -760,7 +772,7 @@ impl Files {
         let live = !self.disconnected && !self.path.is_empty();
         let active = live && self.pending.is_none();
         let narrow = size.width < 510.;
-        let labels = size.width >= 680.;
+        let labels = size.width >= if english() { 740. } else { 680. };
         let gap = if size.width < 680. { 1 } else { 3 };
         let address = container(responsive(|sz| self.address_bar(sz.width)))
             .width(Fill)
@@ -779,9 +791,9 @@ impl Files {
                         "ChevronDown"
                     },
                     if self.editing_path {
-                        "前往"
+                        tr("前往", "Go")
                     } else {
-                        "编辑路径  Alt+D"
+                        tr("编辑路径  Alt+D", "Edit path  Alt+D")
                     },
                     DIM,
                     false,
@@ -791,7 +803,13 @@ impl Files {
                         Msg::EditPath
                     })
                 ),
-                tool("RefreshCw", "刷新  F5", TOOL, false, reload),
+                tool(
+                    "RefreshCw",
+                    tr("刷新  F5", "Refresh  F5"),
+                    TOOL,
+                    false,
+                    reload
+                ),
             ]
             .align_y(Alignment::Center),
         )
@@ -802,28 +820,28 @@ impl Files {
         let nav = row![
             tool(
                 "ArrowLeft",
-                "后退",
+                tr("后退", "Back"),
                 TOOL,
                 false,
                 (live && self.pos > 0).then_some(Msg::History(-1))
             ),
             tool(
                 "ArrowRight",
-                "前进",
+                tr("前进", "Forward"),
                 TOOL,
                 false,
                 (live && self.pos + 1 < self.history.len()).then_some(Msg::History(1))
             ),
             tool(
                 "ArrowUp",
-                "上一级",
+                tr("上一级", "Up"),
                 TOOL,
                 false,
                 (live && self.path != "/").then(|| Msg::Navigate(parent(&self.path).into()))
             ),
             tool(
                 "House",
-                "主目录",
+                tr("主目录", "Home"),
                 TOOL,
                 false,
                 live.then(|| Msg::Navigate(".".into()))
@@ -836,7 +854,7 @@ impl Files {
         let filter = container(
             row![
                 icon("Search", 14, color!(0x869ab1)),
-                text_input("筛选文件", &self.filter)
+                text_input(tr("筛选文件", "Filter files"), &self.filter)
                     .on_input(Msg::Filter)
                     .style(inside_field)
                     .size(13)
@@ -850,20 +868,20 @@ impl Files {
         .width(if narrow {
             iced::Length::Fill
         } else {
-            iced::Length::Fixed((size.width * 0.16).clamp(98., 182.))
+            iced::Length::Fixed((size.width * 0.16).clamp(if english() { 110. } else { 98. }, 182.))
         })
         .style(field_frame);
         let tools = row![
             tool(
                 "FolderPlus",
-                "新建文件夹",
+                tr("新建文件夹", "New folder"),
                 BLUE,
                 false,
                 active.then_some(Msg::Create("mkdir"))
             ),
             tool(
                 "File",
-                "新建文件",
+                tr("新建文件", "New file"),
                 BLUE,
                 false,
                 active.then_some(Msg::Create("createFile"))
@@ -872,28 +890,28 @@ impl Files {
                 .style(|_| container::Style::default().background(EDGE)),
             tool(
                 "Upload",
-                "上传",
+                tr("上传", "Upload"),
                 BLUE,
                 labels,
                 live.then_some(Msg::Action("upload"))
             ),
             tool(
                 "HardDriveUpload",
-                "上传文件夹",
+                tr("上传文件夹", "Upload folder"),
                 BLUE,
                 false,
                 live.then_some(Msg::Action("uploadFolder"))
             ),
             tool(
                 "Download",
-                "下载",
+                tr("下载", "Download"),
                 BLUE,
                 labels,
                 (live && !self.selected.is_empty()).then_some(Msg::Action("download"))
             ),
             tool(
                 "FolderOpen",
-                "打开下载目录",
+                tr("打开下载目录", "Open downloads folder"),
                 TOOL,
                 false,
                 Some(Msg::Action("openDownloads"))
@@ -933,22 +951,31 @@ impl Files {
         .height(Fill);
         if self.partial || self.batch.is_some() || !self.selected.is_empty() {
             let hint = if self.partial {
-                " · 仅显示部分"
+                tr(" · 仅显示部分", " · Partial listing")
             } else if self.batch.is_some() {
-                " · 加载中…"
+                tr(" · 加载中…", " · Loading…")
             } else {
                 ""
             };
-            let count = if self.selected.is_empty() {
-                String::new()
+            let total = self.order.len();
+            let selected = self.selected.len();
+            let caption = if english() {
+                let noun = if total == 1 { "item" } else { "items" };
+                let count = if selected == 0 {
+                    String::new()
+                } else {
+                    format!(" · {selected} selected")
+                };
+                format!("   {total} {noun}{count}{hint}")
             } else {
-                format!(" · 已选 {} 项", self.selected.len())
+                let count = if selected == 0 {
+                    String::new()
+                } else {
+                    format!(" · 已选 {selected} 项")
+                };
+                format!("   共 {total} 项{count}{hint}")
             };
-            explorer = explorer.push(
-                text(format!("   共 {} 项{count}{hint}", self.order.len()))
-                    .size(12)
-                    .color(DIM),
-            );
+            explorer = explorer.push(text(caption).size(12).color(DIM));
         }
         let mut layers = stack![
             explorer,

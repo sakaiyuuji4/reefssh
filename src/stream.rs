@@ -1,5 +1,6 @@
 //! Restartable SFTP copies. The file on disk is authoritative for the offset.
 //! A checkpoint never contains file bytes or an arbitrary writable temp path.
+use crate::i18n::tr;
 use crate::{
     files::{Job, child, download_name},
     transfer::Control,
@@ -59,7 +60,7 @@ impl Resume {
         ensure!(
             self.nonce.is_some() == self.source.is_some()
                 && self.local_temp.is_some() == (download && self.nonce.is_some()),
-            "续传标识无效"
+            tr("续传标识无效", "Invalid resume ID")
         );
         Ok(())
     }
@@ -78,11 +79,19 @@ impl Resume {
         if let Some(saved) = self.nonce {
             ensure!(
                 self.source == Some(source),
-                "源文件或目标目录已改变，请重新添加任务"
+                tr(
+                    "源文件或目标目录已改变，请重新添加任务",
+                    "The source file or destination directory changed. Add the transfer again."
+                )
             );
             nonce = saved;
         } else {
-            getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("无法生成临时文件名"))?;
+            getrandom::fill(&mut nonce).map_err(|_| {
+                anyhow::anyhow!(tr(
+                    "无法生成临时文件名",
+                    "Could not generate a temporary file name."
+                ))
+            })?;
         }
         let name = format!(".reefssh-{:032x}.part", u128::from_be_bytes(nonce));
         Ok((
@@ -97,13 +106,22 @@ impl Resume {
 }
 
 fn local_file(attrs: &Metadata) -> Result<()> {
-    ensure!(attrs.is_file(), "只支持普通文件，不能传输链接或设备");
+    ensure!(
+        attrs.is_file(),
+        tr(
+            "只支持普通文件，不能传输链接或设备",
+            "Select a regular file. Links and devices cannot be transferred."
+        )
+    );
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         ensure!(
             attrs.file_attributes() & 0x400 == 0,
-            "不支持 Windows 重解析点"
+            tr(
+                "不支持 Windows 重解析点",
+                "Windows reparse points are unsupported."
+            )
         );
     }
     Ok(())
@@ -112,9 +130,15 @@ fn local_file(attrs: &Metadata) -> Result<()> {
 fn remote_file(attrs: &FileAttributes) -> Result<u64> {
     ensure!(
         attrs.file_type().is_file(),
-        "只能传输普通文件，不能传输链接或设备"
+        tr(
+            "只能传输普通文件，不能传输链接或设备",
+            "Select a regular file. Links and devices cannot be transferred."
+        )
     );
-    attrs.size.context("服务器未返回文件大小")
+    attrs.size.context(tr(
+        "服务器未返回文件大小",
+        "The server did not return the file size.",
+    ))
 }
 
 // Preflight with lstat before opening, then inspect the opened handle too.
@@ -146,10 +170,19 @@ async fn open_local(path: &Path, destination: bool, create: bool) -> Result<File
     #[cfg(unix)]
     if destination {
         use std::os::unix::fs::MetadataExt;
-        ensure!(attrs.nlink() == 1, "临时文件存在其他硬链接，已停止下载");
+        ensure!(
+            attrs.nlink() == 1,
+            tr(
+                "临时文件存在其他硬链接，已停止下载",
+                "Download stopped. The temporary file has other hard links."
+            )
+        );
         ensure!(
             attrs.mode() & 0o077 == 0,
-            "下载临时文件权限过宽，已停止续传"
+            tr(
+                "下载临时文件权限过宽，已停止续传",
+                "Cannot resume the download. The temporary file permissions are too broad."
+            )
         );
     }
     Ok(file)
@@ -224,7 +257,13 @@ async fn check_partial(
     ctl: &Control,
     download: bool,
 ) -> Result<()> {
-    ensure!(offset <= total, "临时文件长度已超过源文件，请重新添加任务");
+    ensure!(
+        offset <= total,
+        tr(
+            "临时文件长度已超过源文件，请重新添加任务",
+            "The temporary file is larger than the source. Add the transfer again."
+        )
+    );
     if offset == 0 {
         return Ok(());
     }
@@ -239,7 +278,13 @@ async fn check_partial(
         remote.seek(SeekFrom::Start(at)).await?;
         local.read_exact(&mut a[..n]).await?;
         remote.read_exact(&mut b[..n]).await?;
-        ensure!(a[..n] == b[..n], "临时文件与源文件不符，请重新添加任务");
+        ensure!(
+            a[..n] == b[..n],
+            tr(
+                "临时文件与源文件不符，请重新添加任务",
+                "The temporary file differs from the source. Add the transfer again."
+            )
+        );
     }
     local.seek(SeekFrom::Start(offset)).await?;
     remote.seek(SeekFrom::Start(offset)).await?;
@@ -267,7 +312,13 @@ async fn copy_remaining(
         let mut n = 0;
         while n < len {
             let read = source.read(&mut buffer[n..len]).await?;
-            ensure!(read > 0, "源文件提前结束，已停止传输");
+            ensure!(
+                read > 0,
+                tr(
+                    "源文件提前结束，已停止传输",
+                    "Transfer stopped. The source file ended early."
+                )
+            );
             n += read;
         }
         // russh-sftp 2.4 queues writes and waits for acks outside the usual
@@ -349,7 +400,7 @@ async fn publish_local(
     local_file(&attrs)?;
     ensure!(
         local_identity(&attrs) == id && attrs.len() == total,
-        "下载临时文件已改变"
+        tr("下载临时文件已改变", "The temporary download file changed.")
     );
     for i in 0..10_000 {
         let target = candidate(dir, name, i);
@@ -362,10 +413,18 @@ async fn publish_local(
             {
                 continue;
             }
-            Err(e) => return Err(e).context("无法保存下载文件，请检查目标目录权限"),
+            Err(e) => {
+                return Err(e).context(tr(
+                    "无法保存下载文件，请检查目标目录权限",
+                    "Could not save the download. Check destination directory permissions.",
+                ));
+            }
         }
     }
-    bail!("同名文件过多，请更换下载目录")
+    bail!(tr(
+        "同名文件过多，请更换下载目录",
+        "Too many files with this name. Choose another download directory."
+    ))
 }
 
 async fn download(
@@ -377,10 +436,18 @@ async fn download(
 ) -> Result<()> {
     ensure!(
         path.starts_with('/') && !path.contains('\0'),
-        "远程路径无效"
+        tr("远程路径无效", "Invalid remote path")
     );
-    let actual = fs::canonicalize(dir).await.context("下载目录不可用")?;
-    ensure!(actual == dir, "本地下载目录已改变，请核对后重新添加");
+    let actual = fs::canonicalize(dir)
+        .await
+        .context(tr("下载目录不可用", "Download directory unavailable"))?;
+    ensure!(
+        actual == dir,
+        tr(
+            "本地下载目录已改变，请核对后重新添加",
+            "The local download directory changed. Check it and add the transfer again."
+        )
+    );
     let dir = actual;
     let name = download_name(path);
     let attrs = sftp.symlink_metadata(path).await?;
@@ -391,22 +458,25 @@ async fn download(
     let mut src = sftp.open(path).await?;
     ensure!(
         download_stamp(path, &dir, &src.metadata().await?)? == stamp,
-        "下载源已改变"
+        tr("下载源已改变", "The download source changed.")
     );
     let mut dst = open_local(&temp, true, resume.nonce.is_none())
         .await
         .with_context(|| {
             if resume.nonce.is_some() {
-                "无法打开下载临时文件，若上次已完成请先核对目标文件"
+                tr("无法打开下载临时文件，若上次已完成请先核对目标文件", "Could not open the temporary file. Check whether the download already finished.")
             } else {
-                "无法创建下载临时文件"
+                tr("无法创建下载临时文件", "Could not create the temporary download file.")
             }
         })?;
     let partial = dst.metadata().await?;
     let id = local_identity(&partial);
     ensure!(
         resume.nonce.is_none() || resume.local_temp == Some(id),
-        "下载临时文件已替换，请重新添加任务"
+        tr(
+            "下载临时文件已替换，请重新添加任务",
+            "The temporary download file was replaced. Add the transfer again."
+        )
     );
     *resume = Resume {
         local_temp: Some(id),
@@ -416,21 +486,27 @@ async fn download(
     let offset = partial.len();
     ensure!(
         offset == 0 || attrs.mtime.is_some(),
-        "服务器未提供修改时间，无法校验断点"
+        tr(
+            "服务器未提供修改时间，无法校验断点",
+            "The server did not provide a modification time. Cannot verify the resume point."
+        )
     );
     check_partial(&mut dst, &mut src, offset, total, ctl, true).await?;
     copy_remaining(&mut src, &mut dst, &name, offset, total, ctl, true).await?;
     dst.sync_all().await?;
     ctl.checkpoint().await?;
-    ensure!(dst.metadata().await?.len() == total, "下载文件长度校验失败");
+    ensure!(
+        dst.metadata().await?.len() == total,
+        tr("下载文件长度校验失败", "Downloaded file size mismatch")
+    );
     ensure!(
         download_stamp(path, &dir, &src.metadata().await?)? == stamp,
-        "下载源已改变"
+        tr("下载源已改变", "The download source changed.")
     );
     src.close().await?;
     ensure!(
         download_stamp(path, &dir, &sftp.symlink_metadata(path).await?)? == stamp,
-        "下载源已替换"
+        tr("下载源已替换", "The download source was replaced.")
     );
     drop(dst);
     let target = publish_local(&temp, &dir, &name, id, total).await?;
@@ -443,7 +519,10 @@ async fn reject_existing(sftp: &SftpSession, target: &str) -> Result<()> {
     match sftp.symlink_metadata(target).await {
         Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(()),
         Err(e) => Err(e.into()),
-        Ok(_) => bail!("服务器上已有同名文件或链接，上传不会覆盖"),
+        Ok(_) => bail!(tr(
+            "服务器上已有同名文件或链接，上传不会覆盖",
+            "A file or link with this name exists on the server. Nothing was overwritten."
+        )),
     }
 }
 
@@ -472,7 +551,10 @@ fn upload_size(attrs: &FileAttributes) -> Result<u64> {
     let size = remote_file(attrs)?;
     ensure!(
         attrs.permissions.is_some_and(|mode| mode & 0o077 == 0),
-        "服务器没有为临时文件设置仅本人可读写权限，已停止上传"
+        tr(
+            "服务器没有为临时文件设置仅本人可读写权限，已停止上传",
+            "Upload stopped. The server did not restrict the temporary file to its owner."
+        )
     );
     Ok(size)
 }
@@ -487,7 +569,7 @@ async fn upload(
     let name = path
         .file_name()
         .and_then(|v| v.to_str())
-        .context("本地文件名无效")?;
+        .context(tr("本地文件名无效", "Invalid local file name"))?;
     let target = child(dir, name)?;
     let mut src = open_local(path, false, false).await?;
     let attrs = src.metadata().await?;
@@ -495,9 +577,12 @@ async fn upload(
     let stamp = upload_stamp(path, &target, &attrs)?;
     let (state, suffix) = resume.prepare(stamp)?;
     let temp = child(dir, &suffix)?;
-    reject_existing(sftp, &target)
-        .await
-        .with_context(|| format!("请先核对远端目标 {target}"))?;
+    reject_existing(sftp, &target).await.with_context(|| {
+        crate::trf!(
+            "请先核对远端目标 {target}",
+            "Check the remote destination {target} first."
+        )
+    })?;
     let mut dst = open_upload(sftp, &temp, resume.nonce.is_none()).await?;
     *resume = state;
     ctl.persist(resume).await?;
@@ -506,21 +591,21 @@ async fn upload(
     copy_remaining(&mut src, &mut dst, name, offset, total, ctl, false).await?;
     ensure!(
         upload_size(&dst.metadata().await?)? == total,
-        "上传文件长度校验失败"
+        tr("上传文件长度校验失败", "Uploaded file size mismatch")
     );
     timeout(WRITE_TIMEOUT, dst.close()).await??;
     ctl.checkpoint().await?;
     ensure!(
         upload_stamp(path, &target, &src.metadata().await?)? == stamp,
-        "上传源已改变"
+        tr("上传源已改变", "The upload source changed.")
     );
     ensure!(
         upload_stamp(path, &target, &fs::symlink_metadata(path).await?)? == stamp,
-        "上传源已替换"
+        tr("上传源已替换", "The upload source was replaced.")
     );
     ensure!(
         upload_size(&sftp.symlink_metadata(temp.as_str()).await?)? == total,
-        "上传临时文件已改变"
+        tr("上传临时文件已改变", "The temporary upload file changed.")
     );
     reject_existing(sftp, &target).await?;
     // Standard SFTP v3 RENAME rejects existing destinations. Never opt into
@@ -528,7 +613,7 @@ async fn upload(
     sftp.rename(temp.as_str(), target.as_str())
         .await
         .map_err(|e| {
-            anyhow::anyhow!("无法确认上传结果，请先核对目标文件 {target}。不会自动重试发布 · {e}")
+            anyhow::anyhow!(crate::trf!("无法确认上传结果，请先核对目标文件 {target}。不会自动重试发布 · {e}", "Upload not confirmed. Check {target} first. Finalizing the upload will not be retried automatically. {e}"))
         })?;
     ctl.progress(name, total, total);
     Ok(())

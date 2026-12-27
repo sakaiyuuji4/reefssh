@@ -106,7 +106,10 @@ impl Editor {
         }
         let content = self.content.text();
         if content.len() > 2 * 1024 * 1024 {
-            return vec![toast("内容超过 2 MiB，未保存")];
+            return vec![toast(tr(
+                "内容超过 2 MiB，未保存",
+                "File exceeds 2 MiB. Changes weren't saved.",
+            ))];
         }
         self.pending = true;
         self.discard = false;
@@ -257,12 +260,20 @@ fn title_line(symbol: &str, title: impl Into<String>) -> Element<'static, Msg> {
     .into()
 }
 
+fn line_count(n: usize) -> String {
+    if english() {
+        format!("{n} {}", if n == 1 { "line" } else { "lines" })
+    } else {
+        format!("{n} 行")
+    }
+}
+
 fn preview_content(p: &Preview) -> Element<'_, Msg> {
     let mut tabs = row![].spacing(6);
     for (mode, title) in [
-        ("head", "正向预览"),
-        ("tail", "反向预览"),
-        ("live", "实时预览"),
+        ("head", tr("正向预览", "From start")),
+        ("tail", tr("反向预览", "From end")),
+        ("live", tr("实时预览", "Live")),
     ] {
         let mut tab = button(title).on_press(Msg::Preview(mode));
         if mode != p.mode {
@@ -271,7 +282,7 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
         tabs = tabs.push(tab);
     }
     tabs = tabs.push(space().width(Fill)).push(
-        button("刷新")
+        button(tr("刷新", "Refresh"))
             .style(button::text)
             .on_press(Msg::Preview(p.mode)),
     );
@@ -301,41 +312,43 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
         })
         .on_scroll(|v| Msg::PreviewScroll(v.absolute_offset().y, v.absolute_offset_reversed().y));
     let label = if p.failed {
-        "已停止"
+        tr("已停止", "Stopped")
     } else if p.pending {
-        "读取中…"
+        tr("读取中…", "Loading…")
     } else if p.paused {
-        "已暂停"
+        tr("已暂停", "Paused")
     } else if p.mode == "live" {
-        "实时"
+        tr("实时", "Live")
     } else if !p.more {
-        "已读完"
+        tr("已读完", "Complete")
     } else {
-        "已读取"
+        tr("已读取", "Loaded")
     };
-    let info = format!(
-        "{} · {}{} 行",
-        label,
-        if p.trimmed { "保留 " } else { "" },
-        p.rows.len()
-    );
+    let lines = line_count(p.rows.len());
+    let info = if p.trimmed && english() {
+        format!("{label} · {lines} kept")
+    } else if p.trimmed {
+        format!("{label} · 保留 {lines}")
+    } else {
+        format!("{label} · {lines}")
+    };
     let mut footer = row![text(info).size(13), space().width(Fill)]
         .spacing(5)
         .align_y(Alignment::Center);
     if !p.failed && p.mode == "live" && !p.follow {
-        footer = footer.push(button("回到最新").on_press(Msg::Follow));
+        footer = footer.push(button(tr("回到最新", "Jump to latest")).on_press(Msg::Follow));
     }
     if !p.failed && (p.mode == "live" || p.more) {
         let title = match p.mode {
-            "live" if p.paused => "继续",
-            "live" => "暂停",
-            "head" => "后 10 行",
-            _ => "前 10 行",
+            "live" if p.paused => tr("继续", "Resume"),
+            "live" => tr("暂停", "Pause"),
+            "head" => tr("后 10 行", "Next 10 lines"),
+            _ => tr("前 10 行", "Previous 10 lines"),
         };
         footer = footer.push(button(title).on_press(Msg::More));
     }
     footer = footer.push(
-        button("复制内容")
+        button(tr("复制内容", "Copy text"))
             .style(button::text)
             .on_press(Msg::CopyDraft),
     );
@@ -355,20 +368,20 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
 impl Files {
     pub(super) fn modal(&self) -> Option<Element<'_, Msg>> {
         let dialog = self.dialog.as_ref()?;
-        let mut width = 450.;
+        let mut width = if english() { 490. } else { 450. };
         let mut actions = row![].spacing(10).align_y(Alignment::Center);
-        let mut close_label = "取消";
+        let mut close_label = tr("取消", "Cancel");
         let mut submit = None;
         let pending = self.pending.is_some();
         let mut panel = column![].spacing(12);
         match dialog {
             Dialog::Name { op, path, name } => {
                 let title = match *op {
-                    "mkdir" => "新建文件夹",
-                    "createFile" => "新建文件",
-                    _ => "重命名",
+                    "mkdir" => tr("新建文件夹", "New folder"),
+                    "createFile" => tr("新建文件", "New file"),
+                    _ => tr("重命名", "Rename"),
                 };
-                let mut input = text_input("名称", name)
+                let mut input = text_input(tr("名称", "Name"), name)
                     .id(NAME)
                     .style(input_style)
                     .padding(7);
@@ -386,30 +399,46 @@ impl Files {
                     ))
                     .push(text(display(if *op == "rename" { parent(path) } else { path })).size(13))
                     .push(input);
-                submit = Some(("确定", (!pending).then_some(Msg::ApplyName)));
+                submit = Some((tr("确定", "OK"), (!pending).then_some(Msg::ApplyName)));
             }
             Dialog::Move(work) => {
                 let n = work.paths.len();
                 let target = display(&work.target);
-                panel = panel.push(title_line("FolderOpen", format!("移动到 {target}？")));
+                panel = panel.push(title_line(
+                    "FolderOpen",
+                    if english() {
+                        format!("Move to {target}?")
+                    } else {
+                        format!("移动到 {target}？")
+                    },
+                ));
                 let mut items = column![].spacing(3);
                 for path in work.paths.iter().take(100) {
                     items = items.push(text(display(basename(path))).size(14));
                 }
                 if n > 100 {
-                    items = items.push(text(format!("共 {n} 项")));
+                    items = items.push(text(if english() {
+                        format!("{n} items")
+                    } else {
+                        format!("共 {n} 项")
+                    }));
                 }
                 panel = panel.push(container(scrollable(items)).max_height(190));
                 if pending {
-                    close_label = "停止后续移动";
-                    actions = actions.push(text(format!("移动中 · {}/{}", work.done + 1, n)));
+                    close_label = tr("停止后续移动", "Stop after this item");
+                    actions = actions.push(text(format!(
+                        "{} · {}/{}",
+                        tr("移动中", "Moving"),
+                        work.done + 1,
+                        n
+                    )));
                 } else {
-                    submit = Some(("移动", Some(Msg::ConfirmMove)));
+                    submit = Some((tr("移动", "Move"), Some(Msg::ConfirmMove)));
                 }
             }
             Dialog::Mode(perms) => {
                 panel = panel
-                    .push(title_line("LockKeyhole", "文件权限"))
+                    .push(title_line("LockKeyhole", tr("文件权限", "Permissions")))
                     .push(text(display(&perms.path)).size(13));
                 if let Some(original) = perms.attrs["mode"].as_u64() {
                     let mode = perms.parsed();
@@ -421,11 +450,25 @@ impl Files {
                         .size(13),
                     );
                     let mut grid = column![].spacing(8);
-                    for (i, role) in ["所有者", "用户组", "其他用户"].iter().enumerate() {
+                    for (i, role) in [
+                        tr("所有者", "Owner"),
+                        tr("用户组", "Group"),
+                        tr("其他用户", "Others"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
                         let mut line = row![text(*role).width(85)]
                             .align_y(Alignment::Center)
                             .spacing(20);
-                        for (j, title) in ["读取", "写入", "执行"].iter().enumerate() {
+                        for (j, title) in [
+                            tr("读取", "Read"),
+                            tr("写入", "Write"),
+                            tr("执行", "Execute"),
+                        ]
+                        .iter()
+                        .enumerate()
+                        {
                             let bit = 1 << (8 - i * 3 - j);
                             let mut check =
                                 checkbox(mode.unwrap_or_default() & bit != 0).label(*title);
@@ -441,31 +484,41 @@ impl Files {
                         input = input.on_input(Msg::Mode);
                     }
                     panel = panel.push(grid).push(
-                        row![text("八进制").width(85), input]
+                        row![text(tr("八进制", "Octal")).width(85), input]
                             .spacing(20)
                             .align_y(Alignment::Center),
                     );
                     if mode.is_none() {
                         panel = panel.push(
-                            text("输入 3 位八进制权限，或保留原特殊位。")
-                                .color(Color::from_rgb8(176, 54, 50)),
+                            text(tr(
+                                "输入 3 位八进制权限，或保留原特殊位。",
+                                "Enter three octal digits or keep the existing special bits.",
+                            ))
+                            .color(Color::from_rgb8(176, 54, 50)),
                         );
                     } else if perms.attrs["uid"].is_null() || perms.attrs["gid"].is_null() {
-                        panel = panel.push(text("归属信息不完整，仅可查看。"));
+                        panel = panel.push(text(tr(
+                            "归属信息不完整，仅可查看。",
+                            "Ownership details unavailable. Permissions are read-only.",
+                        )));
                     } else if original & 0o7000 != 0 {
-                        panel = panel.push(text(format!("保留特殊位 {:o}", original & 0o7000)));
+                        panel = panel.push(text(format!(
+                            "{} {:o}",
+                            tr("保留特殊位", "Preserving special bits"),
+                            original & 0o7000
+                        )));
                     }
                     submit = Some((
-                        "应用",
+                        tr("应用", "Apply"),
                         (!pending && perms.request().is_some()).then_some(Msg::ApplyMode),
                     ));
                 } else if self.error.is_empty() {
-                    panel = panel.push(text("读取中…"));
+                    panel = panel.push(text(tr("读取中…", "Loading…")));
                 }
             }
             Dialog::Editor(ed) => {
                 width = 920.;
-                close_label = "关闭";
+                close_label = tr("关闭", "Close");
                 let editor = text_editor(&ed.content)
                     .id("sftp-editor")
                     .size(14)
@@ -485,39 +538,49 @@ impl Files {
                     .push(title_line("SquarePen", display(&ed.path)))
                     .push(editor);
                 let label = if ed.pending {
-                    "正在保存…"
+                    tr("正在保存…", "Saving…")
                 } else if ed.changed {
-                    "未保存"
+                    tr("未保存", "Unsaved")
                 } else {
                     "UTF-8"
                 };
                 actions = actions
-                    .push(text(format!("{} 行 · {}", ed.content.line_count(), label)).size(13))
                     .push(
-                        button("复制草稿")
+                        text(format!(
+                            "{} · {}",
+                            line_count(ed.content.line_count()),
+                            label
+                        ))
+                        .size(13),
+                    )
+                    .push(
+                        button(tr("复制草稿", "Copy draft"))
                             .style(button::text)
                             .on_press(Msg::CopyDraft),
                     );
                 if ed.discard {
                     panel = panel.push(text(if ed.pending {
-                        "保存结果尚未确认，关闭不会撤销服务器写入。"
+                        tr(
+                            "保存结果尚未确认，关闭不会撤销服务器写入。",
+                            "Save unconfirmed. Closing won't undo a write on the server.",
+                        )
                     } else {
-                        "放弃未保存的修改？"
+                        tr("放弃未保存的修改？", "Discard unsaved changes?")
                     }));
                     actions = actions.push(
-                        button("放弃修改")
+                        button(tr("放弃修改", "Discard changes"))
                             .style(button::danger)
                             .on_press(Msg::Discard),
                     );
                 }
                 submit = Some((
-                    "保存到服务器",
+                    tr("保存到服务器", "Save to server"),
                     (ed.changed && !ed.pending && !ed.blocked).then_some(Msg::Save),
                 ));
             }
             Dialog::Preview(p) => {
                 width = 840.;
-                close_label = "关闭";
+                close_label = tr("关闭", "Close");
                 panel = panel
                     .push(title_line("Eye", display(&p.path)))
                     .push(preview_content(p));

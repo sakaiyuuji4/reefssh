@@ -1,5 +1,6 @@
 //! Native SFTP explorer. Each connection owns its selection, cursors and pending writes.
 use crate::files::parent;
+use crate::i18n::{english, tr};
 use iced::{
     Element, Point,
     keyboard::{self, Key, Modifiers, key::Named},

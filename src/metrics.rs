@@ -1,5 +1,6 @@
 //! Read a Linux snapshot through a short-lived SSH exec channel. No remote
 //! files are created, and counters use the remote clock, independent of RTT.
+use crate::i18n::tr;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -332,21 +333,24 @@ impl Sampler {
     }
     fn parse(&mut self, raw: &str, summary: bool) -> Result<Value, String> {
         let mut lines = raw.lines().skip_while(|s| *s != "__RUST_SSH_METRICS_V1__");
-        lines
-            .next()
-            .ok_or("未收到 Linux 监控数据，请检查 /proc 和 sh")?;
+        lines.next().ok_or(tr(
+            "未收到 Linux 监控数据，请检查 /proc 和 sh",
+            "No Linux monitoring data. Check access to /proc and sh.",
+        ))?;
         let mut fields = HashMap::new();
         for line in lines.by_ref().take_while(|s| *s != "[net]") {
             if let Some((key, value)) = line.split_once(char::is_whitespace) {
                 fields.insert(key.trim_end_matches(':'), value.trim());
             }
         }
-        let mut time = *fields.get("time").ok_or("缺少系统时间")?;
+        let mut time = *fields
+            .get("time")
+            .ok_or(tr("缺少系统时间", "Missing system time"))?;
         let mut number = || {
             word(&mut time)
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|v| v.is_finite() && *v >= 0.0)
-                .ok_or("系统时间或负载格式错误")
+                .ok_or(tr("系统时间或负载格式错误", "Invalid system time or load"))
         };
         let uptime = number()?;
         let load = [number()?, number()?, number()?];
@@ -354,19 +358,19 @@ impl Sampler {
         let page = number()? as u64;
         let counters: Vec<u64> = fields
             .get("cpu")
-            .ok_or("缺少 CPU 计数")?
+            .ok_or(tr("缺少 CPU 计数", "Missing CPU counters"))?
             .split_whitespace()
             // guest and guest_nice have already been counted in user and nice.
             .take(8)
             .map(str::parse)
             .collect::<Result<_, _>>()
-            .map_err(|_| "CPU 计数格式错误")?;
+            .map_err(|_| tr("CPU 计数格式错误", "Invalid CPU counters"))?;
         let field =
             |key: &str| -> Option<u64> { fields.get(key)?.split_whitespace().next()?.parse().ok() };
         let cores = field("cores").unwrap_or(0);
-        let boot = field("btime").ok_or("缺少系统启动时间")?;
+        let boot = field("btime").ok_or(tr("缺少系统启动时间", "Missing system boot time"))?;
         if counters.len() < 4 || cores == 0 || hz == 0.0 || page == 0 {
-            return Err("无效的 CPU 或系统参数".into());
+            return Err(tr("无效的 CPU 或系统参数", "Invalid CPU or system parameters").into());
         }
         let total = counters.iter().copied().fold(0_u64, u64::saturating_add);
         let idle = counters[3].saturating_add(counters.get(4).copied().unwrap_or(0));
@@ -389,7 +393,7 @@ impl Sampler {
         let kb = |key: &str| field(key).unwrap_or(0).saturating_mul(1024);
         let memory = kb("MemTotal");
         if memory == 0 {
-            return Err("缺少物理内存信息".into());
+            return Err(tr("缺少物理内存信息", "Missing physical memory data").into());
         }
         let available = if fields.contains_key("MemAvailable") {
             kb("MemAvailable")
@@ -551,7 +555,7 @@ impl Sampler {
         }
         drop(by_identity);
         if !complete {
-            return Err("监控数据不完整".into());
+            return Err(tr("监控数据不完整", "Incomplete monitoring data").into());
         }
         *self = next;
         let mut data = json!({

@@ -51,12 +51,12 @@ impl Files {
                     return vec![toast(reason)];
                 };
                 let mut out = self.reload(&[parent(path), &work.target]);
-                out.push(toast(format!(
-                    "已移动 {}/{} 项 · {}",
-                    work.done,
-                    work.paths.len(),
-                    reason
-                )));
+                let (done, total) = (work.done, work.paths.len());
+                out.push(toast(if english() {
+                    format!("Moved {done} of {total} · {reason}")
+                } else {
+                    format!("已移动 {done}/{total} 项 · {reason}")
+                }));
                 return out;
             }
             if uncertain {
@@ -75,7 +75,10 @@ impl Files {
             let destination = field(m, "destination");
             if !destination.starts_with('/') {
                 self.dismiss();
-                return vec![toast("无法核对目标路径，请刷新")];
+                return vec![toast(tr(
+                    "无法核对目标路径，请刷新",
+                    "Can't verify the destination. Refresh the folder.",
+                ))];
             }
             if self.path == parent(path)
                 && self.selected.remove(basename(path))
@@ -136,9 +139,9 @@ impl Files {
                 match &mut self.dialog {
                     Some(Dialog::Editor(editor)) => {
                         self.error = if editor.pending {
-                            "保存结果未知，请复制草稿，重连后核对远程文件。"
+                            tr("保存结果未知，请复制草稿，重连后核对远程文件。", "Save status unknown. Copy your draft, reconnect and check the remote file.")
                         } else {
-                            "连接已断开，请复制草稿。"
+                            tr("连接已断开，请复制草稿。", "Disconnected. Copy your draft.")
                         }
                         .into();
                         editor.pending = false;
@@ -147,12 +150,15 @@ impl Files {
                     Some(Dialog::Preview(p)) => {
                         p.failed = true;
                         p.pending = false;
-                        self.error = "连接已断开".into();
+                        self.error = tr("连接已断开", "Disconnected").into();
                     }
                     _ => self.dismiss(),
                 }
                 if mutation {
-                    return vec![toast("文件操作结果未确认，请重连后检查")];
+                    return vec![toast(tr(
+                        "文件操作结果未确认，请重连后检查",
+                        "File operation unconfirmed. Reconnect and check the file.",
+                    ))];
                 }
             }
             "files" | "fileBatch" => return self.listing(m),
@@ -170,11 +176,17 @@ impl Files {
                 }
                 self.open_pending = None;
                 if self.dialog.is_some() || self.moving() {
-                    return vec![toast("请关闭当前面板后再打开文件")];
+                    return vec![toast(tr(
+                        "请关闭当前面板后再打开文件",
+                        "Close this panel before opening the file",
+                    ))];
                 }
                 if !Editor::fits(field(m, "text"), 0) {
                     let mut out = self.start_preview(path.into(), "head");
-                    out.push(toast("行数或单行长度过大，已切换为只读预览"));
+                    out.push(toast(tr(
+                        "行数或单行长度过大，已切换为只读预览",
+                        "Too many lines or a line is too long. Opened a read-only preview.",
+                    )));
                     return out;
                 }
                 self.error.clear();

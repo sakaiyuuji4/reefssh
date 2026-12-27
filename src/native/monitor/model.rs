@@ -2,56 +2,94 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
+use crate::i18n::{english, tr};
 use serde::Deserialize;
 use serde_json::Value;
 
 pub(super) type Field = &'static str;
 pub(super) type Identity = (u64, u64, u64);
 
-pub(super) const FIELDS: &[(Field, &str, u16)] = &[
-    ("pid", "PID", 86),
-    ("command", "进程名", 166),
-    ("user", "用户", 108),
-    ("cpu", "CPU %", 83),
-    ("mem", "内存 %", 90),
-    ("rss", "常驻内存", 104),
-    ("state", "状态", 92),
-    ("time", "CPU 时间", 105),
-    ("note", "备注", 160),
-    ("cmdline", "命令行", 312),
-    ("ppid", "父 PID", 83),
-    ("threads", "线程数", 82),
-    ("elapsed", "运行时长", 106),
-    ("vms", "虚拟内存", 104),
-    ("priority", "优先级", 85),
-    ("nice", "Nice 值", 84),
-    ("processor", "CPU 核心", 96),
-    ("uid", "UID", 75),
-    ("pgid", "进程组 ID", 100),
-    ("minflt", "次缺页", 100),
-    ("majflt", "主缺页", 100),
+#[derive(Copy, Clone)]
+pub(super) struct ColumnSpec(pub Field, &'static str, &'static str, u16);
+
+impl ColumnSpec {
+    pub fn label(self) -> &'static str {
+        tr(self.1, self.2)
+    }
+
+    pub fn layout(self) -> (Field, &'static str, u16) {
+        let width = if english() {
+            match self.0 {
+                "state" | "ppid" | "threads" | "mem" => 106,
+                "minflt" | "majflt" | "pgid" | "vms" | "rss" => 124,
+                _ => self.3,
+            }
+        } else {
+            self.3
+        };
+        (self.0, self.label(), width)
+    }
+}
+
+pub(super) const FIELDS: &[ColumnSpec] = &[
+    ColumnSpec("pid", "PID", "PID", 86),
+    ColumnSpec("command", "进程名", "Process", 166),
+    ColumnSpec("user", "用户", "User", 108),
+    ColumnSpec("cpu", "CPU %", "CPU %", 83),
+    ColumnSpec("mem", "内存 %", "Memory %", 90),
+    ColumnSpec("rss", "常驻内存", "Resident RAM", 104),
+    ColumnSpec("state", "状态", "State", 92),
+    ColumnSpec("time", "CPU 时间", "CPU time", 105),
+    ColumnSpec("note", "备注", "Note", 160),
+    ColumnSpec("cmdline", "命令行", "Command line", 312),
+    ColumnSpec("ppid", "父 PID", "Parent PID", 83),
+    ColumnSpec("threads", "线程数", "Threads", 82),
+    ColumnSpec("elapsed", "运行时长", "Elapsed", 106),
+    ColumnSpec("vms", "虚拟内存", "Virtual memory", 104),
+    ColumnSpec("priority", "优先级", "Priority", 85),
+    ColumnSpec("nice", "Nice 值", "Nice", 84),
+    ColumnSpec("processor", "CPU 核心", "CPU core", 96),
+    ColumnSpec("uid", "UID", "UID", 75),
+    ColumnSpec("pgid", "进程组 ID", "Process group", 100),
+    ColumnSpec("minflt", "次缺页", "Minor faults", 100),
+    ColumnSpec("majflt", "主缺页", "Major faults", 100),
 ];
 
-pub(super) const NETWORK: &[(Field, &str, u16)] = &[
-    ("name", "网络接口", 186),
-    ("rx", "接收速率", 124),
-    ("tx", "发送速率", 124),
-    ("rxTotal", "累计接收", 124),
-    ("txTotal", "累计发送", 124),
+pub(super) const NETWORK: &[ColumnSpec] = &[
+    ColumnSpec("name", "网络接口", "Interface", 186),
+    ColumnSpec("rx", "接收速率", "Receive rate", 124),
+    ColumnSpec("tx", "发送速率", "Send rate", 124),
+    ColumnSpec("rxTotal", "累计接收", "Total received", 124),
+    ColumnSpec("txTotal", "累计发送", "Total sent", 124),
 ];
 
-pub(super) const STATES: &[(&str, &str)] = &[
-    ("", "全部状态"),
-    ("R", "运行中"),
-    ("S", "休眠"),
-    ("D", "等待 I/O"),
-    ("I", "空闲"),
-    ("T", "已暂停"),
-    ("t", "正在跟踪"),
-    ("Z", "僵尸"),
-    ("X", "已退出"),
-    ("P", "已挂起"),
-    ("noted", "有备注"),
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct StateFilter(pub &'static str, &'static str, &'static str);
+
+impl StateFilter {
+    fn label(self) -> &'static str {
+        tr(self.1, self.2)
+    }
+}
+
+impl std::fmt::Display for StateFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+pub(super) const STATES: &[StateFilter] = &[
+    StateFilter("", "全部状态", "All states"),
+    StateFilter("R", "运行中", "Running"),
+    StateFilter("S", "休眠", "Sleeping"),
+    StateFilter("D", "等待 I/O", "I/O wait"),
+    StateFilter("I", "空闲", "Idle"),
+    StateFilter("T", "已暂停", "Stopped"),
+    StateFilter("t", "正在跟踪", "Tracing"),
+    StateFilter("Z", "僵尸", "Zombie"),
+    StateFilter("X", "已退出", "Exited"),
+    StateFilter("P", "已挂起", "Parked"),
+    StateFilter("noted", "有备注", "With notes"),
 ];
 
 const NORMAL: &[Field] = &[
@@ -128,7 +166,7 @@ impl Table {
         let mut keys = Vec::new();
         if let Some(columns) = value.as_array() {
             for col in columns {
-                if let Some(&(key, _, _)) = FIELDS.iter().find(|&&(name, _, _)| col == name)
+                if let Some(&ColumnSpec(key, ..)) = FIELDS.iter().find(|spec| col == spec.0)
                     && !keys.contains(&key)
                 {
                     keys.push(key);
@@ -148,7 +186,7 @@ impl Table {
             if self.columns.len() > 1 {
                 self.columns.retain(|&item| item != field);
             }
-        } else if FIELDS.iter().any(|&(key, ..)| key == field) {
+        } else if FIELDS.iter().any(|spec| spec.0 == field) {
             self.columns.push(field);
         }
         self.fix_sort();
@@ -206,7 +244,7 @@ impl Capacity {
 
     pub fn label(&self) -> String {
         if self.total == 0 {
-            "未启用".into()
+            tr("未启用", "Disabled").into()
         } else {
             format!("{} / {}", bytes(self.used as f64), bytes(self.total as f64))
         }
@@ -324,8 +362,8 @@ impl Process {
                 return Cow::Borrowed(
                     STATES
                         .iter()
-                        .find(|(s, _)| self.state == *s)
-                        .map_or(self.state.as_str(), |(_, label)| *label),
+                        .find(|s| self.state == s.0)
+                        .map_or(self.state.as_str(), |s| s.label()),
                 );
             }
             "note" => return Cow::Borrowed(&self.note),

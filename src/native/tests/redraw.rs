@@ -16,9 +16,19 @@ fn changed_pixels(a: &[u8], b: &[u8]) -> usize {
 // from a clean surface and cannot catch writes outside the damaged rectangles.
 #[test]
 fn process_manager_partial_paint() {
+    check_manager_paint(Language::Chinese);
+}
+
+#[test]
+fn english_process_manager_partial_paint() {
+    check_manager_paint(Language::English);
+    Language::Chinese.activate();
+}
+
+fn check_manager_paint(language: Language) {
     let size = Size::new(1675, 1068);
     let viewport = Viewport::with_physical_size(size, 1.25);
-    let (mut app, _rx) = client();
+    let (mut app, _rx) = client_in(language);
     app.size = viewport.logical_size();
     let id = connect(&mut app);
     let processes: Vec<_> = (0..274)
@@ -89,7 +99,12 @@ fn process_manager_partial_paint() {
         for px in rgba.chunks_exact_mut(4) {
             px.swap(0, 2);
         }
-        std::fs::write(std::path::PathBuf::from(path).join("manager.rgba"), rgba).unwrap();
+        let name = if english() {
+            "manager.en.rgba"
+        } else {
+            "manager.rgba"
+        };
+        std::fs::write(std::path::PathBuf::from(path).join(name), rgba).unwrap();
     }
     assert_eq!(changed, 0, "a covered control painted over the manager");
     for action in [

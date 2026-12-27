@@ -107,9 +107,9 @@ fn manager_sort_filter_and_command_collection_are_scoped_to_view() {
     m.update(Msg::Filter("APP.js".into()));
     assert_eq!(m.manager.order, [1]);
     m.update(Msg::Filter(String::new()));
-    m.update(Msg::State("休眠"));
+    m.update(Msg::State("S"));
     assert_eq!(m.manager.order, [0, 2]);
-    m.update(Msg::State("全部状态"));
+    m.update(Msg::State(""));
     m.update(Msg::Sort("nice"));
     assert_eq!(m.manager.order, [0, 1, 2]);
     m.update(Msg::Sort("nice"));
@@ -122,6 +122,37 @@ fn manager_sort_filter_and_command_collection_are_scoped_to_view() {
     assert!(m.live.summary);
     assert_eq!(m.live.processes.len(), 1);
     assert!(m.normal.order.is_empty());
+}
+
+#[test]
+fn language_switch_keeps_process_filter_and_column_ids() {
+    use crate::i18n::Language;
+
+    let mut m = Monitor::default();
+    m.configure(HOST, &json!({"managerColumns":["pid","state"]}), &json!({}));
+    m.update(Msg::Manage);
+    m.receive(&sample());
+    let state = model::STATES.iter().find(|s| s.0 == "S").unwrap();
+    let column = model::FIELDS.iter().find(|s| s.0 == "state").unwrap();
+    m.update(Msg::State(state.0));
+
+    Language::English.activate();
+    assert_eq!(state.to_string(), "Sleeping");
+    assert_eq!(column.label(), "State");
+    assert_eq!(m.current().unwrap().cell("state"), "Sleeping");
+    assert_eq!(m.manager.order, [0, 2]);
+    let result = m.update(Msg::Toggle("note"));
+    assert_eq!(
+        result[0]["options"]["managerColumns"],
+        json!(["pid", "state", "note"])
+    );
+
+    Language::Chinese.activate();
+    assert_eq!(state.to_string(), "休眠");
+    assert_eq!(column.label(), "状态");
+    assert_eq!(m.current().unwrap().cell("state"), "休眠");
+    assert_eq!(m.manager.state, "S");
+    assert_eq!(m.manager.order, [0, 2]);
 }
 
 #[test]
@@ -193,7 +224,7 @@ fn note_bound_to_start_time_survives_pid_reuse_and_failed_save() {
     m.receive(&json!({"type":"noteError","key":key,"text":"IO"}));
     assert_eq!(m.update(Msg::Save), note);
     m.receive(&json!({"type":"processNote","key":key,"note":"工".repeat(50)}));
-    m.update(Msg::State("有备注"));
+    m.update(Msg::State("noted"));
     assert!(m.manager.order.is_empty());
     m.receive(&sample());
     assert_eq!(m.manager.order, [1]);

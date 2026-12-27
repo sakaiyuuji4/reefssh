@@ -1,4 +1,5 @@
 //! UTF-8 line pages within a caller-supplied byte snapshot. No file-sized reads.
+use crate::i18n::tr;
 use anyhow::{Context, Result, ensure};
 use std::ops::Range;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, SeekFrom};
@@ -77,7 +78,10 @@ fn select(
     }
     if len > PAGE_BYTES {
         return boundary
-            .context("单行超过 256 KiB，无法按行预览，请下载后查看")
+            .context(tr(
+                "单行超过 256 KiB，无法按行预览，请下载后查看",
+                "A line exceeds 256 KiB. Download the file to view it.",
+            ))
             .map(Some);
     }
     Ok(reached_edge.then_some(0..len))
@@ -91,10 +95,19 @@ async fn read<R: AsyncRead + AsyncSeek + Unpin>(
     count: usize,
     live: bool,
 ) -> Result<(Page, u64)> {
-    ensure!(offset <= end, "预览位置超出文件范围，请刷新");
+    ensure!(
+        offset <= end,
+        tr(
+            "预览位置超出文件范围，请刷新",
+            "Preview position outside the file. Refresh the preview."
+        )
+    );
     ensure!(
         (1..=PAGE_LINES).contains(&count),
-        "预览行数应在 1 到 4096 之间"
+        tr(
+            "预览行数应在 1 到 4096 之间",
+            "Request between 1 and 4,096 lines."
+        )
     );
     let remaining = if reverse { offset } else { end - offset };
     if remaining == 0 {
@@ -126,16 +139,22 @@ async fn read<R: AsyncRead + AsyncSeek + Unpin>(
             (offset, loaded..size, 0..size)
         };
         if reverse || loaded == 0 {
-            let actual = reader
-                .seek(SeekFrom::Start(start))
-                .await
-                .context("无法定位预览位置")?;
-            ensure!(actual == start, "服务器返回的预览位置不正确");
+            let actual = reader.seek(SeekFrom::Start(start)).await.context(tr(
+                "无法定位预览位置",
+                "Could not seek to the preview position.",
+            ))?;
+            ensure!(
+                actual == start,
+                tr(
+                    "服务器返回的预览位置不正确",
+                    "The server returned the wrong preview position."
+                )
+            );
         }
-        reader
-            .read_exact(&mut buffer[new])
-            .await
-            .context("读取预览失败，文件可能已变短，请刷新")?;
+        reader.read_exact(&mut buffer[new]).await.context(tr(
+            "读取预览失败，文件可能已变短，请刷新",
+            "Could not read the preview. The file may have shrunk. Refresh and try again.",
+        ))?;
         loaded = size;
         let edge = size as u64 == remaining;
         let mut bytes = &buffer[window];
@@ -156,13 +175,18 @@ async fn read<R: AsyncRead + AsyncSeek + Unpin>(
         } else {
             !edge || range.end < bytes.len()
         };
-        let text = std::str::from_utf8(&bytes[range])
-            .context("文件不是有效的 UTF-8 文本，请下载后查看")?;
+        let text = std::str::from_utf8(&bytes[range]).context(tr(
+            "文件不是有效的 UTF-8 文本，请下载后查看",
+            "The file is not valid UTF-8. Download it to view it.",
+        ))?;
         ensure!(
             !text
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t' | '\u{c}')),
-            "二进制文件无法按行预览，请下载后查看"
+            tr(
+                "二进制文件无法按行预览，请下载后查看",
+                "Download binary files to view them."
+            )
         );
         return Ok((
             Page {

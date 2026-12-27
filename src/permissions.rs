@@ -1,5 +1,6 @@
 //! Single-target SFTP v3 permissions. Never run a shell or open a file for writing.
 use crate::files::{parent, remote_path};
+use crate::i18n::tr;
 use anyhow::{Context, Result, bail, ensure};
 use russh_sftp::{
     client::{SftpSession, error::Error as SftpError},
@@ -19,27 +20,41 @@ pub(crate) struct Unconfirmed;
 
 impl std::fmt::Display for Unconfirmed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("权限修改结果未知，请重新查看权限后再决定是否修改")
+        f.write_str(tr(
+            "权限修改结果未知，请重新查看权限后再决定是否修改",
+            "Permission change not confirmed. Check the current permissions before trying again.",
+        ))
     }
 }
 
 fn path(cmd: &Value) -> Result<&str> {
-    let path = cmd["path"].as_str().context("缺少文件路径")?;
+    let path = cmd["path"]
+        .as_str()
+        .context(tr("缺少文件路径", "File path missing"))?;
     ensure!(
         remote_path(path) && !path.chars().any(char::is_control),
-        "请选择根目录下的文件或目录，路径必须是规范的绝对路径"
+        tr(
+            "请选择根目录下的文件或目录，路径必须是规范的绝对路径",
+            "Choose a file or folder below the root using a normalized absolute path."
+        )
     );
     ensure!(
         cmd.get("recursive")
             .is_none_or(|flag| flag.as_bool() == Some(false)),
-        "不支持递归修改权限"
+        tr(
+            "不支持递归修改权限",
+            "Recursive permission changes are unsupported."
+        )
     );
     Ok(path)
 }
 
 fn mode(value: &Value) -> Result<u32> {
     let bits = value.as_u64().filter(|&n| n <= 0o7777);
-    Ok(bits.context("权限值必须是 0 到 4095 的整数（八进制 0000 到 7777）")? as u32)
+    Ok(bits.context(tr(
+        "权限值必须是 0 到 4095 的整数（八进制 0000 到 7777）",
+        "Enter a mode from 0 to 4095 (octal 0000 to 7777).",
+    ))? as u32)
 }
 
 fn change(mode: u32) -> FileAttributes {
@@ -69,31 +84,55 @@ impl Permissions {
     }
 
     fn verify_change(&self, cmd: &Value, previous: u32, desired: u32) -> Result<()> {
-        ensure!(self.mode == previous, "远程权限已变化，请重新查看后再修改");
+        ensure!(
+            self.mode == previous,
+            tr(
+                "远程权限已变化，请重新查看后再修改",
+                "Remote permissions changed. Refresh them before editing."
+            )
+        );
         ensure!(
             self.uid.is_some() && self.gid.is_some(),
-            "服务器未提供完整的 UID 和 GID，无法核实文件归属，仅支持查看权限"
+            tr(
+                "服务器未提供完整的 UID 和 GID，无法核实文件归属，仅支持查看权限",
+                "The server did not provide both UID and GID. Permissions are read-only until ownership can be verified."
+            )
         );
         ensure!(
             cmd["kind"].as_str() == Some(self.kind_name())
                 && cmd["uid"].as_u64() == self.uid.map(u64::from)
                 && cmd["gid"].as_u64() == self.gid.map(u64::from),
-            "文件类型或归属已变化，请重新查看后再修改"
+            tr(
+                "文件类型或归属已变化，请重新查看后再修改",
+                "File type or ownership changed. Refresh before editing."
+            )
         );
         ensure!(
             (desired ^ self.mode) & 0o7000 == 0,
-            "请保留原有特殊权限位，仅可修改读、写和执行权限"
+            tr(
+                "请保留原有特殊权限位，仅可修改读、写和执行权限",
+                "Keep the special permission bits. Only read, write and execute permissions can be changed."
+            )
         );
         Ok(())
     }
 
     fn read(attrs: FileAttributes) -> Result<Self> {
-        let raw = attrs.permissions.context("服务器未返回权限信息")?;
+        let raw = attrs.permissions.context(tr(
+            "服务器未返回权限信息",
+            "The server did not return permissions.",
+        ))?;
         let kind = raw & 0o170000;
         match kind {
             0o100000 | 0o040000 => {}
-            0o120000 => bail!("不能操作符号链接的权限，请打开真实路径"),
-            _ => bail!("仅支持普通文件和目录的权限"),
+            0o120000 => bail!(tr(
+                "不能操作符号链接的权限，请打开真实路径",
+                "Open the target of the symbolic link to view or change permissions."
+            )),
+            _ => bail!(tr(
+                "仅支持普通文件和目录的权限",
+                "Only regular files and directories support this permission check."
+            )),
         }
         Ok(Self {
             mode: raw & 0o7777,
@@ -112,14 +151,32 @@ async fn request<T>(operation: impl Future<Output = Result<T, SftpError>>) -> Re
 
 fn failure(error: SftpError) -> anyhow::Error {
     let message = match &error {
-        SftpError::Timeout => "等待服务器确认权限操作超时",
+        SftpError::Timeout => tr(
+            "等待服务器确认权限操作超时",
+            "Timed out waiting for permission confirmation.",
+        ),
         SftpError::Status(status) => match status.status_code {
-            StatusCode::PermissionDenied => "权限不足，请核实当前账号的访问权限和文件归属",
-            StatusCode::NoSuchFile => "文件或目录不存在，请刷新后重试",
-            StatusCode::OpUnsupported => "服务器不支持此权限操作",
-            _ => "服务器未能完成权限操作",
+            StatusCode::PermissionDenied => tr(
+                "权限不足，请核实当前账号的访问权限和文件归属",
+                "Permission denied. Check account access and file ownership.",
+            ),
+            StatusCode::NoSuchFile => tr(
+                "文件或目录不存在，请刷新后重试",
+                "File or directory not found. Refresh and try again.",
+            ),
+            StatusCode::OpUnsupported => tr(
+                "服务器不支持此权限操作",
+                "The server does not support this permission operation.",
+            ),
+            _ => tr(
+                "服务器未能完成权限操作",
+                "The server could not complete the permission operation.",
+            ),
         },
-        _ => "权限操作失败，请检查 SFTP 连接",
+        _ => tr(
+            "权限操作失败，请检查 SFTP 连接",
+            "Permission operation failed. Check your SFTP connection.",
+        ),
     };
     anyhow::Error::new(error).context(message)
 }
@@ -130,7 +187,10 @@ async fn inspect(sftp: &SftpSession, path: &str) -> Result<Permissions> {
     let real = request(sftp.canonicalize(parent)).await.map_err(failure)?;
     ensure!(
         real == parent,
-        "父目录经过符号链接或路径已改变，请打开真实目录"
+        tr(
+            "父目录经过符号链接或路径已改变，请打开真实目录",
+            "The parent path contains a symlink or has changed. Open the actual directory."
+        )
     );
     let attrs = request(sftp.symlink_metadata(path))
         .await
@@ -143,7 +203,7 @@ pub(crate) async fn handle(sftp: &SftpSession, cmd: &Value) -> Result<Value> {
     let change_to = match cmd["op"].as_str() {
         Some("permissions") => None,
         Some("chmod") => Some((mode(&cmd["previous"])?, mode(&cmd["mode"])?)),
-        _ => bail!("未知的权限操作"),
+        _ => bail!(tr("未知的权限操作", "Unknown permission operation")),
     };
     let mut info = inspect(sftp, path).await?;
     if let Some((previous, desired)) = change_to {
@@ -167,9 +227,11 @@ pub(crate) async fn handle(sftp: &SftpSession, cmd: &Value) -> Result<Value> {
             let current = inspect(sftp, path).await.context(Unconfirmed)?;
             info.mode = desired;
             if current != info {
-                return Err(
-                    anyhow::anyhow!("服务器返回的权限、归属或类型与预期不符").context(Unconfirmed)
-                );
+                return Err(anyhow::anyhow!(tr(
+                    "服务器返回的权限、归属或类型与预期不符",
+                    "The server returned unexpected permissions, ownership or file type."
+                ))
+                .context(Unconfirmed));
             }
         }
     }

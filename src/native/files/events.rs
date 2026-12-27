@@ -4,10 +4,10 @@ use super::*;
 impl Files {
     fn navigate(&mut self, path: &str, pos: Option<usize>) -> Vec<Value> {
         if self.disconnected {
-            return vec![toast("连接已断开")];
+            return vec![toast(tr("连接已断开", "Disconnected"))];
         }
         if !matches!(path, "." | "..") && !path.starts_with('/') {
-            return vec![toast("请输入绝对路径")];
+            return vec![toast(tr("请输入绝对路径", "Enter an absolute path"))];
         }
         self.context = None;
         self.rename = None;
@@ -17,7 +17,7 @@ impl Files {
 
     fn open(&mut self, item: Target) -> Vec<Value> {
         if self.disconnected {
-            return vec![toast("连接已断开")];
+            return vec![toast(tr("连接已断开", "Disconnected"))];
         }
         if item.dir {
             return self.navigate(&item.path, None);
@@ -28,26 +28,32 @@ impl Files {
 
     fn drag_target(&mut self, source: Target, target: Target) -> Vec<Value> {
         if !target.dir {
-            return vec![toast("请拖到文件夹上")];
+            return vec![toast(tr("请拖到文件夹上", "Drop onto a folder"))];
         }
         if self.disconnected || self.moving() {
-            return vec![toast("当前无法移动")];
+            return vec![toast(tr("当前无法移动", "Can't move items right now"))];
         }
         let paths = if source.tree || !self.selected.contains(basename(&source.path)) {
             vec![source.path]
         } else if let Some(paths) = self.selected_paths() {
             paths
         } else {
-            return vec![toast("路径过长，请分批操作")];
+            return vec![toast(tr(
+                "路径过长，请分批操作",
+                "Paths are too long. Select fewer items.",
+            ))];
         };
         if paths.is_empty() {
             return vec![];
         }
         if paths.iter().any(|p| p == "/" || within(&target.path, p)) {
-            return vec![toast("不能移动根目录，也不能移到自身或子目录")];
+            return vec![toast(tr(
+                "不能移动根目录，也不能移到自身或子目录",
+                "You can't move the root folder or move a folder into itself or a subfolder.",
+            ))];
         }
         if paths.iter().any(|p| parent(p) == target.path) {
-            return vec![toast("已在此目录中")];
+            return vec![toast(tr("已在此目录中", "Already in this folder"))];
         }
         self.dialog = Some(Dialog::Move(Move {
             paths,
@@ -97,16 +103,22 @@ impl Files {
 
     fn start_name(&mut self, op: &'static str, item: Target) -> Vec<Value> {
         if self.pending.is_some() {
-            return vec![toast("请等待上次操作完成")];
+            return vec![toast(tr(
+                "请等待上次操作完成",
+                "Wait for the previous operation to finish",
+            ))];
         }
         if self.disconnected {
-            return vec![toast("连接已断开")];
+            return vec![toast(tr("连接已断开", "Disconnected"))];
         }
         let path = item.path;
         let mut name = String::new();
         if op == "rename" {
             if path == "/" {
-                return vec![toast("不能重命名根目录")];
+                return vec![toast(tr(
+                    "不能重命名根目录",
+                    "Can't rename the root folder",
+                ))];
             }
             name = basename(&path).into();
             if !item.tree && !name.chars().any(char::is_control) {
@@ -139,7 +151,10 @@ impl Files {
             || name.contains('/')
             || name.chars().any(char::is_control)
         {
-            return vec![toast("请输入有效名称，不能含斜杠或控制字符")];
+            return vec![toast(tr(
+                "请输入有效名称，不能含斜杠或控制字符",
+                "Enter a valid name without slashes or control characters",
+            ))];
         }
         if op == "rename" && basename(path) == name {
             self.dismiss();
@@ -163,7 +178,7 @@ impl Files {
 
     fn action(&mut self, op: &'static str) -> Vec<Value> {
         if self.path.is_empty() {
-            return vec![toast("等待文件服务")];
+            return vec![toast(tr("等待文件服务", "Waiting for SFTP"))];
         }
         let item = self
             .context
@@ -172,7 +187,7 @@ impl Files {
             .unwrap_or_else(|| Target::folder(self.path.clone()));
         self.click = None;
         if self.disconnected && !matches!(op, "copy" | "openDownloads") {
-            return vec![toast("连接已断开")];
+            return vec![toast(tr("连接已断开", "Disconnected"))];
         }
         match op {
             "open" => self.open(item),
@@ -203,7 +218,10 @@ impl Files {
                 } else if let Some(paths) = self.selected_paths() {
                     paths
                 } else {
-                    return vec![toast("路径过长，请分批操作")];
+                    return vec![toast(tr(
+                        "路径过长，请分批操作",
+                        "Paths are too long. Select fewer items.",
+                    ))];
                 };
                 if paths.is_empty() {
                     return vec![];
@@ -211,7 +229,10 @@ impl Files {
                 if op == "copy" {
                     vec![json!({"op":"copy","text":paths.join("\n")})]
                 } else if paths[0] == "/" {
-                    vec![toast("请选择要下载的文件或文件夹")]
+                    vec![toast(tr(
+                        "请选择要下载的文件或文件夹",
+                        "Select files or folders to download",
+                    ))]
                 } else {
                     vec![json!({"op":"download","path":paths[0],"paths":paths})]
                 }
@@ -222,7 +243,7 @@ impl Files {
 
     pub(super) fn start_preview(&mut self, path: String, mode: &'static str) -> Vec<Value> {
         if self.disconnected {
-            return vec![toast("连接已断开")];
+            return vec![toast(tr("连接已断开", "Disconnected"))];
         }
         self.token = self.token.wrapping_add(1);
         self.error.clear();
@@ -367,7 +388,10 @@ impl Files {
                             &action
                             && !Editor::fits(content, ed.content.line_count())
                         {
-                            return vec![toast("粘贴内容过大")];
+                            return vec![toast(tr(
+                                "粘贴内容过大",
+                                "Clipboard content is too large",
+                            ))];
                         }
                         ed.changed = true;
                         ed.discard = false;

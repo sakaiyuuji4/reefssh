@@ -1,4 +1,5 @@
 //! DPAPI for the current Windows account. No machine-wide keys or interactive prompts.
+use crate::i18n::tr;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{ffi::c_void, ptr, slice};
@@ -66,11 +67,26 @@ impl Drop for Output {
 }
 
 fn protect(scope: &[u8], input: &[u8], encrypt: bool) -> Result<Output> {
-    ensure!(!scope.is_empty(), "缺少密码对应的连接标识");
-    ensure!(!input.is_empty(), "密码或保存的密文为空");
+    ensure!(
+        !scope.is_empty(),
+        tr(
+            "缺少密码对应的连接标识",
+            "Missing connection identifier for the password"
+        )
+    );
+    ensure!(
+        !input.is_empty(),
+        tr(
+            "密码或保存的密文为空",
+            "Password or encrypted data is empty"
+        )
+    );
     let borrow = |bytes: &[u8]| -> Result<Blob> {
         Ok(Blob {
-            len: u32::try_from(bytes.len()).context("密码或连接标识过长")?,
+            len: u32::try_from(bytes.len()).context(tr(
+                "密码或连接标识过长",
+                "Password or connection identifier too long",
+            ))?,
             bytes: bytes.as_ptr().cast_mut(),
         })
     };
@@ -109,9 +125,15 @@ fn protect(scope: &[u8], input: &[u8], encrypt: bool) -> Result<Output> {
     ensure!(
         success != 0 && !result.0.bytes.is_null() && result.0.len != 0,
         if encrypt {
-            "Windows 无法为当前用户加密密码，请检查用户配置文件"
+            tr(
+                "Windows 无法为当前用户加密密码，请检查用户配置文件",
+                "Windows could not encrypt the password for this user. Check your Windows profile.",
+            )
         } else {
-            "当前 Windows 用户无法解密此连接保存的密码，请重新输入"
+            tr(
+                "当前 Windows 用户无法解密此连接保存的密码，请重新输入",
+                "This Windows account cannot decrypt the saved password. Enter it again.",
+            )
         }
     );
     Ok(result)
@@ -120,23 +142,41 @@ fn protect(scope: &[u8], input: &[u8], encrypt: bool) -> Result<Output> {
 pub(super) fn seal(scope: &[u8], password: &str) -> Result<String> {
     ensure!(
         password.len() <= MAX_PASSWORD_BYTES,
-        "密码超过 16 KiB，无法保存"
+        tr(
+            "密码超过 16 KiB，无法保存",
+            "Passwords larger than 16 KiB cannot be saved"
+        )
     );
     let encrypted = protect(scope, password.as_bytes(), true)?;
     let encoded = STANDARD.encode(encrypted.bytes());
-    ensure!(encoded.len() <= MAX_ENCODED_BYTES, "密码密文过长，无法保存");
+    ensure!(
+        encoded.len() <= MAX_ENCODED_BYTES,
+        tr(
+            "密码密文过长，无法保存",
+            "Encrypted password is too large to save"
+        )
+    );
     Ok(encoded)
 }
 
 pub(super) fn unseal(scope: &[u8], blob: &str) -> Result<Zeroizing<String>> {
-    ensure!(blob.len() <= MAX_ENCODED_BYTES, "保存的密码密文过长");
-    let encrypted = Zeroizing::new(STANDARD.decode(blob).context("保存的密码密文格式错误")?);
+    ensure!(
+        blob.len() <= MAX_ENCODED_BYTES,
+        tr("保存的密码密文过长", "Saved password data is too large")
+    );
+    let encrypted = Zeroizing::new(STANDARD.decode(blob).context(tr(
+        "保存的密码密文格式错误",
+        "Invalid encrypted password format",
+    ))?);
     let decrypted = protect(scope, &encrypted, false)?;
     ensure!(
         decrypted.bytes().len() <= MAX_PASSWORD_BYTES,
-        "保存的密码超过 16 KiB"
+        tr("保存的密码超过 16 KiB", "Saved password exceeds 16 KiB")
     );
-    let text = std::str::from_utf8(decrypted.bytes()).context("保存的密码不是有效的 UTF-8 文本")?;
+    let text = std::str::from_utf8(decrypted.bytes()).context(tr(
+        "保存的密码不是有效的 UTF-8 文本",
+        "Saved password is not valid UTF-8",
+    ))?;
     Ok(Zeroizing::new(text.to_owned()))
 }
 

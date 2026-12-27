@@ -1,5 +1,6 @@
 //! One user selection is one task. Each task has an independent download
 //! limiter. Its checkpoint is scoped to the authenticated account & host key.
+use crate::i18n::tr;
 use crate::{
     connection::{Emit, Session},
     files::{self, Job, Queue},
@@ -86,16 +87,32 @@ fn secure_dir(path: &Path) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(path).context("无法创建本地传输记录目录")?;
-    for dir in [path.parent().context("缺少传输路径")?, path] {
+    builder.create(path).context(tr(
+        "无法创建本地传输记录目录",
+        "Could not create the local transfer records directory.",
+    ))?;
+    for dir in [
+        path.parent()
+            .context(tr("缺少传输路径", "Transfer path missing"))?,
+        path,
+    ] {
         let meta = fs::symlink_metadata(dir)?;
-        ensure!(meta.is_dir(), "传输目录不能是符号链接");
+        ensure!(
+            meta.is_dir(),
+            tr(
+                "传输目录不能是符号链接",
+                "The transfer directory cannot be a symlink."
+            )
+        );
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
             ensure!(
                 meta.file_attributes() & 0x400 == 0,
-                "传输目录不能是重解析点"
+                tr(
+                    "传输目录不能是重解析点",
+                    "The transfer directory cannot be a reparse point."
+                )
             );
         }
         #[cfg(unix)]
@@ -133,16 +150,34 @@ fn secure_options() -> fs::OpenOptions {
 
 fn regular(file: &File) -> Result<u64> {
     let attrs = file.metadata()?;
-    ensure!(attrs.is_file(), "记录不是普通文件");
+    ensure!(
+        attrs.is_file(),
+        tr(
+            "记录不是普通文件",
+            "The transfer record is not a regular file."
+        )
+    );
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        ensure!(attrs.file_attributes() & 0x400 == 0, "记录不能是重解析点");
+        ensure!(
+            attrs.file_attributes() & 0x400 == 0,
+            tr(
+                "记录不能是重解析点",
+                "The transfer record cannot be a reparse point."
+            )
+        );
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        ensure!(attrs.nlink() == 1, "记录不能有硬链接");
+        ensure!(
+            attrs.nlink() == 1,
+            tr(
+                "记录不能有硬链接",
+                "The transfer record cannot have hard links."
+            )
+        );
     }
     Ok(attrs.len())
 }
@@ -151,13 +186,13 @@ fn lease(path: &Path) -> Result<Option<File>> {
     let key = path
         .file_stem()
         .and_then(|s| s.to_str())
-        .context("传输标识无效")?;
+        .context(tr("传输标识无效", "Invalid transfer ID"))?;
     ensure!(
         key.len() == 32
             && key
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-        "传输标识无效"
+        tr("传输标识无效", "Invalid transfer ID")
     );
     let file = secure_options()
         .write(true)
@@ -175,18 +210,35 @@ fn lease(path: &Path) -> Result<Option<File>> {
 fn read_record(path: &Path, limit: u64, budget: &mut u64) -> Result<Vec<u8>> {
     let file = secure_options().read(true).open(path)?;
     let len = regular(&file)?;
-    ensure!(len <= limit && len <= *budget, "传输记录过大");
+    ensure!(
+        len <= limit && len <= *budget,
+        tr("传输记录过大", "Transfer record too large")
+    );
     *budget -= len;
     let mut buf = Vec::with_capacity(len as usize);
     file.take(len + 1).read_to_end(&mut buf)?;
-    ensure!(buf.len() as u64 == len, "传输记录读取期间已改变");
+    ensure!(
+        buf.len() as u64 == len,
+        tr(
+            "传输记录读取期间已改变",
+            "The transfer record changed while being read."
+        )
+    );
     Ok(buf)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], limit: u64) -> Result<()> {
-    ensure!(bytes.len() as u64 <= limit, "传输记录过大");
+    ensure!(
+        bytes.len() as u64 <= limit,
+        tr("传输记录过大", "Transfer record too large")
+    );
     let mut nonce = [0u8; 16];
-    getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("无法生成临时记录名称"))?;
+    getrandom::fill(&mut nonce).map_err(|_| {
+        anyhow::anyhow!(tr(
+            "无法生成临时记录名称",
+            "Could not generate a temporary record name."
+        ))
+    })?;
     let tmp = path.with_extension(format!("new-{:032x}", u128::from_be_bytes(nonce)));
     let mut file = secure_options().write(true).create_new(true).open(&tmp)?;
     let result = (|| -> std::io::Result<()> {
@@ -198,7 +250,10 @@ fn atomic_write(path: &Path, bytes: &[u8], limit: u64) -> Result<()> {
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
-    result.context("无法保存传输记录")
+    result.context(tr(
+        "无法保存传输记录",
+        "Could not save the transfer record.",
+    ))
 }
 
 #[derive(Default)]
@@ -247,25 +302,31 @@ impl Task {
     fn load(path: PathBuf, lease: File, mut batch: Batch, emit: Emit) -> Result<Arc<Self>> {
         ensure!(
             path.file_stem().and_then(|s| s.to_str()) == Some(batch.key.as_str()),
-            "传输记录与标识不一致"
+            tr(
+                "传输记录与标识不一致",
+                "The transfer record does not match its ID."
+            )
         );
         ensure!(
             batch.limit <= MAX_LIMIT
                 && batch.retries <= 6
                 && batch.slots.len() <= PARALLEL
                 && batch.label.len() <= 16384,
-            "传输记录无效"
+            tr("传输记录无效", "Invalid transfer record")
         );
         let mut seen = [false; PARALLEL];
         for slot in &batch.slots {
-            ensure!(slot.id < PARALLEL && !seen[slot.id], "传输槽位重复或无效");
+            ensure!(
+                slot.id < PARALLEL && !seen[slot.id],
+                tr("传输槽位重复或无效", "Invalid or duplicate transfer slot")
+            );
             seen[slot.id] = true;
             slot.resume.validate(batch.direction == "download")?;
         }
         batch
             .queue
             .as_mut()
-            .context("缺少传输队列")?
+            .context(tr("缺少传输队列", "Transfer queue missing"))?
             .validate_restored(
                 &batch.direction,
                 batch.finished,
@@ -335,7 +396,10 @@ impl Task {
                 skipped: q.skipped,
             });
         }
-        ensure!(record.cursor.is_some(), "缺少队列快照");
+        ensure!(
+            record.cursor.is_some(),
+            tr("缺少队列快照", "Queue snapshot missing")
+        );
         atomic_write(&self.path, &serde_json::to_vec(&record)?, MAX_RECORD)?;
         self.data.lock().unwrap().0.cursor = record.cursor;
         Ok(())
@@ -360,7 +424,7 @@ impl Task {
     }
 
     async fn before_create(self: &Arc<Self>) -> Result<()> {
-        ensure!(!self.stop.load(Relaxed), "已暂停");
+        ensure!(!self.stop.load(Relaxed), tr("已暂停", "Paused"));
         {
             let mut d = self.data.lock().unwrap();
             if d.0.expanding {
@@ -394,14 +458,15 @@ impl Task {
                     .collect::<Vec<_>>();
             if !paths.is_empty() {
                 let side = if d.0.direction == "download" {
-                    "本地"
+                    tr("本地", "local")
                 } else {
-                    "远端"
+                    tr("远端", "remote")
                 };
-                d.1.text.push_str(&format!(
+                d.1.text.push_str(&crate::trf!(
                     " · 请保留{}临时文件以便续传：{}",
+                    " · Keep these {} temporary files to resume · {}",
                     side,
-                    paths.join("、")
+                    paths.join(tr("、", ", "))
                 ));
             }
         }
@@ -413,7 +478,7 @@ impl Task {
             let mut d = self.data.lock().unwrap();
             ensure!(
                 d.0.direction == "download" && limit <= MAX_LIMIT,
-                "下载速度超出范围"
+                tr("下载速度超出范围", "Download speed out of range")
             );
             d.0.limit = limit;
             self.limit.store(limit, Relaxed);
@@ -424,7 +489,10 @@ impl Task {
     }
 
     fn remove(&self) -> Result<()> {
-        fs::remove_file(&self.path).context("无法移除传输记录")?;
+        fs::remove_file(&self.path).context(tr(
+            "无法移除传输记录",
+            "Could not remove the transfer record.",
+        ))?;
         for alternate in [false, true] {
             let _ = fs::remove_file(queue_path(&self.path, alternate));
         }
@@ -440,7 +508,7 @@ pub struct Control {
 
 impl Control {
     pub async fn checkpoint(&self) -> Result<()> {
-        ensure!(!self.task.stop.load(Relaxed), "已暂停");
+        ensure!(!self.task.stop.load(Relaxed), tr("已暂停", "Paused"));
         Ok(())
     }
 
@@ -479,7 +547,7 @@ impl Control {
             d.0.slots
                 .iter_mut()
                 .find(|s| s.id == self.slot)
-                .context("找不到传输项")?
+                .context(tr("找不到传输项", "Transfer item not found"))?
                 .resume = resume.clone();
         }
         self.task.save().await
@@ -525,7 +593,7 @@ async fn run_batch(task: &Arc<Task>, session: &Session) -> Result<()> {
     }
     let sftp = open(session).await?;
     loop {
-        ensure!(!task.stop.load(Relaxed), "已暂停");
+        ensure!(!task.stop.load(Relaxed), tr("已暂停", "Paused"));
         let mut pending = {
             let d = task.data.lock().unwrap();
             if d.0.slots.is_empty() && d.0.queue.as_ref().is_some_and(|q| q.pending_len() == 0) {
@@ -541,7 +609,7 @@ async fn run_batch(task: &Arc<Task>, session: &Session) -> Result<()> {
                 .0
                 .queue
                 .take()
-                .context("缺少传输队列")?;
+                .context(tr("缺少传输队列", "Transfer queue missing"))?;
             let result: Result<()> = async {
                 for id in 0..PARALLEL {
                     let Some(job) = q
@@ -590,10 +658,10 @@ async fn drive(task: Arc<Task>, session: Arc<Session>, channels: Arc<Semaphore>)
         // timed acquire lost that position and woke every queued task often.
         let permit = tokio::select! {
             biased;
-            _ = task.wait_for_pause() => bail!("已暂停"),
+            _ = task.wait_for_pause() => bail!(tr("已暂停", "Paused")),
             permit = channels.acquire() => permit?,
         };
-        task.notify("working", "正在传输");
+        task.notify("working", tr("正在传输", "Transferring"));
         let result = run_batch(&task, &session).await;
         drop(permit);
         match result {
@@ -601,10 +669,14 @@ async fn drive(task: Arc<Task>, session: Arc<Session>, channels: Arc<Semaphore>)
                 let delay = 1u64 << attempt;
                 task.notify(
                     "retrying",
-                    &format!("连接中断，{delay} 秒后重试（{}/{retries}）", attempt + 1),
+                    &crate::trf!(
+                        "连接中断，{delay} 秒后重试（{}/{retries}）",
+                        "Connection lost. Retrying in {delay}s ({}/{retries}).",
+                        attempt + 1
+                    ),
                 );
                 tokio::select! {
-                    _ = task.wait_for_pause() => bail!("已暂停"),
+                    _ = task.wait_for_pause() => bail!(tr("已暂停", "Paused")),
                     _ = sleep(Duration::from_secs(delay)) => {}
                 }
             }
@@ -626,11 +698,20 @@ fn restore_one(path: &Path, emit: &Emit, budget: &mut u64) -> Result<Option<Arc<
     if let Some(cursor) = batch.cursor.as_ref() {
         ensure!(
             batch.queue.is_none() && bytes.len() as u64 <= MAX_RECORD,
-            "重复或过大的传输记录"
+            tr(
+                "重复或过大的传输记录",
+                "Duplicate or oversized transfer record"
+            )
         );
         let raw = read_record(&queue_path(path, cursor.alternate), MAX_QUEUE, budget)?;
         let digest: [u8; 32] = Sha256::digest(&raw).into();
-        ensure!(digest == cursor.hash, "传输队列损坏或与断点不匹配");
+        ensure!(
+            digest == cursor.hash,
+            tr(
+                "传输队列损坏或与断点不匹配",
+                "The transfer queue is corrupt or does not match the resume point."
+            )
+        );
         let mut queue: Queue = serde_json::from_slice(&raw)?;
         queue.apply_cursor(cursor.remaining, cursor.skipped, cursor.folders)?;
         batch.queue = Some(queue);
@@ -655,7 +736,7 @@ fn restore(dir: &Path, emit: &Emit) -> Result<HashMap<String, Arc<Task>>> {
         scanned += 1;
         if tasks.len() >= MAX_TASKS || scanned > MAX_TASKS * 2 || budget == 0 {
             emit(
-                json!({"type":"notice","text":"传输记录较多，已限制本次恢复数量，请先处理已加载任务"}),
+                json!({"type":"notice","text":tr("传输记录较多，已限制本次恢复数量，请先处理已加载任务", "Only some transfers could be restored. Finish the loaded transfers first.")}),
             );
             break;
         }
@@ -666,17 +747,23 @@ fn restore(dir: &Path, emit: &Emit) -> Result<HashMap<String, Arc<Task>>> {
                     (d.0.key.clone(), d.0.expanding)
                 };
                 let message = if uncertain {
-                    "上次创建文件夹时中断，请核对目标目录，移除记录后重新添加任务"
+                    tr(
+                        "上次创建文件夹时中断，请核对目标目录，移除记录后重新添加任务",
+                        "Folder creation was interrupted. Check the destination, remove the record and add the transfer again.",
+                    )
                 } else {
-                    "有未完成的传输，请核对源和目标后继续"
+                    tr(
+                        "有未完成的传输，请核对源和目标后继续",
+                        "Unfinished transfer. Check the source and destination before resuming.",
+                    )
                 };
                 task.notify("waiting", message);
                 tasks.insert(key, task);
             }
             Ok(None) => {}
-            Err(_) => {
-                emit(json!({"type":"notice","text":"一条传输记录损坏或不可读取，已保留原文件"}))
-            }
+            Err(_) => emit(
+                json!({"type":"notice","text":tr("一条传输记录损坏或不可读取，已保留原文件", "A transfer record was unreadable or corrupt. The original file was kept.")}),
+            ),
         }
     }
     Ok(tasks)
@@ -688,12 +775,17 @@ async fn prepare(cmd: Value, dir: PathBuf, emit: Emit) -> Result<Option<Arc<Task
     };
     let label = queue.label();
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("无法生成任务编号"))?;
+    getrandom::fill(&mut bytes).map_err(|_| {
+        anyhow::anyhow!(tr("无法生成任务编号", "Could not generate a transfer ID."))
+    })?;
     let key = format!("{:032x}", u128::from_be_bytes(bytes));
     let batch = Batch {
         key,
         label,
-        direction: cmd["op"].as_str().context("缺少传输方向")?.to_owned(),
+        direction: cmd["op"]
+            .as_str()
+            .context(tr("缺少传输方向", "Transfer direction missing"))?
+            .to_owned(),
         limit: cmd["limit"].as_u64().unwrap_or_default(),
         retries: cmd["retries"].as_u64().unwrap_or(3),
         finished: 0,
@@ -705,8 +797,11 @@ async fn prepare(cmd: Value, dir: PathBuf, emit: Emit) -> Result<Option<Arc<Task
     tokio::task::spawn_blocking(move || {
         secure_dir(&dir)?;
         let path = dir.join(&batch.key).with_extension("json");
-        let lease = lease(&path)?.context("任务编号已存在")?;
-        ensure!(!path.exists(), "任务编号已存在");
+        let lease = lease(&path)?.context(tr("任务编号已存在", "Transfer ID already exists"))?;
+        ensure!(
+            !path.exists(),
+            tr("任务编号已存在", "Transfer ID already exists")
+        );
         let task = Task::load(path, lease, batch, emit)?;
         task.save_sync()?;
         Ok(Some(task))
@@ -725,7 +820,10 @@ struct Manager {
 impl Manager {
     fn start(&mut self, task: Arc<Task>) {
         task.stop.store(false, Relaxed);
-        task.notify("working", "等待传输通道");
+        task.notify(
+            "working",
+            tr("等待传输通道", "Waiting for a transfer channel"),
+        );
         let key = task.data.lock().unwrap().0.key.clone();
         self.tasks.insert(key.clone(), task.clone());
         let session = self.session.clone();
@@ -735,28 +833,44 @@ impl Manager {
     }
 
     async fn command(&mut self, cmd: &Value) -> Result<()> {
-        let key = cmd["key"].as_str().context("缺少传输任务编号")?;
-        let task = self.tasks.get(key).context("传输任务已经结束")?.clone();
+        let key = cmd["key"]
+            .as_str()
+            .context(tr("缺少传输任务编号", "Transfer ID missing"))?;
+        let task = self
+            .tasks
+            .get(key)
+            .context(tr("传输任务已经结束", "This transfer has already ended."))?
+            .clone();
         let running = matches!(task.data.lock().unwrap().1.state, "working" | "retrying");
         match cmd["action"].as_str().unwrap_or_default() {
             "pause" if running => task.pause(),
             "limit" => {
-                task.change_limit(cmd["limit"].as_u64().context("限速值无效")?)
-                    .await?
+                task.change_limit(
+                    cmd["limit"]
+                        .as_u64()
+                        .context(tr("限速值无效", "Invalid speed limit"))?,
+                )
+                .await?
             }
             "resume" if !running => {
                 ensure!(
                     !task.data.lock().unwrap().0.expanding,
-                    "上次创建文件夹时中断，请核对目标目录，移除记录后重新添加任务"
+                    tr(
+                        "上次创建文件夹时中断，请核对目标目录，移除记录后重新添加任务",
+                        "Folder creation was interrupted. Check the destination, remove the record and add the transfer again."
+                    )
                 );
                 self.start(task);
             }
             "forget" if !running => {
                 task.remove()?;
-                task.notify("removed", "已移除记录");
+                task.notify("removed", tr("已移除记录", "Record removed"));
                 self.tasks.remove(key);
             }
-            _ => bail!("请等待任务状态更新"),
+            _ => bail!(tr(
+                "请等待任务状态更新",
+                "Wait for the transfer status to update."
+            )),
         }
         Ok(())
     }
@@ -770,29 +884,39 @@ impl Manager {
                 let mut text = {
                     let d = task.data.lock().unwrap();
                     let q = d.0.queue.as_ref().unwrap();
-                    let mut label = format!(
+                    let mut label = crate::trf!(
                         "{}完成 · {} 个文件，{} 个文件夹",
+                        "{} complete · Files {} · Folders {}",
                         if d.0.direction == "download" {
-                            "下载"
+                            tr("下载", "Download")
                         } else {
-                            "上传"
+                            tr("上传", "Upload")
                         },
                         d.0.finished,
                         q.folders
                     );
                     if q.skipped > 0 {
-                        label.push_str(&format!(" · 已跳过 {} 项", q.skipped))
+                        label.push_str(&crate::trf!(" · 已跳过 {} 项", " · Skipped {}", q.skipped))
                     }
                     label
                 };
                 if task.remove().is_err() {
-                    text.push_str(" · 本地记录清理失败")
+                    text.push_str(tr(
+                        " · 本地记录清理失败",
+                        " · Could not remove the local record",
+                    ))
                 }
                 task.notify("complete", &text);
                 self.tasks.remove(&key);
             }
-            Err(_) if task.stop.load(Relaxed) => task.notify("paused", "传输已暂停，可继续"),
-            Err(e) => task.notify("failed", &format!("传输失败 · {e:#}")),
+            Err(_) if task.stop.load(Relaxed) => task.notify(
+                "paused",
+                tr("传输已暂停，可继续", "Transfer paused. You can resume it."),
+            ),
+            Err(e) => task.notify(
+                "failed",
+                &crate::trf!("传输失败 · {e:#}", "Transfer failed · {e:#}"),
+            ),
         }
     }
 }
@@ -825,7 +949,7 @@ pub async fn serve(session: Arc<Session>, mut rx: mpsc::Receiver<Value>, emit: E
                 if cmd["op"]=="transferControl" {
                     if let Err(e)=manager.command(&cmd).await{report(e)}
                 }else if manager.tasks.len()+pickers.len()>=MAX_TASKS{
-                    report(anyhow::anyhow!("待处理任务过多，请先完成部分传输"));
+                    report(anyhow::anyhow!(tr("待处理任务过多，请先完成部分传输", "Too many pending transfers. Finish some first.")));
                 }else{
                     pickers.spawn(prepare(cmd,dir.clone(),emit.clone()));
                 }

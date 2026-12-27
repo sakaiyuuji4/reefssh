@@ -5,6 +5,7 @@ mod view;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+use crate::i18n::tr;
 use model::{Field, Frame, Identity, Process, Sort, Table};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -71,11 +72,27 @@ impl Charts {
     }
 }
 
+enum MonitorError {
+    InvalidData,
+    Unavailable,
+    Remote(String),
+}
+
+impl MonitorError {
+    fn message(&self) -> &str {
+        match self {
+            Self::InvalidData => tr("监控数据格式错误", "Invalid monitoring data"),
+            Self::Unavailable => tr("监控暂不可用", "Monitoring unavailable"),
+            Self::Remote(message) => message,
+        }
+    }
+}
+
 pub struct Monitor {
     key: String,
     interval: u64,
     low: bool,
-    error: String,
+    error: Option<MonitorError>,
     live: Arc<Frame>,
     frozen: Option<Arc<Frame>>,
     charts: Charts,
@@ -104,7 +121,7 @@ impl Default for Monitor {
             key: String::new(),
             interval: 2,
             low: false,
-            error: String::new(),
+            error: None,
             live: Arc::new(Frame {
                 summary: true,
                 ..Frame::default()
@@ -155,7 +172,7 @@ impl Monitor {
             self.mini_order.clear();
             self.managing = false;
             self.chooser = None;
-            self.error.clear();
+            self.error = None;
         }
         if let Some(notes) = notes.as_object() {
             self.notes.clear();
@@ -404,10 +421,10 @@ impl Monitor {
                     return vec![];
                 }
                 let Ok(mut data) = Frame::deserialize(&m["data"]) else {
-                    self.error = "监控数据格式错误".into();
+                    self.error = Some(MonitorError::InvalidData);
                     return vec![];
                 };
-                self.error.clear();
+                self.error = None;
                 if !data.nets.iter().any(|n| self.iface == n.name) {
                     self.iface = data
                         .nets
@@ -432,7 +449,14 @@ impl Monitor {
                     self.refresh();
                 }
             }
-            "metricsError" => self.error = m["text"].as_str().unwrap_or("监控暂不可用").to_string(),
+            "metricsError" => {
+                self.error = Some(match m["text"].as_str() {
+                    Some(message) if !message.is_empty() => {
+                        MonitorError::Remote(message.to_owned())
+                    }
+                    _ => MonitorError::Unavailable,
+                });
+            }
             "processNote" | "noteError" => {
                 if let Some(id) = m["key"].as_str().and_then(|k| self.parse_key(k)) {
                     let pending = self.writing.remove(&id);
@@ -482,11 +506,8 @@ impl Monitor {
                 self.refresh();
                 self.select_match();
             }
-            Msg::State(label) => {
-                self.table().state = model::STATES
-                    .iter()
-                    .find(|&&(_, v)| v == label)
-                    .map_or("", |&(k, _)| k);
+            Msg::State(code) => {
+                self.table().state = code;
                 self.refresh();
                 self.select_match();
             }

@@ -1,4 +1,5 @@
 //! Remember SSH passwords only for saved password profiles and verified host keys.
+use crate::i18n::tr;
 use crate::{
     connection::{Emit, Storage},
     store::{Profile, Settings, Store},
@@ -20,10 +21,16 @@ use macos as platform;
 mod platform {
     use super::*;
     pub(super) fn seal(_: &[u8], _: &str) -> Result<String> {
-        anyhow::bail!("当前平台不支持记住密码")
+        anyhow::bail!(tr(
+            "当前平台不支持记住密码",
+            "This platform does not support saving passwords"
+        ))
     }
     pub(super) fn unseal(_: &[u8], _: &str) -> Result<Zeroizing<String>> {
-        anyhow::bail!("当前平台不支持读取密码")
+        anyhow::bail!(tr(
+            "当前平台不支持读取密码",
+            "This platform does not support reading saved passwords"
+        ))
     }
 }
 
@@ -141,18 +148,21 @@ impl Credential {
     ) -> Result<()> {
         ensure!(
             !value.is_empty() && value.len() <= 16 * 1024,
-            "密码为空或过长"
+            tr("密码为空或过长", "Password is empty or too long")
         );
         let scope = self.scope();
         let sealed = tokio::task::spawn_blocking(move || platform::seal(&scope, &value)).await??;
         let mut db = storage.lock().unwrap();
-        ensure!(self.current(&db), "连接或凭据已变化");
+        ensure!(
+            self.current(&db),
+            tr("连接或凭据已变化", "Connection or credentials changed")
+        );
         db.change(|settings| {
             settings
                 .encrypted_passwords
                 .insert(self.account.clone(), sealed);
         })
-        .context("无法保存凭据")?;
+        .context(tr("无法保存凭据", "Could not save credentials"))?;
         emit(db.data.password_event());
         Ok(())
     }

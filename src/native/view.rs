@@ -358,7 +358,11 @@ fn primary(title: &str, msg: Msg) -> button::Button<'static, Msg> {
                 .size(13)
                 .wrapping(text::Wrapping::None),
         )
-        .center_x(58),
+        .center_x(if english() {
+            (title.chars().count() as u32 * 7 + 6).max(58)
+        } else {
+            (title.chars().count() as u32 * 14).max(58)
+        }),
     )
     .on_press(msg)
     .padding([8, 11])
@@ -366,9 +370,9 @@ fn primary(title: &str, msg: Msg) -> button::Button<'static, Msg> {
 }
 fn new_button<'a>(large: bool) -> El<'a> {
     let title = if large {
-        "新建 SSH 连接"
+        tr("新建 SSH 连接", "New SSH connection")
     } else {
-        "新建连接"
+        tr("新建连接", "New connection")
     };
     button(
         row![
@@ -439,10 +443,10 @@ impl App {
         if self.left_visible() {
             let sidebar = if let Some(s) = self.current() {
                 s.monitor
-                    .sidebar(&s.profile.host, s.status())
+                    .sidebar(&s.profile.host, Some(s.phase))
                     .map(move |m| Msg::Monitor(id, m))
             } else {
-                self.empty.sidebar("", "未连接").map(|_| Msg::Noop)
+                self.empty.sidebar("", None).map(|_| Msg::Noop)
             };
             body = body
                 .push(
@@ -487,15 +491,20 @@ impl App {
                             .size(13)
                             .color(color!(0xffc098)),
                         space::horizontal(),
-                        terminal_button("重新连接", Msg::Reconnect)
+                        terminal_button(tr("重新连接", "Reconnect"), Msg::Reconnect)
                     ]
                     .align_y(Alignment::Center),
                 );
             } else if s.phase == Phase::Connecting {
                 term_body = term_body.push(
-                    text(format!("正在连接 {}:{}", s.profile.host, s.profile.port))
-                        .size(13)
-                        .color(LINE),
+                    text(crate::trf!(
+                        "正在连接 {}:{}",
+                        "Connecting to {}:{}",
+                        s.profile.host,
+                        s.profile.port
+                    ))
+                    .size(13)
+                    .color(LINE),
                 );
             }
             term_body = term_body.push(self.command_bar(s));
@@ -599,7 +608,7 @@ impl App {
                     );
             } else {
                 name = name.push(icon("Unplug", 17, BLUE)).push(
-                    text("快速连接")
+                    text(tr("快速连接", "Quick connect"))
                         .size(14)
                         .font(bold())
                         .wrapping(text::Wrapping::None),
@@ -653,8 +662,17 @@ impl App {
                 tabs = tabs.push(divider(23., LINE));
             }
         }
-        tabs = tabs
-            .push(container(tool("Plus", 19, DIM, Msg::Plus, "新标签页", false)).padding([0, 4]));
+        tabs = tabs.push(
+            container(tool(
+                "Plus",
+                19,
+                DIM,
+                Msg::Plus,
+                tr("新标签页", "New tab"),
+                false,
+            ))
+            .padding([0, 4]),
+        );
         let low = self.low();
         let toggle = iced::widget::toggler(low)
             .size(15)
@@ -672,7 +690,7 @@ impl App {
                 21,
                 BLUE,
                 Msg::Panel(Panel::Servers),
-                "服务器列表",
+                tr("服务器列表", "Server list"),
                 false
             ))
             .padding([0, 5]),
@@ -689,7 +707,7 @@ impl App {
             .padding(Padding::new(0.).top(5)),
             new_button(false),
             container(divider(17., color!(0xcedcea))).padding([0, 5]),
-            button(text("低负载").size(13))
+            button(text(tr("低负载", "Low load")).size(13))
                 .on_press(Msg::Switch(Toggle::Low, !low))
                 .padding([4, 1])
                 .style(|_, s| panel_style(s, Color::TRANSPARENT, DIM)),
@@ -703,7 +721,7 @@ impl App {
                 16,
                 DIM,
                 Msg::Switch(Toggle::Sidebar, !self.left),
-                "切换系统监控",
+                tr("切换系统监控", "Toggle system monitor"),
                 false,
             ));
             if self.current().is_some() && !self.dock {
@@ -712,7 +730,7 @@ impl App {
                     16,
                     DIM,
                     Msg::Switch(Toggle::Bottom, true),
-                    "显示底栏",
+                    tr("显示底栏", "Show bottom panel"),
                     false,
                 ));
             }
@@ -723,11 +741,18 @@ impl App {
                 16,
                 DIM,
                 Msg::Panel(Panel::Transfers),
-                "传输",
+                tr("传输", "Transfers"),
                 false,
             ));
         }
-        bar = bar.push(tool("Settings", 17, DIM, Msg::Prefs, "设置", false));
+        bar = bar.push(tool(
+            "Settings",
+            17,
+            DIM,
+            Msg::Prefs,
+            tr("设置", "Settings"),
+            false,
+        ));
         column![
             container(bar)
                 .padding([0, 9])
@@ -745,7 +770,7 @@ impl App {
         if self.profiles.is_empty() {
             let art = column![
                 super::icons::mark(),
-                text("欢迎来到 ReefSSH")
+                text(tr("欢迎来到 ReefSSH", "Welcome to ReefSSH"))
                     .size(29)
                     .font(bold())
                     .color(color!(0x15315a)),
@@ -787,11 +812,11 @@ impl App {
             .clip(true)
         };
         let head = row![
-            title("服务器名称", 38),
+            title(tr("服务器名称", "Server name"), 38),
             divider(36., LINE),
-            title("IP 地址或域名", 36),
+            title(tr("IP 地址或域名", "IP address or hostname"), 36),
             divider(36., LINE),
-            title("使用账号", 26)
+            title(tr("使用账号", "Username"), 26)
         ];
         let mut list = column![];
         for (i, p) in self.profiles.iter().enumerate() {
@@ -872,7 +897,10 @@ impl App {
         let body = column![
             row![
                 icon("Server", 22, BLUE),
-                text("Linux 服务器").size(19).font(bold()).color(INK)
+                text(tr("Linux 服务器", "Linux servers"))
+                    .size(19)
+                    .font(bold())
+                    .color(INK)
             ]
             .align_y(Alignment::Center)
             .spacing(9),
@@ -908,36 +936,46 @@ impl App {
     }
 
     fn command_bar<'a>(&'a self, s: &'a Session) -> El<'a> {
-        let mut input = text_input("输入命令，回车执行", &s.line)
-            .padding([6, 10])
-            .id("command")
-            .size(14)
-            .style(|_, status| text_input::Style {
-                background: Color::TRANSPARENT.into(),
-                border: Border::default().width(1).rounded(3).color(
-                    if matches!(status, text_input::Status::Focused { .. }) {
-                        color!(0x4b798f)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                ),
-                icon: DIM,
-                placeholder: color!(0x84a7bc),
-                value: WHITE,
-                selection: BLUE,
-            });
+        let mut input = text_input(
+            tr("输入命令，回车执行", "Enter a command and press Enter"),
+            &s.line,
+        )
+        .padding([6, 10])
+        .id("command")
+        .size(14)
+        .style(|_, status| text_input::Style {
+            background: Color::TRANSPARENT.into(),
+            border: Border::default().width(1).rounded(3).color(
+                if matches!(status, text_input::Status::Focused { .. }) {
+                    color!(0x4b798f)
+                } else {
+                    Color::TRANSPARENT
+                },
+            ),
+            icon: DIM,
+            placeholder: color!(0x84a7bc),
+            value: WHITE,
+            selection: BLUE,
+        });
         if s.phase == Phase::Ready {
             input = input.on_input(Msg::Line).on_submit(Msg::Execute);
         }
         let controls = row![
             icon("Terminal", 17, color!(0x6bd5ff)),
             mouse_area(input).on_press(Msg::FocusLine),
-            terminal_tool("CornerDownLeft", "执行命令", Msg::Execute),
+            terminal_tool(
+                "CornerDownLeft",
+                tr("执行命令", "Run command"),
+                Msg::Execute
+            ),
             container(divider(16., color!(0x3d5468))).padding([0, 5]),
             button(
-                row![icon("History", 16, color!(0xd9eafa)), text("历史").size(13)]
-                    .spacing(5)
-                    .align_y(Alignment::Center)
+                row![
+                    icon("History", 16, color!(0xd9eafa)),
+                    text(tr("历史", "History")).size(13)
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center)
             )
             .padding([5, 6])
             .on_press(Msg::Panel(Panel::History))
@@ -952,13 +990,17 @@ impl App {
                     }
                 )
             }),
-            terminal_tool("Copy", "复制选中内容", Msg::Copy),
-            terminal_tool("ClipboardPaste", "粘贴", Msg::Paste),
-            terminal_tool("Search", "查找", Msg::Panel(Panel::Search)),
-            terminal_tool("ArrowDownToLine", "滚动到底部", Msg::Bottom),
+            terminal_tool("Copy", tr("复制选中内容", "Copy selection"), Msg::Copy),
+            terminal_tool("ClipboardPaste", tr("粘贴", "Paste"), Msg::Paste),
+            terminal_tool("Search", tr("查找", "Find"), Msg::Panel(Panel::Search)),
+            terminal_tool(
+                "ArrowDownToLine",
+                tr("滚动到底部", "Scroll to bottom"),
+                Msg::Bottom
+            ),
             terminal_tool(
                 if self.full { "Minimize" } else { "Maximize" },
-                "专注模式  F11",
+                tr("专注模式  F11", "Focus mode  F11"),
                 Msg::Switch(Toggle::Full, !self.full)
             )
         ]
@@ -990,10 +1032,10 @@ impl App {
         let id = self.active;
         let mut tabs = row![];
         let base = [
-            ("files", "文件"),
-            ("commands", "命令"),
-            ("processes", "进程"),
-            ("network", "网络"),
+            ("files", tr("文件", "Files")),
+            ("commands", tr("命令", "Commands")),
+            ("processes", tr("进程", "Processes")),
+            ("network", tr("网络", "Network")),
         ];
         for (key, name) in base
             .into_iter()
@@ -1050,7 +1092,7 @@ impl App {
                 16,
                 DIM,
                 Msg::Panel(Panel::Transfers),
-                "传输",
+                tr("传输", "Transfers"),
                 true
             ),
             tool(
@@ -1058,7 +1100,7 @@ impl App {
                 17,
                 BLUE,
                 Msg::Panel(Panel::Plugins),
-                "添加组件",
+                tr("添加组件", "Add component"),
                 true
             ),
             tool(
@@ -1066,7 +1108,11 @@ impl App {
                 15,
                 DIM,
                 Msg::Switch(Toggle::Expand, !self.expanded),
-                if self.expanded { "还原" } else { "展开" },
+                if self.expanded {
+                    tr("还原", "Restore")
+                } else {
+                    tr("展开", "Expand")
+                },
                 true
             ),
             tool(
@@ -1074,7 +1120,7 @@ impl App {
                 15,
                 DIM,
                 Msg::Switch(Toggle::Bottom, false),
-                "收起底栏",
+                tr("收起底栏", "Collapse panel"),
                 true
             ),
             space().width(4)
@@ -1122,9 +1168,14 @@ impl App {
             .clip(true),
             divider(12., color!(0xc8d6e6)),
             text(if connected && s.pane == "files" && self.bottom_visible() {
-                format!("{} 个项目", s.files.item_count())
+                let n = s.files.item_count();
+                if english() && n == 1 {
+                    "1 item".into()
+                } else {
+                    crate::trf!("{n} 个项目", "{n} items")
+                }
             } else {
-                s.status().to_string()
+                s.phase.label().to_string()
             })
             .size(12)
             .color(DIM),
@@ -1132,8 +1183,8 @@ impl App {
         ]
         .align_y(Alignment::Center)
         .spacing(8);
-        if self.low() {
-            status = status.push(text(&s.light).size(12));
+        if self.low() && !s.light.is_empty() {
+            status = status.push(text(format!("{} {}", tr("负载", "Load"), s.light)).size(12));
         }
         let progress = s.transfers.status();
         if !progress.is_empty() {
@@ -1199,16 +1250,29 @@ impl App {
             }
             let content = column![
                 row![
-                    text("服务器列表").font(bold()).size(16),
+                    text(tr("服务器列表", "Server list")).font(bold()).size(16),
                     space::horizontal(),
-                    tool("Plus", 17, BLUE, Msg::New, "新建连接", false)
+                    tool(
+                        "Plus",
+                        17,
+                        BLUE,
+                        Msg::New,
+                        tr("新建连接", "New connection"),
+                        false
+                    )
                 ]
                 .align_y(Alignment::Center),
-                text_input("搜索名称、地址或账号", &self.filter)
-                    .style(input_style)
-                    .id("filter")
-                    .on_input(Msg::Filter)
-                    .padding(7),
+                text_input(
+                    tr(
+                        "搜索名称、地址或账号",
+                        "Search by name, address or username"
+                    ),
+                    &self.filter
+                )
+                .style(input_style)
+                .id("filter")
+                .on_input(Msg::Filter)
+                .padding(7),
                 scrollable(hosts).height(Length::Shrink).style(rails)
             ]
             .spacing(7);
@@ -1228,18 +1292,19 @@ impl App {
             let profile = self.profiles.get(i)?;
             let mut buttons = column![
                 text(label_text(label(profile), 16)).font(bold()),
-                flat("连接", Msg::Quick(i)).width(Fill),
-                flat("编辑连接", Msg::Edit(i)).width(Fill)
+                flat(tr("连接", "Connect"), Msg::Quick(i)).width(Fill),
+                flat(tr("编辑连接", "Edit connection"), Msg::Edit(i)).width(Fill)
             ]
             .spacing(4);
             if self.init["savedPasswords"]
                 .as_array()
                 .is_some_and(|a| a.iter().any(|k| k == &profile.id()))
             {
-                buttons = buttons.push(flat("忘记密码", Msg::Forget(i)).width(Fill));
+                buttons = buttons
+                    .push(flat(tr("忘记密码", "Forget password"), Msg::Forget(i)).width(Fill));
             }
             buttons = buttons.push(
-                flat("删除连接", Msg::Remove(i))
+                flat(tr("删除连接", "Delete connection"), Msg::Remove(i))
                     .style(|_, s| panel_style(s, WHITE, ERROR))
                     .width(Fill),
             );
@@ -1283,14 +1348,14 @@ impl App {
             Panel::Search => (
                 container(
                     row![
-                        text_input("查找终端内容", &s.search)
+                        text_input(tr("查找终端内容", "Find in terminal"), &s.search)
                             .style(input_style)
                             .id("find")
                             .on_input(Msg::Search)
                             .on_submit(Msg::Find(false)),
-                        flat("上一个", Msg::Find(true)),
-                        flat("下一个", Msg::Find(false)),
-                        tool("X", 15, DIM, Msg::HidePanel, "关闭", true)
+                        flat(tr("上一个", "Previous"), Msg::Find(true)),
+                        flat(tr("下一个", "Next"), Msg::Find(false)),
+                        tool("X", 15, DIM, Msg::HidePanel, tr("关闭", "Close"), true)
                     ]
                     .align_y(Alignment::Center)
                     .spacing(3),
@@ -1336,11 +1401,11 @@ impl App {
             Prompt::Login => {
                 let edit = l.previous.is_some();
                 let mut fields = column![
-                    field("连接名称", &l.name, Field::Name),
+                    field(tr("连接名称", "Connection name"), &l.name, Field::Name),
                     row![
                         column![
-                            text("主机地址").size(13).color(DIM),
-                            text_input("IP 地址或域名", &l.host)
+                            text(tr("主机地址", "Host")).size(13).color(DIM),
+                            text_input(tr("IP 地址或域名", "IP address or hostname"), &l.host)
                                 .style(input_style)
                                 .id("host")
                                 .padding(8)
@@ -1349,12 +1414,12 @@ impl App {
                         ]
                         .width(Fill)
                         .spacing(5),
-                        container(field("端口", &l.port, Field::Port)).width(100)
+                        container(field(tr("端口", "Port"), &l.port, Field::Port)).width(100)
                     ]
                     .spacing(12),
                     row![
-                        field("用户名", &l.user, Field::User),
-                        check("使用私钥", l.use_key, Toggle::Key)
+                        field(tr("用户名", "Username"), &l.user, Field::User),
+                        check(tr("使用私钥", "Use private key"), l.use_key, Toggle::Key)
                     ]
                     .align_y(Alignment::Center)
                     .spacing(18)
@@ -1363,8 +1428,12 @@ impl App {
                 if l.use_key {
                     fields = fields.push(
                         row![
-                            field("私钥路径", &l.key_path, Field::KeyPath),
-                            flat("选择文件", Msg::Browse("selectKey"))
+                            field(
+                                tr("私钥路径", "Private key path"),
+                                &l.key_path,
+                                Field::KeyPath
+                            ),
+                            flat(tr("选择文件", "Browse"), Msg::Browse("selectKey"))
                         ]
                         .align_y(Alignment::End)
                         .spacing(8),
@@ -1372,46 +1441,102 @@ impl App {
                 }
                 if !edit {
                     fields = fields.push(secret(if l.use_key {
-                        "私钥口令（可选）"
+                        tr("私钥口令（可选）", "Passphrase (optional)")
                     } else {
-                        "密码"
+                        tr("密码", "Password")
                     }));
-                    let mut checks = row![check("保存连接", l.save, Toggle::Save)].spacing(22);
+                    let mut checks = row![check(
+                        tr("保存连接", "Save connection"),
+                        l.save,
+                        Toggle::Save
+                    )]
+                    .spacing(22);
                     if !l.use_key {
-                        checks = checks.push(check("加密保存密码", l.remember, Toggle::Remember));
+                        checks = checks.push(check(
+                            tr("加密保存密码", "Save encrypted password"),
+                            l.remember,
+                            Toggle::Remember,
+                        ));
                     }
                     fields = fields.push(checks);
                 }
                 (
                     if edit {
-                        "编辑连接"
+                        tr("编辑连接", "Edit connection")
                     } else {
-                        "新建 SSH 连接"
+                        tr("新建 SSH 连接", "New SSH connection")
                     },
-                    if edit { "保存" } else { "连接" },
+                    if edit {
+                        tr("保存", "Save")
+                    } else {
+                        tr("连接", "Connect")
+                    },
                     fields.into(),
                 )
             }
             Prompt::Prefs => {
                 let f = &self.settings;
+                let language_choice = |value: Language, label: &'static str| {
+                    let active = value == f.language;
+                    button(container(text(label).size(13)).center_x(86))
+                        .on_press(Msg::SetLanguage(value))
+                        .padding([6, 0])
+                        .style(move |theme, status| {
+                            if active {
+                                primary_style(theme, status)
+                            } else {
+                                panel_style(status, Color::TRANSPARENT, DIM)
+                            }
+                        })
+                };
                 (
-                    "设置",
-                    "保存",
+                    tr("设置", "Settings"),
+                    tr("保存", "Save"),
                     column![
                         row![
-                            field("终端字号", &f.font, Field::Font),
-                            field("终端回滚（行）", &f.scrollback, Field::Scrollback),
-                            field("监控间隔（秒）", &f.interval, Field::Interval)
+                            text(tr("语言", "Language"))
+                                .size(13)
+                                .color(INK)
+                                .font(bold()),
+                            space::horizontal(),
+                            container(
+                                row![
+                                    language_choice(Language::Chinese, "简体中文"),
+                                    language_choice(Language::English, "English")
+                                ]
+                                .spacing(2)
+                            )
+                            .padding(2)
+                            .style(|_| bg(BAR).border(edge(LINE, 6.)))
+                        ]
+                        .align_y(Alignment::Center),
+                        rule(LINE),
+                        row![
+                            field(tr("终端字号", "Font size"), &f.font, Field::Font),
+                            field(
+                                tr("终端回滚（行）", "Scrollback (lines)"),
+                                &f.scrollback,
+                                Field::Scrollback
+                            ),
+                            field(
+                                tr("监控间隔（秒）", "Refresh interval (s)"),
+                                &f.interval,
+                                Field::Interval
+                            )
                         ]
                         .spacing(11),
-                        text("下载目录").size(13).color(DIM),
+                        text(tr("下载目录", "Download folder")).size(13).color(DIM),
                         row![
                             container(
                                 row![
                                     icon("Folder", 15, DIM),
-                                    text(self.init["downloadPath"].as_str().unwrap_or("默认目录"))
-                                        .size(13)
-                                        .color(INK)
+                                    text(
+                                        self.init["downloadPath"]
+                                            .as_str()
+                                            .unwrap_or(tr("默认目录", "Default folder"))
+                                    )
+                                    .size(13)
+                                    .color(INK)
                                 ]
                                 .align_y(Alignment::Center)
                                 .spacing(6)
@@ -1419,25 +1544,51 @@ impl App {
                             .width(Fill)
                             .padding(7)
                             .style(|_| bg(BAR).border(edge(LINE, 4.))),
-                            flat("选择目录", Msg::Browse("chooseDownloads")).style(secondary_style),
-                            flat("恢复默认", Msg::Browse("resetDownloads")).style(secondary_style)
+                            flat(
+                                tr("选择目录", "Choose folder"),
+                                Msg::Browse("chooseDownloads")
+                            )
+                            .style(secondary_style),
+                            flat(tr("恢复默认", "Reset"), Msg::Browse("resetDownloads"))
+                                .style(secondary_style)
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
                         row![
-                            field("下载上限（KiB/s，0 不限速）", &f.limit, Field::Limit),
-                            field("自动重试（次）", &f.retries, Field::Retries)
+                            field(
+                                tr(
+                                    "下载上限（KiB/s，0 不限速）",
+                                    "Download limit (KiB/s, 0 = unlimited)"
+                                ),
+                                &f.limit,
+                                Field::Limit
+                            ),
+                            field(
+                                tr("自动重试（次）", "Retry attempts"),
+                                &f.retries,
+                                Field::Retries
+                            )
                         ]
                         .spacing(12),
                         row![
-                            check("本地历史（明文）", f.keep, Toggle::Keep),
-                            check("光标闪烁", f.blink, Toggle::Blink)
+                            check(
+                                tr("本地历史（明文）", "Local command history (plain text)"),
+                                f.keep,
+                                Toggle::Keep
+                            ),
+                            check(tr("光标闪烁", "Blink cursor"), f.blink, Toggle::Blink)
                         ]
                         .spacing(24),
                         text(if cfg!(target_os = "macos") {
-                            "⌘ C / V 复制粘贴     ⌘ F 查找     F11 专注"
+                            tr(
+                                "⌘ C / V 复制粘贴     ⌘ F 查找     F11 专注",
+                                "⌘ C / V Copy / Paste     ⌘ F Find     F11 Focus",
+                            )
                         } else {
-                            "Ctrl+Shift+C / V 复制粘贴     Ctrl+Shift+F 查找     F11 专注"
+                            tr(
+                                "Ctrl+Shift+C / V 复制粘贴     Ctrl+Shift+F 查找     F11 专注",
+                                "Ctrl+Shift+C / V Copy / Paste     Ctrl+Shift+F Find     F11 Focus",
+                            )
                         })
                         .color(DIM)
                         .size(12)
@@ -1447,29 +1598,47 @@ impl App {
                 )
             }
             Prompt::Remove(p) => (
-                "删除连接",
-                "删除",
-                text(format!("删除「{}」及其保存的密码和历史？", label(p))).into(),
+                tr("删除连接", "Delete connection"),
+                tr("删除", "Delete"),
+                text(crate::trf!(
+                    "删除「{}」及其保存的密码和历史？",
+                    "Delete “{}” and its saved password and history?",
+                    label(p)
+                ))
+                .into(),
             ),
             Prompt::Trust(_, key) => {
                 let changed = key["previous"].is_string();
                 let mut content = column![
                     text(format!("{}   {}", val(key, "host"), val(key, "algorithm"))).font(bold()),
-                    text("核对服务器指纹后再信任。").color(if changed { ERROR } else { DIM }),
+                    text(tr(
+                        "核对服务器指纹后再信任。",
+                        "Verify the server fingerprint before trusting this key."
+                    ))
+                    .color(if changed { ERROR } else { DIM }),
                     text(val(key, "fingerprint")).font(Font::MONOSPACE)
                 ]
                 .spacing(11);
                 if changed {
-                    content = content
-                        .push(text(format!("原指纹   {}", val(key, "previous"))).color(ERROR));
+                    content = content.push(
+                        text(crate::trf!(
+                            "原指纹   {}",
+                            "Previous fingerprint   {}",
+                            val(key, "previous")
+                        ))
+                        .color(ERROR),
+                    );
                 }
                 (
                     if changed {
-                        "主机密钥已变化"
+                        tr("主机密钥已变化", "Host key changed")
                     } else {
-                        "首次连接 · 确认指纹"
+                        tr(
+                            "首次连接 · 确认指纹",
+                            "First connection · Verify fingerprint",
+                        )
                     },
-                    "信任并继续",
+                    tr("信任并继续", "Trust and continue"),
                     content.into(),
                 )
             }
@@ -1487,20 +1656,35 @@ impl App {
                     content = content.push(text(reason).color(ERROR));
                 }
                 content = content.push(secret(if profile.key_path.is_empty() {
-                    "密码"
+                    tr("密码", "Password")
                 } else {
-                    "私钥口令"
+                    tr("私钥口令", "Key passphrase")
                 }));
                 if profile.key_path.is_empty() {
-                    content = content.push(check("加密保存密码", l.remember, Toggle::Remember));
+                    content = content.push(check(
+                        tr("加密保存密码", "Save encrypted password"),
+                        l.remember,
+                        Toggle::Remember,
+                    ));
                 }
-                ("登录服务器", "连接", content.into())
+                (
+                    tr("登录服务器", "Sign in to server"),
+                    tr("连接", "Connect"),
+                    content.into(),
+                )
             }
             Prompt::Paste(_, value) => (
-                "粘贴包含换行或控制字符",
-                "确认粘贴",
+                tr(
+                    "粘贴包含换行或控制字符",
+                    "Paste contains line breaks or control characters",
+                ),
+                tr("确认粘贴", "Paste anyway"),
                 column![
-                    text("内容可能直接执行，请先核对。").color(ERROR),
+                    text(tr(
+                        "内容可能直接执行，请先核对。",
+                        "Pasting may run commands immediately. Review the text first."
+                    ))
+                    .color(ERROR),
                     scrollable(
                         text(
                             value
@@ -1516,8 +1700,9 @@ impl App {
                         .font(Font::MONOSPACE)
                     )
                     .height(160),
-                    text(format!(
+                    text(crate::trf!(
                         "共 {} 个字符，最多预览 4096 个",
+                        "{} characters, showing up to 4,096",
                         value.chars().count()
                     ))
                     .size(12)
@@ -1528,17 +1713,25 @@ impl App {
             ),
             Prompt::Disconnect(target, reason) => {
                 let action = if matches!(target, Close::All) {
-                    "退出"
+                    tr("退出", "Quit")
                 } else {
-                    "断开"
+                    tr("断开", "Disconnect")
                 };
                 (
-                    "确认操作",
+                    tr("确认操作", "Confirm"),
                     action,
-                    text(format!("{reason}，是否{action}？")).into(),
+                    text(crate::trf!(
+                        "{reason}，是否{action}？",
+                        "{reason}. {action} anyway?"
+                    ))
+                    .into(),
                 )
             }
-            Prompt::Flush(e) => ("无法确认保存结果", "仍然退出", text(e).into()),
+            Prompt::Flush(e) => (
+                tr("无法确认保存结果", "Save status unknown"),
+                tr("仍然退出", "Quit anyway"),
+                text(e).into(),
+            ),
         };
         let glyph = match p {
             Prompt::Prefs => "Settings",
@@ -1558,11 +1751,11 @@ impl App {
             icon(glyph, 18, BLUE),
             text(title.to_owned()).font(bold()).size(16).color(INK),
             space::horizontal(),
-            tool("X", 16, DIM, Msg::Cancel, "关闭", false)
+            tool("X", 16, DIM, Msg::Cancel, tr("关闭", "Close"), false)
         ]
         .align_y(Alignment::Center)
         .spacing(8);
-        let cancel = button(container(text("取消").size(13)).center_x(58))
+        let cancel = button(container(text(tr("取消", "Cancel")).size(13)).center_x(58))
             .padding([8, 11])
             .on_press(Msg::Cancel)
             .style(|_, s| button::Style {
@@ -1600,7 +1793,7 @@ impl App {
                     .border(Border::default().rounded(iced::border::bottom(7))))
         ];
         container(scrollable(form).height(Length::Shrink))
-            .width(496)
+            .width(if english() { 562 } else { 496 })
             .max_height((self.size.height - 36.).max(180.))
             .padding(1)
             .style(card)

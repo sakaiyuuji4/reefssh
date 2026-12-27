@@ -9,9 +9,20 @@ use iced::{
 use iced_runtime::user_interface::{Cache, UserInterface};
 
 fn client() -> (App, mpsc::Receiver<Value>) {
+    client_in(Language::Chinese)
+}
+fn client_in(language: Language) -> (App, mpsc::Receiver<Value>) {
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(tx);
-    app.receive(json!({"type":"init","profiles":[{"host":"build.example.org","port":22,"name":"开发环境","user":"ops"}]}));
+    let name = match language {
+        Language::Chinese => "开发环境",
+        Language::English => "Development",
+    };
+    let options = match language {
+        Language::Chinese => json!({}),
+        Language::English => json!({"language":"en"}),
+    };
+    app.receive(json!({"type":"init","options":options,"profiles":[{"host":"build.example.org","port":22,"name":name,"user":"ops"}]}));
     (app, rx)
 }
 fn step(app: &mut App, msg: Msg) {
@@ -254,7 +265,8 @@ fn draw(app: &mut App, r: &mut iced::Renderer, cache: &mut Cache, tag: &str) {
             1.,
             iced::Color::WHITE,
         );
-        let file = std::path::PathBuf::from(path).join(format!("{tag}.rgba"));
+        let locale = if english() { ".en" } else { "" };
+        let file = std::path::PathBuf::from(path).join(format!("{tag}{locale}.rgba"));
         assert_eq!(rgba.len(), 4 * size.width as usize * size.height as usize);
         std::fs::write(file, &rgba).unwrap();
         eprintln!("RENDERED {tag}");
@@ -266,7 +278,49 @@ mod redraw;
 
 #[test]
 fn native_layout_without_window() {
-    let (mut a, _rx) = client();
+    render_workspace(Language::Chinese);
+}
+
+#[test]
+fn english_layout_without_window() {
+    render_workspace(Language::English);
+    Language::Chinese.activate();
+}
+
+#[test]
+fn settings_language_is_applied_on_save_and_preserves_the_session() {
+    let (mut a, rx) = client();
+    let id = connect(&mut a);
+    let name = a.sessions[&id].profile.name.clone();
+    assert!(!english());
+    step(&mut a, Msg::Prefs);
+    step(&mut a, Msg::SetLanguage(Language::English));
+    step(&mut a, Msg::Cancel);
+    assert!(!english());
+    step(&mut a, Msg::Prefs);
+    assert_eq!(a.settings.language, Language::Chinese);
+    step(&mut a, Msg::SetLanguage(Language::English));
+    step(&mut a, Msg::Field(Field::Font, "0".into()));
+    step(&mut a, Msg::Submit);
+    assert!(!english());
+    step(&mut a, Msg::Field(Field::Font, "15".into()));
+    step(&mut a, Msg::Submit);
+    assert!(english());
+    assert_eq!(a.active, id);
+    assert_eq!(a.sessions[&id].profile.name, name);
+    assert_eq!(a.sessions[&id].phase.label(), "Connected");
+    let opts = rx.try_iter().find(|cmd| cmd["op"] == "options").unwrap();
+    assert_eq!(opts["options"]["language"], "en");
+    step(&mut a, Msg::Prefs);
+    assert_eq!(a.settings.language, Language::English);
+    step(&mut a, Msg::SetLanguage(Language::Chinese));
+    step(&mut a, Msg::Submit);
+    assert_eq!(a.sessions[&id].phase.label(), "已连接");
+}
+
+fn render_workspace(language: Language) {
+    let (mut a, _rx) = client_in(language);
+    assert_eq!(english(), language == Language::English);
     a.size = Size::new(1440., 908.);
     let mut r = iced::Renderer::new(ui_font(), iced::Pixels(14.));
     let mut cache = Cache::new();
@@ -281,12 +335,16 @@ fn native_layout_without_window() {
     draw(&mut a, &mut r, &mut cache, "single");
     a.receive(json!({"type":"output","id":id,"text":"\u{1b}[1;32mops@build\u{1b}[0m:\u{1b}[1;34m~/services\u{1b}[0m$ ls -l\r\ntotal 16\r\ndrwxr-xr-x  3 ops ops 4096 Jan 20 12:12 logs\r\ndrwxr-xr-x  3 ops ops 4096 Jan 21 09:45 public\r\n-rw-r--r--  1 ops ops  128 Jan 21 09:45 README.md\r\n\u{1b}[1;32mops@build\u{1b}[0m:\u{1b}[1;34m~/services\u{1b}[0m$ "}));
     a.receive(json!({"type":"files","id":id,"path":"/home/ops/services","entries":[{"name":"logs","dir":true,"uid":1000,"gid":1000,"mode":"drwxr-xr-x","mtime":1777113000},{"name":"public","dir":true,"mode":"drwxr-xr-x","mtime":1777113000},{"name":"README.md","size":128,"mode":"-rw-r--r--","mtime":1777113000}]}));
+    let processes = json!([
+        {"pid":692,"command":"nginx","cpu":4.1,"rss":32000000,"user":"www","state":"S"},
+        {"pid":756,"command":"sshd","cpu":1.1,"rss":15200000,"user":"ops","state":"R"}
+    ]);
     for i in 0..12 {
         a.receive(json!({"type":"metrics","id":id,"data":{"uptime":183600,"load":[0.14,0.09,0.17],"cpu":18.4,"cores":4,
             "memory":{"used":2941100032u64,"total":8589934592u64},"swap":{"used":0,"total":2147483648u64},
             "nets":[{"name":"eth0","rx":4000+(i*719)%1500,"tx":3100+(i*314)%1100}],"latency":21,
             "disks":[{"path":"/","used":4294967296u64,"total":17394100212u64}],
-            "processes":[{"pid":692,"command":"nginx","cpu":4.1,"rss":32000000,"user":"www","state":"S"},{"pid":756,"command":"sshd","cpu":1.1,"rss":15200000,"user":"ops","state":"R"}],"processCount":2}}));
+            "processes":processes,"top":processes,"processCount":2}}));
     }
     draw(&mut a, &mut r, &mut cache, "workspace");
     step(&mut a, Msg::Panel(Panel::Transfers));

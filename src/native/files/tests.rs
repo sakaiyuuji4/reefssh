@@ -9,6 +9,26 @@ fn files() -> Files {
 }
 
 #[test]
+fn changing_file_type_labels_preserves_selection_and_remote_paths() {
+    use crate::i18n::Language;
+
+    let mut f = files();
+    f.select("第二个.txt", false, false);
+    Language::English.activate();
+    let labels = || {
+        f.list
+            .iter()
+            .map(|entry| entry.kind().label())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(labels(), ["Text file", "Folder", "Text file"]);
+    assert_eq!(f.selected_paths().unwrap(), ["/srv/第二个.txt"]);
+    Language::Chinese.activate();
+    assert_eq!(labels(), ["文本文件", "文件夹", "文本文件"]);
+    assert_eq!(f.selected_paths().unwrap(), ["/srv/第二个.txt"]);
+}
+
+#[test]
 fn address_editor_keeps_the_original_path_until_navigation_succeeds() {
     let mut f = files();
     let focus = f.update(Msg::EditPath);

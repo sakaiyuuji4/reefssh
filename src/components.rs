@@ -1,6 +1,7 @@
 //! Explicitly trusted native plugins. Only validated declarative views reach
 //! the UI. Remote code is retained in the registry and sent only over SSH.
 use crate::connection::{Emit, Storage};
+use crate::i18n::tr;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -132,7 +133,7 @@ fn validate_view(view: &View, meta: &Manifest) -> Result<()> {
                 .chain(&view.summary)
                 .all(|c| property(&c.key) && !c.title.is_empty())
             && (view.selector.is_empty() || (argument(&view.selector) && !view.choices.is_empty())),
-        "插件视图格式无效"
+        tr("插件视图格式无效", "Invalid plugin view format")
     );
     for action in &view.commands {
         let mut keys = HashSet::new();
@@ -167,7 +168,10 @@ fn validate_view(view: &View, meta: &Manifest) -> Result<()> {
                     .map(|f| &f.key)
                     .chain(action.bind.keys())
                     .all(|key| argument(key) && key != &view.selector && keys.insert(key)),
-            "插件操作定义无效或未授权"
+            tr(
+                "插件操作定义无效或未授权",
+                "Invalid or unauthorized plugin action"
+            )
         );
     }
     Ok(())
@@ -185,10 +189,13 @@ fn read(dir: &Path, name: &str, hash: &mut Sha256) -> Result<String> {
     let path = dir.join(name);
     let attr = path
         .symlink_metadata()
-        .with_context(|| format!("插件缺少 {name}"))?;
+        .with_context(|| crate::trf!("插件缺少 {name}", "Plugin is missing {name}"))?;
     ensure!(
         attr.is_file() && attr.len() <= 512 * 1024 && path.canonicalize()?.parent() == Some(dir),
-        "插件文件无效或超过 512 KiB"
+        tr(
+            "插件文件无效或超过 512 KiB",
+            "Invalid plugin file or file larger than 512 KiB"
+        )
     );
     let data = fs::read_to_string(&path)?;
     hash.update((data.len() as u64).to_be_bytes());
@@ -203,18 +210,33 @@ fn identifier(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 fn scan(path: &Path) -> Result<Catalog> {
-    ensure!(path.is_absolute() && path.is_dir(), "请选择本地插件目录");
+    ensure!(
+        path.is_absolute() && path.is_dir(),
+        tr("请选择本地插件目录", "Select a local plugin folder")
+    );
     let root = path.canonicalize()?;
     let mut dirs = vec![];
     if root.join("plugin.json").is_file() {
         dirs.push(root.clone())
     } else {
         for (i, entry) in fs::read_dir(&root)?.enumerate() {
-            ensure!(i < 1024, "目录条目过多，请选择专用插件目录");
+            ensure!(
+                i < 1024,
+                tr(
+                    "目录条目过多，请选择专用插件目录",
+                    "Too many entries. Select a folder containing only plugins."
+                )
+            );
             let entry = entry?;
             if entry.file_type()?.is_dir() && entry.path().join("plugin.json").is_file() {
                 let dir = entry.path().canonicalize()?;
-                ensure!(dir.parent() == Some(&root), "插件目录不能指向外部路径");
+                ensure!(
+                    dir.parent() == Some(&root),
+                    tr(
+                        "插件目录不能指向外部路径",
+                        "Plugin folders must stay inside the selected directory"
+                    )
+                );
                 dirs.push(dir);
             }
         }
@@ -222,7 +244,10 @@ fn scan(path: &Path) -> Result<Catalog> {
     dirs.sort();
     ensure!(
         (1..=32).contains(&dirs.len()),
-        "请选含有 plugin.json 的插件文件夹或它们的上级目录（最多 32 个插件）"
+        tr(
+            "请选含有 plugin.json 的插件文件夹或它们的上级目录（最多 32 个插件）",
+            "Select a folder containing plugin.json or a parent folder with up to 32 plugins"
+        )
     );
     let mut plugins = BTreeMap::new();
     let mut tabs = HashSet::new();
@@ -230,7 +255,7 @@ fn scan(path: &Path) -> Result<Catalog> {
     let mut bytes = 0;
     for dir in dirs {
         let meta: Manifest = serde_json::from_str(&read(&dir, "plugin.json", &mut hash)?)
-            .context("无法读取 plugin.json")?;
+            .context(tr("无法读取 plugin.json", "Could not read plugin.json"))?;
         ensure!(
             meta.api == 2
                 && identifier(&meta.id)
@@ -243,19 +268,30 @@ fn scan(path: &Path) -> Result<Catalog> {
                     .all(|v| !v.is_empty() && v.len() <= 250 && !v.chars().any(char::is_control))
                 && (1..=32).contains(&meta.actions.len())
                 && meta.actions.iter().all(|s| identifier(s)),
-            "插件清单不规范、版本不支持或标签重复"
+            tr(
+                "插件清单不规范、版本不支持或标签重复",
+                "Invalid manifest, unsupported plugin version or duplicate tab"
+            )
         );
         let definition = read(&dir, "view.json", &mut hash)?;
-        let view: View = serde_json::from_str(&definition).context("无法读取原生插件 view.json")?;
-        validate_view(&view, &meta).with_context(|| format!("插件 {} 视图无效", meta.name))?;
+        let view: View = serde_json::from_str(&definition).context(tr(
+            "无法读取原生插件 view.json",
+            "Could not read the native plugin view.json file",
+        ))?;
+        validate_view(&view, &meta).with_context(|| {
+            crate::trf!("插件 {} 视图无效", "Invalid view for plugin {}", meta.name)
+        })?;
         let remote = read(&dir, "remote.py", &mut hash)?;
         bytes += definition.len() + remote.len();
-        ensure!(bytes <= 8 * 1024 * 1024, "插件目录超过 8 MiB");
+        ensure!(
+            bytes <= 8 * 1024 * 1024,
+            tr("插件目录超过 8 MiB", "Plugin folder exceeds 8 MiB")
+        );
         ensure!(
             plugins
                 .insert(meta.id.clone(), Plugin { meta, view, remote })
                 .is_none(),
-            "插件 ID 重复"
+            tr("插件 ID 重复", "Duplicate plugin ID")
         );
     }
     Ok(Catalog {
@@ -275,7 +311,10 @@ impl Registry {
             let catalog = scan(&source.path)?;
             ensure!(
                 catalog.source.as_ref().unwrap().sha256 == source.sha256,
-                "插件内容已改变，已停用。请重新选择目录并核对来源"
+                tr(
+                    "插件内容已改变，已停用。请重新选择目录并核对来源",
+                    "Plugins disabled because the files changed. Select the folder again and verify the source."
+                )
             );
             self.activate(catalog, emit, false);
         }
@@ -300,13 +339,16 @@ impl Registry {
     pub fn choose(&self, storage: &Storage, emit: &Emit, remove: bool) -> Result<()> {
         ensure!(
             !self.0.lock().unwrap().restart_required,
-            "插件目录已更改，请重启 ReefSSH"
+            tr(
+                "插件目录已更改，请重启 ReefSSH",
+                "Plugin folder changed. Restart ReefSSH."
+            )
         );
         let catalog = if remove {
             Catalog::default()
         } else {
             let Some(path) = rfd::FileDialog::new()
-                .set_title("选择插件目录")
+                .set_title(tr("选择插件目录", "Select plugin folder"))
                 .pick_folder()
             else {
                 return Ok(());
@@ -317,16 +359,17 @@ impl Registry {
                 .values()
                 .map(|p| p.meta.name.as_str())
                 .collect::<Vec<_>>()
-                .join("、");
-            let message = format!(
+                .join(tr("、", ", "));
+            let message = crate::trf!(
                 "目录：{}\n插件：{}\nSHA-256：{}\n\n打开插件会以当前 SSH 账号在服务器上执行目录中的 Python 脚本。请先核对来源，内容改变后需要重新确认。",
+                "Folder: {}\nPlugins: {}\nSHA-256: {}\n\nOpening a plugin runs its Python script on the server using your SSH account. Verify the source before continuing. Changes require approval again.",
                 path.display(),
                 names,
                 catalog.source.as_ref().unwrap().sha256
             );
             let answer = rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Warning)
-                .set_title("信任并加载这些插件？")
+                .set_title(tr("信任并加载这些插件？", "Trust and load these plugins?"))
                 .set_description(message)
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show();
@@ -347,14 +390,20 @@ impl Registry {
         let plugin = set
             .plugins
             .get(cmd["tool"].as_str().unwrap_or_default())
-            .context("插件未加载，请选择已信任的目录")?;
+            .context(tr(
+                "插件未加载，请选择已信任的目录",
+                "Plugin not loaded. Select a trusted folder.",
+            ))?;
         ensure!(
             plugin
                 .meta
                 .actions
                 .iter()
                 .any(|a| cmd["action"] == a.as_str()),
-            "插件未声明此操作"
+            tr(
+                "插件未声明此操作",
+                "This plugin does not declare the requested action"
+            )
         );
         cmd["remoteSource"] = json!(plugin.remote);
         Ok(())
@@ -362,16 +411,28 @@ impl Registry {
 }
 
 pub fn command(cmd: &Value) -> Result<(String, &str)> {
-    let tool = cmd["tool"].as_str().context("缺少插件 ID")?;
-    let action = cmd["action"].as_str().context("缺少插件操作")?;
-    ensure!(identifier(tool) && identifier(action), "无效的插件操作");
-    let code = cmd["remoteSource"].as_str().context("插件未授权")?;
+    let tool = cmd["tool"]
+        .as_str()
+        .context(tr("缺少插件 ID", "Missing plugin ID"))?;
+    let action = cmd["action"]
+        .as_str()
+        .context(tr("缺少插件操作", "Missing plugin action"))?;
+    ensure!(
+        identifier(tool) && identifier(action),
+        tr("无效的插件操作", "Invalid plugin action")
+    );
+    let code = cmd["remoteSource"]
+        .as_str()
+        .context(tr("插件未授权", "Plugin not authorized"))?;
     let mut request = cmd.clone();
     for key in ["id", "op", "remoteSource"] {
         request.as_object_mut().unwrap().remove(key);
     }
     let encoded = STANDARD.encode(serde_json::to_vec(&request)?);
-    ensure!(encoded.len() <= 16384, "插件参数过长");
+    ensure!(
+        encoded.len() <= 16384,
+        tr("插件参数过长", "Plugin arguments too long")
+    );
     Ok((
         format!("# REEF_COMPONENT {tool} {action}\npython3 -I -B - '{encoded}'"),
         code,
@@ -382,13 +443,14 @@ pub fn response(buf: &[u8]) -> Result<Vec<Value>> {
         .rsplit(|b| *b == b'\n')
         .find(|line| !line.iter().all(u8::is_ascii_whitespace))
         .unwrap_or_default();
-    let mut response: Value = serde_json::from_slice(line).context("插件未返回有效数据")?;
+    let mut response: Value = serde_json::from_slice(line)
+        .context(tr("插件未返回有效数据", "The plugin returned invalid data"))?;
     if response["ok"] != true {
         bail!(
             "{}",
             response["text"]
                 .as_str()
-                .unwrap_or("插件执行失败")
+                .unwrap_or(tr("插件执行失败", "Plugin failed"))
                 .chars()
                 .take(768)
                 .collect::<String>()
@@ -399,7 +461,7 @@ pub fn response(buf: &[u8]) -> Result<Vec<Value>> {
         items
             .as_array()
             .is_some_and(|list| list.iter().all(Value::is_object)),
-        "插件返回格式错误"
+        tr("插件返回格式错误", "Invalid plugin response format")
     );
     Ok(serde_json::from_value(items)?)
 }
@@ -483,6 +545,24 @@ mod tests {
         }
         assert!(serde_json::from_value::<View>(json!({"reader":"x","script":"bad"})).is_err());
     }
+    #[test]
+    fn language_changes_local_diagnostics_only() {
+        use crate::i18n::Language;
+        let request = json!({"tool":"unit","action":"list","remoteSource":"pass","path":"目录"});
+        let remote = json!({"ok":false,"text":"读取失败"}).to_string();
+        Language::Chinese.activate();
+        let zh = command(&request).unwrap();
+        assert_eq!(response(b"{}").unwrap_err().to_string(), "插件执行失败");
+        Language::English.activate();
+        assert_eq!(response(b"{}").unwrap_err().to_string(), "Plugin failed");
+        assert_eq!(
+            response(remote.as_bytes()).unwrap_err().to_string(),
+            "读取失败"
+        );
+        assert_eq!(command(&request).unwrap(), zh);
+        Language::Chinese.activate();
+    }
+
     #[test]
     fn undeclared_actions_and_untrusted_scripts_are_denied() {
         let registry = Registry::default();

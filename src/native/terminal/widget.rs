@@ -2,6 +2,7 @@ use super::{
     Column, Dimensions, Line, Msg, Point as CellPoint, SelectionType, Side, TermMode, Terminal,
     ansi,
 };
+use crate::i18n::tr;
 use alacritty_terminal::term::{cell::Flags, color::Colors};
 use iced::{
     Color, Event, Font, Length, Pixels, Point, Rectangle, Renderer, Size, Theme,
@@ -21,7 +22,12 @@ const BAR: f32 = 9.0;
 const BLINK: Duration = Duration::from_millis(600);
 const MENU_WIDTH: f32 = 126.0;
 const MENU_ROW: f32 = 31.0;
-const MENU_ITEMS: [&str; 4] = ["复制", "粘贴", "全选", "清屏"];
+const MENU_ITEMS: [(&str, &str); 4] = [
+    ("复制", "Copy"),
+    ("粘贴", "Paste"),
+    ("全选", "Select all"),
+    ("清屏", "Clear screen"),
+];
 const BASE_FONT: Font = if cfg!(target_os = "windows") {
     Font::with_name("Consolas")
 } else if cfg!(target_os = "macos") {
@@ -509,7 +515,7 @@ impl Widget<Msg, Theme, Renderer> for Screen<'_> {
             if let Some(menu) = state.menu {
                 r.with_layer(clip, |r| {
                     quad(r, menu, Color::WHITE);
-                    for (i, label) in MENU_ITEMS.iter().enumerate() {
+                    for (i, (zh, en)) in MENU_ITEMS.into_iter().enumerate() {
                         let row = Rectangle {
                             y: menu.y + i as f32 * MENU_ROW,
                             height: MENU_ROW,
@@ -521,7 +527,7 @@ impl Widget<Msg, Theme, Renderer> for Screen<'_> {
                         if cursor.is_over(row) {
                             quad(r, row, rgb(0xe0eeff));
                         }
-                        let run = paragraph((*label).to_owned(), row.size(), 14, Font::DEFAULT);
+                        let run = paragraph(tr(zh, en).to_owned(), row.size(), 14, Font::DEFAULT);
                         r.fill_text(
                             run,
                             Point::new(row.x + 15.0, row.y),

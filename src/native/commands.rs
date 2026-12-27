@@ -1,3 +1,4 @@
+use crate::i18n::{english, tr};
 use crate::native::{icons::icon, view::input_style};
 use crate::store::{CommandGroup, recordable};
 use iced::widget::{
@@ -106,6 +107,11 @@ fn shell_line(group: &CommandGroup) -> String {
         "sh -c 'code=$(printf \"%b.\" \"$1\"); exec sh -c \"${{code%.}}\"' sh '{}'",
         data
     )
+}
+
+fn line_count(count: usize) -> String {
+    let unit = tr("行", if count == 1 { "line" } else { "lines" });
+    format!("{count} {unit}")
 }
 
 fn line(s: &str, limit: usize) -> String {
@@ -291,7 +297,7 @@ impl Commands {
                 // (such as a disk error) leave the last known snapshot intact.
                 if kind == "groups" || m["groups"].is_array() {
                     let Ok(groups) = serde::Deserialize::deserialize(&m["groups"]) else {
-                        return toast("读取命令组失败");
+                        return toast(tr("读取命令组失败", "Could not load command groups"));
                     };
                     self.groups = groups;
                     if let Some(draft) = &mut self.draft {
@@ -303,7 +309,11 @@ impl Commands {
                 }
                 if mine {
                     if kind == "groupsError" {
-                        return toast(m["text"].as_str().unwrap_or("保存命令组失败"));
+                        return toast(
+                            m["text"]
+                                .as_str()
+                                .unwrap_or(tr("保存命令组失败", "Could not save command groups")),
+                        );
                     }
                     self.draft = None;
                     self.grouped = true;
@@ -320,7 +330,7 @@ impl Commands {
             return vec![];
         }
         if index.is_none() && self.groups.len() >= 100 {
-            return toast("已保存 100 个命令组");
+            return toast(tr("已保存 100 个命令组", "You can save up to 100 groups"));
         }
         let (name, dir, commands) = if let Some(i) = index {
             let Some(item) = self.groups.get(i) else {
@@ -364,12 +374,12 @@ impl Commands {
         let mut groups = self.groups.clone();
         if let Some(i) = d.index.filter(|_| !d.stale) {
             let Some(entry) = groups.get_mut(i) else {
-                return toast("命令组已变更");
+                return toast(tr("命令组已变更", "This group has changed"));
             };
             *entry = item;
         } else {
             if groups.len() >= 100 {
-                return toast("已保存 100 个命令组");
+                return toast(tr("已保存 100 个命令组", "You can save up to 100 groups"));
             }
             groups.insert(0, item);
         }
@@ -511,23 +521,36 @@ impl Commands {
 
     fn confirmation(&self, ask: Confirm) -> Element<'_, Msg> {
         let (label, yes) = match ask {
-            Confirm::Remove(i) => (
-                format!(
-                    "删除「{}」？",
-                    self.groups
-                        .get(i)
-                        .map(|g| line(&g.name, 28))
-                        .unwrap_or_default()
-                ),
-                "删除",
+            Confirm::Remove(i) => {
+                let name = self
+                    .groups
+                    .get(i)
+                    .map(|g| line(&g.name, 28))
+                    .unwrap_or_default();
+                let question = if english() {
+                    format!("Delete “{name}”?")
+                } else {
+                    format!("删除「{name}」？")
+                };
+                (question, tr("删除", "Delete"))
+            }
+            Confirm::Clear { .. } => (
+                tr(
+                    "清空此连接的本地历史？",
+                    "Clear local history for this connection?",
+                )
+                .into(),
+                tr("清空", "Clear"),
             ),
-            Confirm::Clear { .. } => ("清空此连接的本地历史？".into(), "清空"),
-            Confirm::Discard => ("放弃未保存的修改？".into(), "放弃"),
+            Confirm::Discard => (
+                tr("放弃未保存的修改？", "Discard unsaved changes?").into(),
+                tr("放弃", "Discard"),
+            ),
         };
         row![
             icon("CircleAlert", 17, color!(0xc97113)),
             text(label).size(14).width(Fill).color(INK),
-            action("", "取消", Msg::Back),
+            action("", tr("取消", "Cancel"), Msg::Back),
             action("Trash2", yes, Msg::Confirm)
         ]
         .align_y(Alignment::Center)
@@ -538,46 +561,55 @@ impl Commands {
 
     fn editor<'a>(&'a self, draft: &'a Draft) -> Element<'a, Msg> {
         let name = if draft.index.is_some() {
-            "编辑命令组"
+            tr("编辑命令组", "Edit group")
         } else {
-            "新建命令组"
+            tr("新建命令组", "New group")
         };
         let save = if self.pending.is_some() {
-            "保存中"
+            tr("保存中", "Saving…")
         } else if draft.stale {
-            "另存为新组"
+            tr("另存为新组", "Save as new group")
         } else {
-            "保存"
+            tr("保存", "Save")
         };
         let head = row![
             icon("SquareTerminal", 17, BLUE),
             text(name).size(14).color(INK),
-            text_input("名称", &draft.name)
+            text_input(tr("名称", "Name"), &draft.name)
+                .width(Length::FillPortion(2))
                 .style(input_style)
                 .size(14)
                 .padding(6)
                 .on_input(Msg::Name),
-            text_input("执行目录（可选）", &draft.dir)
-                .style(input_style)
-                .size(14)
-                .padding(6)
-                .on_input(Msg::Dir),
-            action("FolderOpen", "文件面板目录", Msg::UsePath)
-                .on_press_maybe(self.path.starts_with('/').then_some(Msg::UsePath)),
+            text_input(
+                tr("执行目录（可选）", "Working directory (optional)"),
+                &draft.dir
+            )
+            .width(Length::FillPortion(if english() { 3 } else { 2 }))
+            .style(input_style)
+            .size(14)
+            .padding(6)
+            .on_input(Msg::Dir),
+            action(
+                "FolderOpen",
+                tr("文件面板目录", "Use Files path"),
+                Msg::UsePath
+            )
+            .on_press_maybe(self.path.starts_with('/').then_some(Msg::UsePath)),
         ]
         .align_y(Alignment::Center)
         .spacing(7);
         let status = if draft.stale {
-            "命令组已在其他标签修改".to_owned()
+            tr("命令组已在其他标签修改", "Group changed in another tab").to_owned()
         } else {
-            format!("{} 行", draft.script.line_count())
+            line_count(draft.script.line_count())
         };
         let foot = row![
             text(status)
                 .size(12)
                 .color(if draft.stale { color!(0xbc413c) } else { DIM }),
             space::horizontal(),
-            action("", "取消", Msg::Cancel),
+            action("", tr("取消", "Cancel"), Msg::Cancel),
             action("Save", save, Msg::Save)
                 .on_press_maybe(self.pending.is_none().then_some(Msg::Save))
         ]
@@ -603,7 +635,7 @@ impl Commands {
                 .size(14)
                 .height(Fill)
                 .padding(8)
-                .placeholder("每行一条命令")
+                .placeholder(tr("每行一条命令", "One command per line"))
                 .on_action(Msg::Script),
             foot
         ]
@@ -625,8 +657,8 @@ impl Commands {
         }
         let mut tabs = row![].spacing(2).align_y(Alignment::Center);
         for (grouped, glyph, name) in [
-            (false, "History", "历史命令"),
-            (true, "Layers", "保存的命令组"),
+            (false, "History", tr("历史命令", "History")),
+            (true, "Layers", tr("保存的命令组", "Saved groups")),
         ] {
             let active = grouped == self.grouped;
             let ink = if active { BLUE } else { color!(0x536882) };
@@ -662,9 +694,9 @@ impl Commands {
             ..container::background(color!(0xedf2f8))
         });
         let hint = if self.grouped {
-            "名称、目录或命令"
+            tr("名称、目录或命令", "Name, directory or command")
         } else {
-            "搜索历史命令"
+            tr("搜索历史命令", "Search history")
         };
         let filter_field = filter_input(text_input(hint, &self.query).on_input(Msg::Filter));
         let mut bar = row![
@@ -675,11 +707,11 @@ impl Commands {
         .align_y(Alignment::Center);
         if !self.grouped {
             bar = bar.push(
-                action("Trash2", "清空", Msg::Clear(false))
+                action("Trash2", tr("清空", "Clear"), Msg::Clear(false))
                     .on_press_maybe((!self.history.is_empty()).then_some(Msg::Clear(false))),
             );
         }
-        bar = bar.push(action("Plus", "新建命令组", Msg::New));
+        bar = bar.push(action("Plus", tr("新建命令组", "New group"), Msg::New));
         let filter = self.query.trim().to_lowercase();
         let mut list = column![].width(Fill);
         let mut count = 0;
@@ -694,7 +726,7 @@ impl Commands {
                 }
                 count += 1;
                 let dir = if g.dir.is_empty() {
-                    "终端当前目录"
+                    tr("终端当前目录", "Current shell directory")
                 } else {
                     &g.dir
                 };
@@ -729,7 +761,7 @@ impl Commands {
                     )
                     .width(Length::FillPortion(3))
                     .clip(true),
-                    text(format!("{} 行", g.commands.split('\n').count()))
+                    text(line_count(g.commands.split('\n').count()))
                         .size(12)
                         .color(DIM)
                 ]
@@ -742,9 +774,9 @@ impl Commands {
                         .clip(true)
                         .style(plain)
                         .on_press(Msg::Edit(i)),
-                    action("Pencil", "编辑", Msg::Edit(i)),
-                    action("Trash2", "删除", Msg::Remove(i)),
-                    action("Play", "执行", Msg::Run(i)),
+                    action("Pencil", tr("编辑", "Edit"), Msg::Edit(i)),
+                    action("Trash2", tr("删除", "Delete"), Msg::Remove(i)),
+                    action("Play", tr("执行", "Run"), Msg::Run(i)),
                 ]
                 .align_y(Alignment::Center)
                 .spacing(6)
@@ -773,9 +805,9 @@ impl Commands {
                         .clip(true)
                         .style(plain)
                         .on_press(Msg::Fill(i)),
-                    action("CornerDownLeft", "填入", Msg::Fill(i)),
-                    action("Save", "保存为组", Msg::SaveHistory(i)),
-                    action("Play", "执行", Msg::Run(i)),
+                    action("CornerDownLeft", tr("填入", "Insert"), Msg::Fill(i)),
+                    action("Save", tr("保存为组", "Save as group"), Msg::SaveHistory(i)),
+                    action("Play", tr("执行", "Run"), Msg::Run(i)),
                 ]
                 .align_y(Alignment::Center)
                 .spacing(6)
@@ -785,11 +817,11 @@ impl Commands {
         }
         let rows: Element<'_, Msg> = if count == 0 {
             let empty = if !filter.is_empty() {
-                "没有匹配的命令"
+                tr("没有匹配的命令", "No matching commands")
             } else if self.grouped {
-                "暂无命令组"
+                tr("暂无命令组", "No saved groups")
             } else {
-                "暂无历史命令"
+                tr("暂无历史命令", "No command history")
             };
             container(
                 row![
@@ -815,14 +847,17 @@ impl Commands {
     pub fn history(&self) -> Element<'_, Msg> {
         let head = row![
             icon("History", 16, BLUE),
-            text("历史命令").size(14).color(INK).font(Font {
-                weight: font::Weight::Semibold,
-                ..super::ui_font()
-            }),
+            text(tr("历史命令", "History"))
+                .size(14)
+                .color(INK)
+                .font(Font {
+                    weight: font::Weight::Semibold,
+                    ..super::ui_font()
+                }),
             space::horizontal(),
-            action("Trash2", "清空", Msg::Clear(true))
+            action("Trash2", tr("清空", "Clear"), Msg::Clear(true))
                 .on_press_maybe((!self.history.is_empty()).then_some(Msg::Clear(true))),
-            action("ChevronDown", "收起", Msg::Hide)
+            action("ChevronDown", tr("收起", "Collapse"), Msg::Hide)
         ]
         .align_y(Alignment::Center)
         .spacing(7);
@@ -868,7 +903,7 @@ impl Commands {
                     });
                 list = list.push(item);
             }
-            let quick = text_input("搜索历史命令", &self.quick)
+            let quick = text_input(tr("搜索历史命令", "Search history"), &self.quick)
                 .id("history-search")
                 .on_input(Msg::QuickFilter)
                 .on_submit_maybe(selected.map(Msg::Fill));
@@ -877,9 +912,9 @@ impl Commands {
                 list = list.push(
                     container(
                         text(if self.quick.is_empty() {
-                            "暂无历史命令"
+                            tr("暂无历史命令", "No command history")
                         } else {
-                            "没有匹配的命令"
+                            tr("没有匹配的命令", "No matching commands")
                         })
                         .color(DIM)
                         .size(13),
@@ -915,6 +950,19 @@ mod tests {
             }),
         );
         cmd
+    }
+
+    #[test]
+    fn language_switch_keeps_command_names_and_shell_input() {
+        let cmd = configured();
+        let payload = shell_line(&cmd.groups[0]);
+        crate::i18n::Language::English.activate();
+        assert_eq!(line_count(1), "1 line");
+        assert_eq!(line_count(4), "4 lines");
+        assert_eq!(cmd.groups[0].name, "列目录");
+        assert_eq!(shell_line(&cmd.groups[0]), payload);
+        crate::i18n::Language::Chinese.activate();
+        assert_eq!(line_count(4), "4 行");
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod view;
 use crate::{
     connection::{Emit, Storage},
     hub::Hub,
+    i18n::{Language, english, tr},
     store::Profile,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -187,11 +188,13 @@ impl Session {
             light: String::new(),
         }
     }
-    fn status(&self) -> &'static str {
-        match self.phase {
-            Phase::Connecting => "连接中",
-            Phase::Ready => "已连接",
-            Phase::Closed => "已断开",
+}
+impl Phase {
+    fn label(self) -> &'static str {
+        match self {
+            Phase::Connecting => tr("连接中", "Connecting"),
+            Phase::Ready => tr("已连接", "Connected"),
+            Phase::Closed => tr("已断开", "Disconnected"),
         }
     }
 }
@@ -211,6 +214,7 @@ struct Login {
 }
 #[derive(Default)]
 struct Settings {
+    language: Language,
     font: String,
     scrollback: String,
     interval: String,
@@ -299,6 +303,7 @@ enum Msg {
     Prefs,
     Field(Field, String),
     Switch(Toggle, bool),
+    SetLanguage(Language),
     Browse(&'static str),
     Cancel,
     Submit,
@@ -576,23 +581,23 @@ impl App {
                 continue;
             }
             if s.files.dirty() {
-                reasons.push("文件有未保存的修改".to_owned());
+                reasons.push(tr("文件有未保存的修改", "Unsaved file changes").to_owned());
             }
             if s.monitor.dirty() {
-                reasons.push("进程备注尚未保存".to_owned());
+                reasons.push(tr("进程备注尚未保存", "Unsaved process notes").to_owned());
             }
             if self.plugins.dirty(id) {
-                reasons.push("插件有未保存的修改".into())
+                reasons.push(tr("插件有未保存的修改", "Unsaved plugin changes").into())
             }
             if s.commands.dirty() {
-                reasons.push("命令组有未保存的修改".to_owned());
+                reasons.push(tr("命令组有未保存的修改", "Unsaved command group").to_owned());
             }
             if s.phase == Phase::Ready {
                 if s.files.moving() {
-                    reasons.push("正在更改远程文件".into())
+                    reasons.push(tr("正在更改远程文件", "A remote file is being changed").into())
                 }
                 if s.term.alternate() {
-                    reasons.push("有前台程序正在运行".into())
+                    reasons.push(tr("有前台程序正在运行", "A foreground program is running").into())
                 }
                 if let Some(reason) = s.transfers.pending() {
                     reasons.push(reason)
@@ -600,14 +605,20 @@ impl App {
             }
         }
         if maybe_busy {
-            reasons.push("有前台程序可能仍在运行".into());
+            reasons.push(
+                tr(
+                    "有前台程序可能仍在运行",
+                    "A foreground program may still be running",
+                )
+                .into(),
+            );
         }
         reasons.sort();
         reasons.dedup();
         if reasons.is_empty() {
             self.finish_close(target)
         } else {
-            self.ask(Prompt::Disconnect(target, reasons.join("，")));
+            self.ask(Prompt::Disconnect(target, reasons.join(tr("，", ". "))));
         }
     }
     fn finish_close(&mut self, target: Close) {
@@ -615,7 +626,13 @@ impl App {
             Close::Tab(t) => self.close_tab(t),
             Close::All => {
                 if self.tx.send(json!({"op":"shutdown"})).is_err() {
-                    self.ask(Prompt::Flush("后台已停止，无法确认保存结果。".into()));
+                    self.ask(Prompt::Flush(
+                        tr(
+                            "后台已停止，无法确认保存结果。",
+                            "The backend stopped before confirming the save.",
+                        )
+                        .into(),
+                    ));
                 }
             }
         }
@@ -685,7 +702,11 @@ impl App {
         let p = Profile {
             host: host.to_owned(),
             user: l.user.trim().to_owned(),
-            port: l.port.trim().parse().map_err(|_| "端口应为 1 到 65535")?,
+            port: l
+                .port
+                .trim()
+                .parse()
+                .map_err(|_| tr("端口应为 1 到 65535", "Port must be between 1 and 65535"))?,
             name: l.name.trim().to_owned(),
             key_path: if l.use_key {
                 l.key_path.trim().to_owned()
@@ -695,7 +716,7 @@ impl App {
         };
         p.validate().map_err(|e| e.to_string())?;
         if l.use_key && p.key_path.is_empty() {
-            return Err("请选择私钥文件".into());
+            return Err(tr("请选择私钥文件", "Select a private key file").into());
         }
         Ok(p)
     }
@@ -731,7 +752,7 @@ impl App {
             }
             Prompt::Prefs => {
                 let f = &self.settings;
-                let mut data = json!({"keep":f.keep,"blink":f.blink});
+                let mut data = json!({"keep":f.keep,"blink":f.blink,"language":f.language.code()});
                 for (key, val, min, max) in [
                     ("font", &f.font, 11, 26),
                     ("scrollback", &f.scrollback, 100, 10000),
@@ -745,12 +766,16 @@ impl App {
                         .ok()
                         .filter(|n| (min..=max).contains(n))
                     else {
-                        self.error = format!("请输入 {min} 到 {max} 之间的整数");
+                        self.error = crate::trf!(
+                            "请输入 {min} 到 {max} 之间的整数",
+                            "Enter a whole number from {min} to {max}"
+                        );
                         self.prompt = Some(Prompt::Prefs);
                         return;
                     };
                     data[key] = json!(n);
                 }
+                f.language.activate();
                 self.merge_options(&data, None);
             }
             Prompt::Remove(profile) => self.send(0, json!({"op":"remove","profile":profile})),
@@ -883,16 +908,16 @@ impl App {
             return;
         }
         if !Self::valid_line(line) {
-            return self.notify("仅支持单行命令");
+            return self.notify(tr("仅支持单行命令", "Enter a single-line command"));
         }
         let Some(s) = self.sessions.get_mut(&id) else {
             return;
         };
         if s.phase != Phase::Ready {
-            return self.notify("会话未连接");
+            return self.notify(tr("会话未连接", "Not connected"));
         }
         if s.term.alternate() {
-            return self.notify("请先退出全屏程序");
+            return self.notify(tr("请先退出全屏程序", "Exit the full-screen program first"));
         }
         self.checking = None;
         s.term.submit();
@@ -983,6 +1008,7 @@ impl App {
         }
         match kind {
             "init" => {
+                Language::from_code(m["options"]["language"].as_str()).activate();
                 out.extend(self.plugins.receive(0, &m));
                 self.init = m;
                 for k in ["options", "commands", "groups", "notes"] {
@@ -1112,7 +1138,7 @@ impl App {
                     }
                     "metrics" | "lightMetrics" | "metricsError" => {
                         if kind == "lightMetrics" {
-                            s.light = format!("负载 {}    {} ms", m["load"], m["latency"]);
+                            s.light = format!("{}    {} ms", m["load"], m["latency"]);
                         }
                         if s.phase == Phase::Ready
                             && m["monitor"]
@@ -1335,6 +1361,7 @@ impl App {
                     | Msg::Cancel
                     | Msg::Submit
                     | Msg::Field(..)
+                    | Msg::SetLanguage(_)
                     | Msg::Browse(..)
                     | Msg::Switch(
                         Toggle::Key
@@ -1385,7 +1412,10 @@ impl App {
                         || s.commands.dirty()
                         || self.plugins.dirty(sid)
                     {
-                        self.notify("请先处理未保存的修改");
+                        self.notify(tr(
+                            "请先处理未保存的修改",
+                            "Save or discard your changes first",
+                        ));
                     } else {
                         let p = s.profile.clone();
                         self.sessions.remove(&sid);
@@ -1433,6 +1463,7 @@ impl App {
             Msg::Prefs => {
                 let o = &self.init["options"];
                 self.settings = Settings {
+                    language: Language::from_code(o["language"].as_str()),
                     font: number(o, "font", 15, 11, 26).to_string(),
                     scrollback: number(o, "scrollback", 3000, 100, 10000).to_string(),
                     interval: number(o, "interval", 2, 1, 30).to_string(),
@@ -1443,6 +1474,7 @@ impl App {
                 };
                 self.ask(Prompt::Prefs);
             }
+            Msg::SetLanguage(language) => self.settings.language = language,
             Msg::Browse(op) => self.send(0, json!({"op":op})),
             Msg::Panel(p) => self.toggle_panel(p),
             Msg::HidePanel => {

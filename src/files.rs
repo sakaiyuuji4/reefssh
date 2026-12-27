@@ -1,4 +1,5 @@
 //! One SFTP worker per connection. All paths sent over SFTP use POSIX separators.
+use crate::i18n::tr;
 use anyhow::{Context, Result, bail, ensure};
 use russh_sftp::{
     client::{SftpSession, error::Error as SftpError, fs::File as RemoteFile},
@@ -22,7 +23,9 @@ const MAX_TEXT: usize = 2 * 1024 * 1024;
 const BOM: &str = "\u{feff}";
 
 fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str> {
-    v[name].as_str().with_context(|| format!("缺少字段 {name}"))
+    v[name]
+        .as_str()
+        .with_context(|| crate::trf!("缺少字段 {name}", "Missing field {name}"))
 }
 
 fn valid_name(name: &str) -> bool {
@@ -30,7 +33,10 @@ fn valid_name(name: &str) -> bool {
 }
 
 pub(crate) fn child(dir: &str, name: &str) -> Result<String> {
-    ensure!(dir.starts_with('/') && valid_name(name), "无效的文件名");
+    ensure!(
+        dir.starts_with('/') && valid_name(name),
+        tr("无效的文件名", "Invalid file name")
+    );
     Ok(format!("{}/{name}", dir.trim_end_matches('/')))
 }
 
@@ -133,14 +139,27 @@ fn version(path: &str, bytes: &[u8]) -> String {
 }
 
 fn as_text(bytes: &[u8]) -> Result<&str> {
-    ensure!(bytes.len() <= MAX_TEXT, "文件大于 2 MiB，请使用下载功能");
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| anyhow::anyhow!("文件不是 UTF-8 文本，请使用下载功能"))?;
+    ensure!(
+        bytes.len() <= MAX_TEXT,
+        tr(
+            "文件大于 2 MiB，请使用下载功能",
+            "This file exceeds 2 MiB. Download it to continue."
+        )
+    );
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        anyhow::anyhow!(tr(
+            "文件不是 UTF-8 文本，请使用下载功能",
+            "This file is not UTF-8 text. Download it to continue."
+        ))
+    })?;
     ensure!(
         !text
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t' | '\u{c}')),
-        "二进制文件请使用下载功能"
+        tr(
+            "二进制文件请使用下载功能",
+            "Download binary files to open them."
+        )
     );
     Ok(text)
 }
@@ -190,7 +209,7 @@ const TREE_BYTES: usize = 256 * 1024;
 async fn tree(sftp: &SftpSession, path: &str) -> Result<(Vec<String>, bool)> {
     ensure!(
         path.starts_with('/') && path.len() <= MAX_PATH_BYTES,
-        "目录路径无效"
+        tr("目录路径无效", "Invalid directory path")
     );
     let mut names = Vec::new();
     let mut bytes = 0;
@@ -219,10 +238,16 @@ async fn tree(sftp: &SftpSession, path: &str) -> Result<(Vec<String>, bool)> {
 }
 
 async fn list(sftp: &SftpSession, dir: &str, emit: &impl Fn(Value)) -> Result<String> {
-    let path = sftp.canonicalize(dir).await.context("找不到该目录")?;
+    let path = sftp
+        .canonicalize(dir)
+        .await
+        .context(tr("找不到该目录", "Directory not found"))?;
     ensure!(
         path.starts_with('/') && path.len() <= MAX_PATH_BYTES,
-        "服务器未返回有效的绝对目录路径"
+        tr(
+            "服务器未返回有效的绝对目录路径",
+            "The server did not return a valid absolute directory path."
+        )
     );
     let mut entries = Vec::with_capacity(BATCH_ROWS);
     let mut bytes = 0;
@@ -265,7 +290,7 @@ async fn list(sftp: &SftpSession, dir: &str, emit: &impl Fn(Value)) -> Result<St
             true
         })
         .await
-        .context("无法读取目录")?;
+        .context(tr("无法读取目录", "Could not read the directory."))?;
     send(&mut entries, true, !complete || omitted);
     Ok(path)
 }
@@ -282,7 +307,7 @@ struct UnconfirmedSave;
 
 impl std::fmt::Display for UnconfirmedSave {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("保存结果未知，请先复制草稿，再重新打开核对远程文件")
+        f.write_str(tr("保存结果未知，请先复制草稿，再重新打开核对远程文件", "Save not confirmed. Copy your draft, then reopen the remote file and check its contents."))
     }
 }
 
@@ -290,15 +315,20 @@ async fn write_text(file: &mut RemoteFile, bytes: &[u8], truncate: bool) -> Resu
     file.seek(SeekFrom::Start(0)).await?;
     let mut pending = bytes;
     while !pending.is_empty() {
-        let written = timeout(SAVE_IDLE, file.write(pending))
-            .await
-            .context("等待写入确认超时")??;
-        ensure!(written != 0, "写入没有进展");
+        let written = timeout(SAVE_IDLE, file.write(pending)).await.context(tr(
+            "等待写入确认超时",
+            "Timed out waiting for write confirmation.",
+        ))??;
+        ensure!(
+            written != 0,
+            tr("写入没有进展", "The server wrote no data.")
+        );
         pending = &pending[written..];
     }
-    timeout(SAVE_IDLE, file.flush())
-        .await
-        .context("等待写入确认超时")??;
+    timeout(SAVE_IDLE, file.flush()).await.context(tr(
+        "等待写入确认超时",
+        "Timed out waiting for write confirmation.",
+    ))??;
     if truncate {
         let attrs = FileAttributes {
             size: Some(bytes.len() as u64),
@@ -306,33 +336,57 @@ async fn write_text(file: &mut RemoteFile, bytes: &[u8], truncate: bool) -> Resu
         };
         timeout(SAVE_IDLE, file.set_metadata(attrs))
             .await
-            .context("等待文件长度确认超时")??;
+            .context(tr(
+                "等待文件长度确认超时",
+                "Timed out waiting for file size confirmation.",
+            ))??;
         timeout(SAVE_IDLE, file.sync_all())
             .await
-            .context("等待文件同步超时")??;
+            .context(tr("等待文件同步超时", "Timed out syncing the file."))??;
     }
     Ok(())
 }
 
 async fn save(sftp: &SftpSession, path: &str, text: &str, token: &str) -> Result<String> {
-    ensure!(text.len() <= MAX_TEXT, "内容超过 2 MiB，无法在此保存");
-    let real = sftp.canonicalize(path).await.context("文件已移动或删除")?;
+    ensure!(
+        text.len() <= MAX_TEXT,
+        tr(
+            "内容超过 2 MiB，无法在此保存",
+            "Content over 2 MiB cannot be saved in the editor."
+        )
+    );
+    let real = sftp
+        .canonicalize(path)
+        .await
+        .context(tr("文件已移动或删除", "The file was moved or deleted."))?;
     ensure!(
         sftp.metadata(real.as_str()).await?.file_type().is_file(),
-        "只能编辑普通文件"
+        tr("只能编辑普通文件", "Only regular files can be edited.")
     );
     // Recheck the exact handle that will be updated, without O_TRUNC. This
     // preserves ownership, permissions, hard links and symbolic links.
     let mut file = sftp
         .open_with_flags(real.as_str(), OpenFlags::READ | OpenFlags::WRITE)
         .await
-        .context("无法打开文件，请检查写权限")?;
+        .context(tr(
+            "无法打开文件，请检查写权限",
+            "Could not open the file. Check your write permissions.",
+        ))?;
     let attrs = file.metadata().await?;
-    ensure!(attrs.file_type().is_file(), "目标已不再是普通文件");
+    ensure!(
+        attrs.file_type().is_file(),
+        tr(
+            "目标已不再是普通文件",
+            "The destination is no longer a regular file."
+        )
+    );
     let original = read_text(&mut file).await?;
     ensure!(
         version(&real, &original) == token && attrs.size == Some(original.len() as u64),
-        "远程文件已改变，未覆盖。请先复制编辑内容，重新打开文件后再合并"
+        tr(
+            "远程文件已改变，未覆盖。请先复制编辑内容，重新打开文件后再合并",
+            "The remote file changed and was not overwritten. Copy your edits, then reopen the file and merge your changes."
+        )
     );
     let data = edited_bytes(&original, text)?;
     // An absent acknowledgement can mean the write succeeded. Never replay
@@ -341,30 +395,44 @@ async fn save(sftp: &SftpSession, path: &str, text: &str, token: &str) -> Result
         if data != original {
             write_text(&mut file, &data, data.len() < original.len()).await?;
         }
-        timeout(SAVE_IDLE, file.close())
-            .await
-            .context("等待文件关闭确认超时")??;
+        timeout(SAVE_IDLE, file.close()).await.context(tr(
+            "等待文件关闭确认超时",
+            "Timed out waiting for the server to close the file.",
+        ))??;
 
         // An open handle can survive rename/unlink. Verify the user's path
         // again, including the destination of any symlink in the path.
         ensure!(
             sftp.canonicalize(path).await? == real,
-            "保存冲突，原路径已指向其他文件"
+            tr(
+                "保存冲突，原路径已指向其他文件",
+                "Save conflict. The original path now points to a different file."
+            )
         );
-        let mut current = sftp.open(path).await.context("无法重新打开原路径")?;
+        let mut current = sftp.open(path).await.context(tr(
+            "无法重新打开原路径",
+            "Could not reopen the original path.",
+        ))?;
         let attrs = current.metadata().await?;
         ensure!(
             attrs.file_type().is_file()
                 && attrs.size == Some(data.len() as u64)
                 && read_text(&mut current).await? == data,
-            "保存冲突，原路径下的内容已改变"
+            tr(
+                "保存冲突，原路径下的内容已改变",
+                "Save conflict. The contents at the original path changed."
+            )
         );
-        timeout(SAVE_IDLE, current.close())
-            .await
-            .context("等待校验文件关闭超时")??;
+        timeout(SAVE_IDLE, current.close()).await.context(tr(
+            "等待校验文件关闭超时",
+            "Timed out closing the file after verification.",
+        ))??;
         ensure!(
             sftp.canonicalize(path).await? == real,
-            "保存冲突，校验期间原路径发生变化"
+            tr(
+                "保存冲突，校验期间原路径发生变化",
+                "Save conflict. The original path changed during verification."
+            )
         );
         Ok(())
     }
@@ -407,42 +475,130 @@ pub(crate) fn remote_path(path: &str) -> bool {
 }
 
 fn move_destination(path: &str, target: &str) -> Result<String> {
-    ensure!(path != "/", "不能移动根目录");
-    ensure!(remote_path(path), "源路径必须是规范的绝对路径");
+    ensure!(
+        path != "/",
+        tr("不能移动根目录", "Cannot move the root directory.")
+    );
+    ensure!(
+        remote_path(path),
+        tr(
+            "源路径必须是规范的绝对路径",
+            "Use a normalized absolute source path."
+        )
+    );
     ensure!(
         target == "/" || remote_path(target),
-        "目标目录必须是规范的绝对路径"
+        tr(
+            "目标目录必须是规范的绝对路径",
+            "Use a normalized absolute destination path."
+        )
     );
-    ensure!(target != parent(path), "源项目已在同一目录中");
+    ensure!(
+        target != parent(path),
+        tr(
+            "源项目已在同一目录中",
+            "This item is already in that directory."
+        )
+    );
     ensure!(
         target != path
             && !target
                 .strip_prefix(path)
                 .is_some_and(|suffix| suffix.starts_with('/')),
-        "不能移动到自身或其子目录"
+        tr(
+            "不能移动到自身或其子目录",
+            "Cannot move a folder into itself or a subfolder."
+        )
     );
-    let name = path.rsplit('/').next().context("无效的源文件名")?;
+    let name = path
+        .rsplit('/')
+        .next()
+        .context(tr("无效的源文件名", "Invalid source file name"))?;
     let destination = child(target, name)?;
-    ensure!(destination.len() <= MAX_PATH_BYTES, "移动后的路径过长");
+    ensure!(
+        destination.len() <= MAX_PATH_BYTES,
+        tr("移动后的路径过长", "The destination path is too long.")
+    );
     Ok(destination)
 }
 
 fn rename_destination(path: &str, name: &str) -> Result<String> {
-    ensure!(path != "/", "不能重命名根目录");
-    ensure!(remote_path(path), "源路径必须是规范的绝对路径");
-    ensure!(valid_name(name), "新名称必须是单个有效的文件名");
+    ensure!(
+        path != "/",
+        tr("不能重命名根目录", "Cannot rename the root directory.")
+    );
+    ensure!(
+        remote_path(path),
+        tr(
+            "源路径必须是规范的绝对路径",
+            "Use a normalized absolute source path."
+        )
+    );
+    ensure!(
+        valid_name(name),
+        tr("新名称必须是单个有效的文件名", "Enter one valid file name.")
+    );
     let destination = child(parent(path), name)?;
-    ensure!(destination != path, "新名称不能与原名称相同");
-    ensure!(destination.len() <= MAX_PATH_BYTES, "重命名后的路径过长");
+    ensure!(
+        destination != path,
+        tr("新名称不能与原名称相同", "Enter a different name.")
+    );
+    ensure!(
+        destination.len() <= MAX_PATH_BYTES,
+        tr("重命名后的路径过长", "The new path is too long.")
+    );
     Ok(destination)
 }
 
+#[derive(Debug, Clone, Copy)]
+enum FileAction {
+    Move,
+    CheckDirectory,
+    CheckConflict,
+    CreateDirectory,
+    CreateFile,
+    VerifyCreated,
+    Rename,
+    CheckSource,
+    VerifyDestination,
+    VerifySource,
+    CheckPreview,
+    OpenPreview,
+    ClosePreview,
+    ReadPreview,
+}
+
+impl std::fmt::Display for FileAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Move => tr("移动", "Move"),
+            Self::CheckDirectory => tr("检查目录", "Directory check"),
+            Self::CheckConflict => tr("检查目标冲突", "Destination check"),
+            Self::CreateDirectory => tr("新建文件夹", "Folder creation"),
+            Self::CreateFile => tr("新建文件", "File creation"),
+            Self::VerifyCreated => tr("核对新建项目", "New item verification"),
+            Self::Rename => tr("重命名", "Rename"),
+            Self::CheckSource => tr("检查源项目", "Source check"),
+            Self::VerifyDestination => tr("核对目标项目", "Destination verification"),
+            Self::VerifySource => tr("核对源路径", "Source path verification"),
+            Self::CheckPreview => tr("检查预览文件", "Preview file check"),
+            Self::OpenPreview => tr("打开预览文件", "Opening preview"),
+            Self::ClosePreview => tr("关闭预览文件", "Closing preview"),
+            Self::ReadPreview => tr("读取预览文件", "Reading preview"),
+        })
+    }
+}
+
 #[derive(Debug)]
-struct UnconfirmedMutation(&'static str);
+struct UnconfirmedMutation(FileAction);
 
 impl std::fmt::Display for UnconfirmedMutation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}结果未知，请先刷新相关目录核对，勿重复操作", self.0)
+        f.write_str(&crate::trf!(
+            "{}结果未知，请先刷新相关目录核对，勿重复操作",
+            "{} not confirmed. Refresh and check the affected folders before trying again.",
+            self.0
+        ))
     }
 }
 
@@ -454,13 +610,25 @@ async fn file_request<T>(
         .unwrap_or(Err(SftpError::Timeout))
 }
 
-fn file_error(action: &str, error: SftpError) -> anyhow::Error {
+fn file_error(action: FileAction, error: SftpError) -> anyhow::Error {
     let reason = match &error {
-        SftpError::Timeout => "等待服务器确认超时",
+        SftpError::Timeout => tr(
+            "等待服务器确认超时",
+            "Timed out waiting for server confirmation.",
+        ),
         SftpError::Status(status) => match status.status_code {
-            StatusCode::PermissionDenied => "权限不足，请检查相关目录的访问与写入权限",
-            StatusCode::NoSuchFile => "文件或目录不存在，请刷新后重试",
-            StatusCode::OpUnsupported => "服务器不支持此操作",
+            StatusCode::PermissionDenied => tr(
+                "权限不足，请检查相关目录的访问与写入权限",
+                "Permission denied. Check access and write permissions for the affected directories.",
+            ),
+            StatusCode::NoSuchFile => tr(
+                "文件或目录不存在，请刷新后重试",
+                "File or directory not found. Refresh and try again.",
+            ),
+            StatusCode::OpUnsupported => tr(
+                "服务器不支持此操作",
+                "The server does not support this operation.",
+            ),
             StatusCode::Failure => {
                 let detail = status.error_message.to_ascii_lowercase();
                 if [
@@ -473,24 +641,42 @@ fn file_error(action: &str, error: SftpError) -> anyhow::Error {
                 .iter()
                 .any(|s| detail.contains(s))
                 {
-                    "服务器不支持跨文件系统移动，请选择同一文件系统内的目录"
+                    tr(
+                        "服务器不支持跨文件系统移动，请选择同一文件系统内的目录",
+                        "The server cannot move items across file systems. Choose a directory on the same file system.",
+                    )
                 } else if detail.contains("file exists") || detail.contains("already exists") {
-                    "目标目录已有同名项目，不会覆盖"
-                } else if action == "移动" {
-                    "请检查目录权限、同名冲突或是否跨文件系统"
+                    tr(
+                        "目标目录已有同名项目，不会覆盖",
+                        "A file or folder with this name already exists. Nothing was overwritten.",
+                    )
+                } else if matches!(action, FileAction::Move) {
+                    tr(
+                        "请检查目录权限、同名冲突或是否跨文件系统",
+                        "Check directory permissions, name conflicts and file system boundaries.",
+                    )
                 } else {
-                    "请检查目录权限、名称和同名冲突"
+                    tr(
+                        "请检查目录权限、名称和同名冲突",
+                        "Check directory permissions and look for an invalid or duplicate name.",
+                    )
                 }
             }
-            _ => "服务器未能完成请求",
+            _ => tr(
+                "服务器未能完成请求",
+                "The server could not complete the request.",
+            ),
         },
-        _ => "请检查 SFTP 连接",
+        _ => tr("请检查 SFTP 连接", "Check your SFTP connection."),
     };
-    anyhow::Error::new(error).context(format!("{action}失败，{reason}"))
+    anyhow::Error::new(error).context(crate::trf!(
+        "{action}失败，{reason}",
+        "{action} failed. {reason}"
+    ))
 }
 
 async fn mutate<T>(
-    action: &'static str,
+    action: FileAction,
     request: impl Future<Output = Result<T, SftpError>>,
 ) -> Result<T> {
     file_request(request).await.map_err(|err| {
@@ -504,34 +690,52 @@ async fn mutate<T>(
 async fn require_directory(sftp: &SftpSession, dir: &str) -> Result<()> {
     let real = file_request(sftp.canonicalize(dir))
         .await
-        .map_err(|e| file_error("检查目录", e))?;
+        .map_err(|e| file_error(FileAction::CheckDirectory, e))?;
     ensure!(
         real == dir,
-        "目录路径经过符号链接或已改变，请打开真实目录后重试"
+        tr(
+            "目录路径经过符号链接或已改变，请打开真实目录后重试",
+            "The directory path contains a symlink or has changed. Open the actual directory and try again."
+        )
     );
     let folder = file_request(sftp.symlink_metadata(dir))
         .await
-        .map_err(|e| file_error("检查目录", e))?;
-    ensure!(folder.file_type().is_dir(), "所选位置必须是文件夹");
+        .map_err(|e| file_error(FileAction::CheckDirectory, e))?;
+    ensure!(
+        folder.file_type().is_dir(),
+        tr(
+            "所选位置必须是文件夹",
+            "Select a folder as the destination."
+        )
+    );
     Ok(())
 }
 
 async fn require_absent(sftp: &SftpSession, destination: &str) -> Result<()> {
     match file_request(sftp.symlink_metadata(destination)).await {
-        Ok(_) => bail!("目标目录已有同名项目，不会覆盖"),
+        Ok(_) => bail!(tr(
+            "目标目录已有同名项目，不会覆盖",
+            "A file or folder with this name already exists. Nothing was overwritten."
+        )),
         Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(()),
-        Err(e) => Err(file_error("检查目标冲突", e)),
+        Err(e) => Err(file_error(FileAction::CheckConflict, e)),
     }
 }
 
 async fn create_remote(sftp: &SftpSession, path: &str, directory: bool) -> Result<()> {
-    ensure!(remote_path(path), "新建项目必须使用规范的绝对路径");
+    ensure!(
+        remote_path(path),
+        tr(
+            "新建项目必须使用规范的绝对路径",
+            "Use a normalized absolute path for the new item."
+        )
+    );
     require_directory(sftp, parent(path)).await?;
     require_absent(sftp, path).await?;
     let action = if directory {
-        "新建文件夹"
+        FileAction::CreateDirectory
     } else {
-        "新建文件"
+        FileAction::CreateFile
     };
     if directory {
         mutate(action, sftp.create_dir(path)).await?;
@@ -547,13 +751,18 @@ async fn create_remote(sftp: &SftpSession, path: &str, directory: bool) -> Resul
         .await?;
         timeout(SAVE_IDLE, file.close())
             .await
-            .context("等待关闭文件超时")
-            .and_then(|r| r.context("服务器未确认关闭新文件"))
+            .context(tr("等待关闭文件超时", "Timed out closing the file."))
+            .and_then(|r| {
+                r.context(tr(
+                    "服务器未确认关闭新文件",
+                    "The server did not confirm closing the new file.",
+                ))
+            })
             .context(UnconfirmedMutation(action))?;
     }
     let attrs = file_request(sftp.symlink_metadata(path))
         .await
-        .map_err(|e| file_error("核对新建项目", e))
+        .map_err(|e| file_error(FileAction::VerifyCreated, e))
         .context(UnconfirmedMutation(action))?;
     let verified = if directory {
         attrs.file_type().is_dir()
@@ -561,7 +770,10 @@ async fn create_remote(sftp: &SftpSession, path: &str, directory: bool) -> Resul
         attrs.file_type().is_file() && attrs.size == Some(0)
     };
     if !verified {
-        return Err(anyhow::anyhow!("新建项目已变化").context(UnconfirmedMutation(action)));
+        return Err(
+            anyhow::anyhow!(tr("新建项目已变化", "The new item changed."))
+                .context(UnconfirmedMutation(action)),
+        );
     }
     Ok(())
 }
@@ -569,9 +781,9 @@ async fn create_remote(sftp: &SftpSession, path: &str, directory: bool) -> Resul
 async fn relocate(sftp: &SftpSession, path: &str, destination: &str) -> Result<()> {
     let target = parent(destination);
     let action = if target == parent(path) {
-        "重命名"
+        FileAction::Rename
     } else {
-        "移动"
+        FileAction::Move
     };
     // Canonicalize the containing directories only. LSTAT and RENAME operate
     // on the link itself, including a dangling link, never its referent.
@@ -581,9 +793,15 @@ async fn relocate(sftp: &SftpSession, path: &str, destination: &str) -> Result<(
     }
     let source = file_request(sftp.symlink_metadata(path))
         .await
-        .map_err(|e| file_error("检查源项目", e))?;
+        .map_err(|e| file_error(FileAction::CheckSource, e))?;
     let kind = source.file_type();
-    ensure!(!kind.is_other(), "只支持普通文件、目录或符号链接");
+    ensure!(
+        !kind.is_other(),
+        tr(
+            "只支持普通文件、目录或符号链接",
+            "Only regular files, directories and symbolic links are supported."
+        )
+    );
     require_absent(sftp, destination).await?;
 
     // SFTP v3 RENAME rejects existing names. Never use the overwriting
@@ -592,14 +810,23 @@ async fn relocate(sftp: &SftpSession, path: &str, destination: &str) -> Result<(
     let verify: Result<()> = async {
         let moved = file_request(sftp.symlink_metadata(destination))
             .await
-            .map_err(|e| file_error("核对目标项目", e))?;
-        ensure!(moved.file_type() == kind, "目标项目类型已变化");
+            .map_err(|e| file_error(FileAction::VerifyDestination, e))?;
+        ensure!(
+            moved.file_type() == kind,
+            tr(
+                "目标项目类型已变化",
+                "The item type at the destination changed."
+            )
+        );
         match file_request(sftp.symlink_metadata(path)).await {
             Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
                 Ok(())
             }
-            Err(e) => Err(file_error("核对源路径", e)),
-            Ok(_) => bail!("源路径仍存在项目"),
+            Err(e) => Err(file_error(FileAction::VerifySource, e)),
+            Ok(_) => bail!(tr(
+                "源路径仍存在项目",
+                "An item still exists at the source path."
+            )),
         }
     }
     .await;
@@ -610,7 +837,10 @@ fn local_name(path: &Path) -> Result<&str> {
     path.file_name()
         .and_then(|name| name.to_str())
         .filter(|name| valid_name(name))
-        .context("请选择有效的 UTF-8 文件或文件夹名称")
+        .context(tr(
+            "请选择有效的 UTF-8 文件或文件夹名称",
+            "Choose a valid UTF-8 file or folder name.",
+        ))
 }
 
 fn local_link(attrs: &std::fs::Metadata) -> bool {
@@ -642,10 +872,16 @@ async fn create_download_dir(parent: &Path, name: &str) -> Result<PathBuf> {
         match builder.create(&target).await {
             Ok(()) => return Ok(target),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).context("无法创建本地文件夹"),
+            Err(e) => {
+                return Err(e)
+                    .context(tr("无法创建本地文件夹", "Could not create a local folder."));
+            }
         }
     }
-    bail!("下载目录下的同名文件夹过多")
+    bail!(tr(
+        "下载目录下的同名文件夹过多",
+        "Too many folders with this name in the download directory."
+    ))
 }
 
 impl Job {
@@ -654,12 +890,21 @@ impl Job {
             Self::Download { path, dir } => (dir, path),
             Self::Upload { path, dir } => (path, dir),
         };
-        let bytes = local.to_str().context("本地路径不是有效 UTF-8")?.len();
+        let bytes = local
+            .to_str()
+            .context(tr(
+                "本地路径不是有效 UTF-8",
+                "The local path is not valid UTF-8.",
+            ))?
+            .len();
         ensure!(
             local.is_absolute() && bytes <= MAX_PATH_BYTES,
-            "本地路径无效或过长"
+            tr("本地路径无效或过长", "Invalid or overly long local path.")
         );
-        ensure!(remote == "/" || remote_path(remote), "远程路径无效或过长");
+        ensure!(
+            remote == "/" || remote_path(remote),
+            tr("远程路径无效或过长", "Invalid or overly long remote path.")
+        );
         Ok(bytes + remote.len())
     }
 
@@ -669,20 +914,28 @@ impl Job {
         self.path_bytes()?;
         let dir = match self {
             Self::Download { path, dir } => {
-                ensure!(remote_path(path), "下载路径无效");
+                ensure!(
+                    remote_path(path),
+                    tr("下载路径无效", "Invalid download path")
+                );
                 dir.as_path()
             }
             Self::Upload { path, .. } => {
                 local_name(path)?;
-                path.parent().context("上传源路径无效")?
+                path.parent()
+                    .context(tr("上传源路径无效", "Invalid upload source path"))?
             }
         };
-        let attrs = fs::symlink_metadata(dir)
-            .await
-            .context("本地父目录已不可用")?;
+        let attrs = fs::symlink_metadata(dir).await.context(tr(
+            "本地父目录已不可用",
+            "The local parent directory is no longer available.",
+        ))?;
         ensure!(
             attrs.is_dir() && !local_link(&attrs) && fs::canonicalize(dir).await? == dir,
-            "本地父目录已改变，请核对后重新添加任务"
+            tr(
+                "本地父目录已改变，请核对后重新添加任务",
+                "The local parent directory changed. Check it and add the transfer again."
+            )
         );
         Ok(())
     }
@@ -704,15 +957,24 @@ impl Queue {
     fn check_size(&self, depth: usize, count: usize, bytes: usize) -> Result<()> {
         ensure!(
             depth <= MAX_DEPTH,
-            "文件夹层级超过 {MAX_DEPTH} 层，请分批传输"
+            crate::trf!(
+                "文件夹层级超过 {MAX_DEPTH} 层，请分批传输",
+                "The folder tree exceeds {MAX_DEPTH} levels. Transfer it in smaller batches."
+            )
         );
         ensure!(
             self.count.saturating_add(count) <= MAX_ENTRIES,
-            "单批传输不能超过 {MAX_ENTRIES} 项，请分批传输"
+            crate::trf!(
+                "单批传输不能超过 {MAX_ENTRIES} 项，请分批传输",
+                "The limit is {MAX_ENTRIES} items per batch. Split the transfer."
+            )
         );
         ensure!(
             self.pending_bytes.saturating_add(bytes) <= MAX_PENDING_BYTES,
-            "待处理路径过多，请分批传输"
+            tr(
+                "待处理路径过多，请分批传输",
+                "Too many pending paths. Split the transfer."
+            )
         );
         Ok(())
     }
@@ -735,7 +997,7 @@ impl Queue {
     pub fn apply_cursor(&mut self, remaining: usize, skipped: usize, folders: usize) -> Result<()> {
         ensure!(
             folders == self.folders && skipped >= self.skipped && remaining <= self.pending.len(),
-            "传输队列游标无效"
+            tr("传输队列游标无效", "Invalid transfer queue position")
         );
         self.pending.truncate(remaining);
         self.skipped = skipped;
@@ -754,16 +1016,19 @@ impl Queue {
                 && self.skipped <= self.count
                 && finished <= self.count
                 && self.pending.len() <= self.count,
-            "传输记录计数无效"
+            tr("传输记录计数无效", "Invalid transfer record count")
         );
         let download = match direction {
             "download" => true,
             "upload" => false,
-            _ => bail!("传输方向无效"),
+            _ => bail!(tr("传输方向无效", "Invalid transfer direction")),
         };
         if download {
             let selected = Path::new(&self.destination);
-            ensure!(selected.is_absolute(), "下载目录无效");
+            ensure!(
+                selected.is_absolute(),
+                tr("下载目录无效", "Invalid download directory")
+            );
             // Older manifests stored only the display path.
             if self.local_root.is_none() {
                 self.local_root = Some(std::fs::canonicalize(selected)?);
@@ -772,17 +1037,23 @@ impl Queue {
             ensure!(
                 self.local_root.is_none()
                     && (self.destination == "/" || remote_path(&self.destination)),
-                "上传目录无效"
+                tr("上传目录无效", "Invalid upload directory")
             );
         }
         let validate = |job: &Job| -> Result<usize> {
             let bytes = job.path_bytes()?;
             let local = match job {
                 Job::Download { path, dir } if download => {
-                    let root = self.local_root.as_ref().context("下载目录丢失")?;
+                    let root = self
+                        .local_root
+                        .as_ref()
+                        .context(tr("下载目录丢失", "Download directory missing"))?;
                     ensure!(
                         root.is_absolute() && dir.starts_with(root) && remote_path(path),
-                        "下载任务越出原目录"
+                        tr(
+                            "下载任务越出原目录",
+                            "The download would leave its original directory."
+                        )
                     );
                     dir
                 }
@@ -794,33 +1065,51 @@ impl Queue {
                             || dir
                                 .strip_prefix(self.destination.as_str())
                                 .is_some_and(|rest| rest.starts_with('/')),
-                        "上传任务越出目标目录"
+                        tr(
+                            "上传任务越出目标目录",
+                            "The upload would leave its destination directory."
+                        )
                     );
                     path
                 }
-                _ => bail!("传输项与批次方向不符"),
+                _ => bail!(tr(
+                    "传输项与批次方向不符",
+                    "A transfer item has the wrong direction for this batch."
+                )),
             };
             ensure!(
                 !local.components().any(|part| matches!(
                     part,
                     std::path::Component::ParentDir | std::path::Component::CurDir
                 )) && !local.to_string_lossy().contains('\0'),
-                "本地路径无效"
+                tr("本地路径无效", "Invalid local path")
             );
             Ok(bytes)
         };
         let mut bytes = 0;
         for (depth, job) in &self.pending {
-            ensure!(*depth <= MAX_DEPTH, "传输层级无效");
+            ensure!(
+                *depth <= MAX_DEPTH,
+                tr("传输层级无效", "Invalid transfer depth")
+            );
             bytes += validate(job)?;
-            ensure!(bytes <= MAX_PENDING_BYTES, "待处理路径过多");
+            ensure!(
+                bytes <= MAX_PENDING_BYTES,
+                tr("待处理路径过多", "Too many pending paths")
+            );
         }
         let mut known = self.folders + self.skipped + finished + self.pending.len();
         for job in active {
             validate(job)?;
             known += 1;
         }
-        ensure!(known == self.count, "传输记录与队列不一致");
+        ensure!(
+            known == self.count,
+            tr(
+                "传输记录与队列不一致",
+                "The transfer record does not match the queue."
+            )
+        );
         self.pending_bytes = bytes;
         Ok(())
     }
@@ -830,9 +1119,9 @@ impl Queue {
             Some(Job::Upload { path, .. }) => path.file_name().and_then(|p| p.to_str()),
             None => None,
         }
-        .unwrap_or("传输");
+        .unwrap_or(tr("传输", "Transfer"));
         if self.count > 1 {
-            format!("{first} 等 {} 项", self.count)
+            crate::trf!("{first} 等 {} 项", "{first} · {} items", self.count)
         } else {
             first.to_owned()
         }
@@ -862,7 +1151,7 @@ impl Queue {
         before_create: impl Fn() -> F,
     ) -> Result<Option<Job>> {
         while let Some((depth, job)) = self.pending.last().cloned() {
-            ensure!(!paused(), "已暂停");
+            ensure!(!paused(), tr("已暂停", "Paused"));
             job.path_bytes()?;
             self.check_size(depth, 0, 0)?;
             let mut children = Vec::new();
@@ -870,12 +1159,26 @@ impl Queue {
             let mut skipped = 0usize;
             match &job {
                 Job::Download { path, dir } => {
-                    ensure!(remote_path(path), "下载路径无效");
-                    ensure!(fs::canonicalize(dir).await? == *dir, "本地下载目录已改变");
+                    ensure!(
+                        remote_path(path),
+                        tr("下载路径无效", "Invalid download path")
+                    );
+                    ensure!(
+                        fs::canonicalize(dir).await? == *dir,
+                        tr(
+                            "本地下载目录已改变",
+                            "The local download directory changed."
+                        )
+                    );
                     let attrs = sftp
                         .symlink_metadata(path.as_str())
                         .await
-                        .with_context(|| format!("无法读取 {path} 的属性"))?;
+                        .with_context(|| {
+                            crate::trf!(
+                                "无法读取 {path} 的属性",
+                                "Could not read attributes for {path}"
+                            )
+                        })?;
                     // Require an explicit POSIX file type, including when
                     // the server omits mode bits from an LSTAT response.
                     let kind = attrs.permissions.unwrap_or_default() & 0o170000;
@@ -901,7 +1204,7 @@ impl Queue {
                             MAX_PENDING_BYTES,
                             |mut batch| {
                                 accepted = batch.try_for_each(|entry| -> Result<()> {
-                                    ensure!(!paused(), "已暂停");
+                                    ensure!(!paused(), tr("已暂停", "Paused"));
                                     let name = entry.file_name();
                                     if !valid_name(&name) || !names.insert(name.clone()) {
                                         skipped += 1;
@@ -914,7 +1217,7 @@ impl Queue {
                                     let from = child(path, &name)?;
                                     ensure!(
                                         bound <= MAX_PATH_BYTES && from.len() <= MAX_PATH_BYTES,
-                                        "路径过长"
+                                        tr("路径过长", "Path too long")
                                     );
                                     bytes += from.len() + bound;
                                     self.check_size(
@@ -932,9 +1235,20 @@ impl Queue {
                             },
                         )
                         .await
-                        .with_context(|| format!("无法读取远程目录 {path}"))?;
+                        .with_context(|| {
+                            crate::trf!(
+                                "无法读取远程目录 {path}",
+                                "Could not read remote directory {path}"
+                            )
+                        })?;
                     accepted?;
-                    ensure!(complete, "远程目录过大，请分批下载");
+                    ensure!(
+                        complete,
+                        tr(
+                            "远程目录过大，请分批下载",
+                            "The remote directory is too large. Download it in smaller batches."
+                        )
+                    );
                     drop(names);
                     before_create().await?;
                     let target = create_download_dir(dir, path).await?;
@@ -952,14 +1266,20 @@ impl Queue {
                     }
                 }
                 Job::Upload { path, dir } => {
-                    let parent = path.parent().context("上传源路径无效")?;
+                    let parent = path
+                        .parent()
+                        .context(tr("上传源路径无效", "Invalid upload source path"))?;
                     ensure!(
                         fs::canonicalize(parent).await? == parent,
-                        "本地上传目录已改变"
+                        tr("本地上传目录已改变", "The local upload directory changed.")
                     );
-                    let attrs = fs::symlink_metadata(path)
-                        .await
-                        .with_context(|| format!("无法读取本地文件 {}", path.display()))?;
+                    let attrs = fs::symlink_metadata(path).await.with_context(|| {
+                        crate::trf!(
+                            "无法读取本地文件 {}",
+                            "Could not read local file {}",
+                            path.display()
+                        )
+                    })?;
                     if local_link(&attrs) || (!attrs.is_file() && !attrs.is_dir()) {
                         self.skip_current();
                         continue;
@@ -969,10 +1289,18 @@ impl Queue {
                         return Ok(Some(job));
                     }
                     let target = child(dir, local_name(path)?)?;
-                    ensure!(remote_path(&target), "远程文件夹路径无效或过长");
-                    let mut entries = fs::read_dir(path).await.context("无法读取本地文件夹")?;
+                    ensure!(
+                        remote_path(&target),
+                        tr(
+                            "远程文件夹路径无效或过长",
+                            "Invalid or overly long remote folder path."
+                        )
+                    );
+                    let mut entries = fs::read_dir(path)
+                        .await
+                        .context(tr("无法读取本地文件夹", "Could not read the local folder."))?;
                     while let Some(entry) = entries.next_entry().await? {
-                        ensure!(!paused(), "已暂停");
+                        ensure!(!paused(), tr("已暂停", "Paused"));
                         let from = entry.path();
                         if local_name(&from).is_err() {
                             skipped += 1;
@@ -991,7 +1319,10 @@ impl Queue {
                     if let Err(e) = sftp.create_dir(target.as_str()).await {
                         // A lost reply can mean that MKDIR actually succeeded.
                         // Do not retry it automatically or merge existing trees.
-                        bail!("无法确认创建 {target}，请核对目标目录及权限后再重试 · {e}");
+                        bail!(crate::trf!(
+                            "无法确认创建 {target}，请核对目标目录及权限后再重试 · {e}",
+                            "Could not confirm creation of {target}. Check the destination and its permissions before trying again. {e}"
+                        ));
                     }
                 }
             }
@@ -1013,34 +1344,54 @@ pub(crate) async fn prepare(cmd: &Value) -> Result<Option<Queue>> {
         "download" => {
             let destination = field(cmd, "downloadDir")?;
             let dir = Path::new(destination);
-            ensure!(dir.is_absolute(), "请选择本地下载目录");
+            ensure!(
+                dir.is_absolute(),
+                tr("请选择本地下载目录", "Select a local download directory.")
+            );
             let mut queue = Queue::new(destination.to_owned());
             let paths = match cmd.get("paths") {
                 None => std::slice::from_ref(&cmd["path"]),
-                Some(v) => v.as_array().context("下载列表无效")?.as_slice(),
+                Some(v) => v
+                    .as_array()
+                    .context(tr("下载列表无效", "Invalid download list"))?
+                    .as_slice(),
             };
             ensure!(
                 !paths.is_empty() && paths.len() <= MAX_ENTRIES,
-                "下载列表为空或过大"
+                tr("下载列表为空或过大", "Download list empty or too large")
             );
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true);
             #[cfg(unix)]
             builder.mode(0o700);
-            builder
-                .create(dir)
-                .await
-                .context("无法创建下载目录，请在设置中重新选择")?;
-            let dir = fs::canonicalize(dir).await.context("无法访问下载目录")?;
+            builder.create(dir).await.context(tr(
+                "无法创建下载目录，请在设置中重新选择",
+                "Could not create the download directory. Choose another one in Settings.",
+            ))?;
+            let dir = fs::canonicalize(dir).await.context(tr(
+                "无法访问下载目录",
+                "Could not access the download directory.",
+            ))?;
             queue.local_root = Some(dir.clone());
-            ensure!(fs::metadata(&dir).await?.is_dir(), "下载位置不是文件夹");
+            ensure!(
+                fs::metadata(&dir).await?.is_dir(),
+                tr(
+                    "下载位置不是文件夹",
+                    "The download location is not a folder."
+                )
+            );
             let mut seen = HashSet::new();
             for (index, v) in paths.iter().enumerate() {
                 if index % 512 == 511 {
                     tokio::task::yield_now().await;
                 }
-                let source = v.as_str().context("下载路径无效")?;
-                ensure!(remote_path(source), "下载路径无效");
+                let source = v
+                    .as_str()
+                    .context(tr("下载路径无效", "Invalid download path"))?;
+                ensure!(
+                    remote_path(source),
+                    tr("下载路径无效", "Invalid download path")
+                );
                 if seen.insert(source) {
                     queue.push_root(Job::Download {
                         path: source.to_owned(),
@@ -1051,7 +1402,10 @@ pub(crate) async fn prepare(cmd: &Value) -> Result<Option<Queue>> {
             queue
         }
         "upload" => {
-            ensure!(path == "/" || remote_path(path), "上传目录无效");
+            ensure!(
+                path == "/" || remote_path(path),
+                tr("上传目录无效", "Invalid upload directory")
+            );
             let folders = cmd["folders"] == true;
             #[cfg(test)]
             let selection = crate::integration_tests::pick_upload_fixture(cmd, folders);
@@ -1059,9 +1413,13 @@ pub(crate) async fn prepare(cmd: &Value) -> Result<Option<Queue>> {
             let selection = tokio::task::spawn_blocking(move || {
                 let dialog = rfd::FileDialog::new();
                 if folders {
-                    dialog.set_title("选择要上传的文件夹").pick_folders()
+                    dialog
+                        .set_title(tr("选择要上传的文件夹", "Choose folders to upload"))
+                        .pick_folders()
                 } else {
-                    dialog.set_title("选择要上传的文件").pick_files()
+                    dialog
+                        .set_title(tr("选择要上传的文件", "Choose files to upload"))
+                        .pick_files()
                 }
             })
             .await?;
@@ -1070,7 +1428,10 @@ pub(crate) async fn prepare(cmd: &Value) -> Result<Option<Queue>> {
             };
             ensure!(
                 paths.len() <= MAX_ENTRIES,
-                "单批上传不能超过 {MAX_ENTRIES} 项"
+                crate::trf!(
+                    "单批上传不能超过 {MAX_ENTRIES} 项",
+                    "Upload up to {MAX_ENTRIES} items per batch."
+                )
             );
             let mut queue = Queue::new(path.to_owned());
             // Multi-select normally returns siblings. Canonicalize their
@@ -1080,8 +1441,14 @@ pub(crate) async fn prepare(cmd: &Value) -> Result<Option<Queue>> {
                 if index % 512 == 511 {
                     tokio::task::yield_now().await;
                 }
-                ensure!(local.is_absolute(), "上传路径无效");
-                let parent = local.parent().context("不可上传文件系统根目录")?;
+                ensure!(
+                    local.is_absolute(),
+                    tr("上传路径无效", "Invalid upload path")
+                );
+                let parent = local.parent().context(tr(
+                    "不可上传文件系统根目录",
+                    "Cannot upload a file system root.",
+                ))?;
                 if cached_parent
                     .as_ref()
                     .is_none_or(|(previous, _)| previous != parent)
@@ -1096,7 +1463,7 @@ pub(crate) async fn prepare(cmd: &Value) -> Result<Option<Queue>> {
             }
             queue
         }
-        _ => bail!("无效的传输类型"),
+        _ => bail!(tr("无效的传输类型", "Invalid transfer type")),
     };
     queue.pending.reverse();
     Ok(Some(queue))
@@ -1156,15 +1523,27 @@ impl Preview {
         attrs: &FileAttributes,
         start: bool,
     ) -> Result<(String, bool)> {
-        ensure!(attrs.file_type().is_file(), "只能预览普通文件");
-        let size = attrs.size.context("服务器未返回预览文件大小")?;
+        ensure!(
+            attrs.file_type().is_file(),
+            tr("只能预览普通文件", "Only regular files can be previewed.")
+        );
+        let size = attrs.size.context(tr(
+            "服务器未返回预览文件大小",
+            "The server did not return the file size for the preview.",
+        ))?;
         if self.mode != "live" {
             let reverse = self.mode == "tail";
             if start {
                 self.end = size;
                 self.next = if reverse { size } else { 0 };
             }
-            ensure!(size >= self.end, "文件已截断，请重新打开预览");
+            ensure!(
+                size >= self.end,
+                tr(
+                    "文件已截断，请重新打开预览",
+                    "The file was truncated. Reopen the preview."
+                )
+            );
             let page = crate::preview::page(file, self.next, self.end, reverse, 10).await?;
             self.next = page.next;
             self.more = page.more;
@@ -1176,9 +1555,10 @@ impl Preview {
             let mut previous = [0u8; 64];
             let len = self.anchor.len();
             file.seek(SeekFrom::Start(self.next - len as u64)).await?;
-            file.read_exact(&mut previous[..len])
-                .await
-                .context("无法核对日志尾部")?;
+            file.read_exact(&mut previous[..len]).await.context(tr(
+                "无法核对日志尾部",
+                "Could not verify the end of the log.",
+            ))?;
             reset = previous[..len] != self.anchor[..];
         }
         let reverse = start || reset;
@@ -1208,17 +1588,30 @@ async fn preview(
     cmd: &Value,
 ) -> Result<Value> {
     let mode = field(cmd, "mode")?;
-    let token = cmd["token"].as_u64().context("无效的预览编号")?;
+    let token = cmd["token"]
+        .as_u64()
+        .context(tr("无效的预览编号", "Invalid preview ID"))?;
     let start = cmd["start"] == true;
-    ensure!(remote_path(path), "请选择有效的文件路径");
-    ensure!(matches!(mode, "head" | "tail" | "live"), "无效的预览模式");
+    ensure!(
+        remote_path(path),
+        tr("请选择有效的文件路径", "Choose a valid file path.")
+    );
+    ensure!(
+        matches!(mode, "head" | "tail" | "live"),
+        tr("无效的预览模式", "Invalid preview mode")
+    );
     if start {
         *current = None;
     } else {
-        let previous = current.as_ref().context("请重新打开文件预览")?;
+        let previous = current
+            .as_ref()
+            .context(tr("请重新打开文件预览", "Reopen the file preview."))?;
         ensure!(
             previous.path == path && previous.mode == mode && previous.token == token,
-            "预览已切换，请重新打开文件"
+            tr(
+                "预览已切换，请重新打开文件",
+                "The active preview changed. Reopen the file."
+            )
         );
         if mode != "live" && !previous.more {
             return Ok(previous.response("", false));
@@ -1226,10 +1619,13 @@ async fn preview(
     }
     let attrs = file_request(sftp.symlink_metadata(path))
         .await
-        .map_err(|e| file_error("检查预览文件", e))?;
+        .map_err(|e| file_error(FileAction::CheckPreview, e))?;
     ensure!(
         attrs.file_type().is_file(),
-        "只能预览普通文件，请勿选择目录、链接或设备"
+        tr(
+            "只能预览普通文件，请勿选择目录、链接或设备",
+            "Select a regular file. Folders, links and devices cannot be previewed."
+        )
     );
     // An idle live poll uses just one LSTAT. Do not repeatedly open the
     // file or fetch a partial final character while waiting for new bytes.
@@ -1245,13 +1641,13 @@ async fn preview(
         .unwrap_or_else(|| Preview::new(path, mode, token));
     let mut file = file_request(sftp.open(path))
         .await
-        .map_err(|e| file_error("打开预览文件", e))?;
+        .map_err(|e| file_error(FileAction::OpenPreview, e))?;
     let result = timeout(SAVE_IDLE, async {
         // The handle can refer to a newer log than the one seen by LSTAT.
         let attrs = file
             .metadata()
             .await
-            .map_err(|e| file_error("检查预览文件", e))?;
+            .map_err(|e| file_error(FileAction::CheckPreview, e))?;
         cursor.read(&mut file, &attrs, start).await
     })
     .await;
@@ -1259,9 +1655,13 @@ async fn preview(
     // advance the cursor after a successful read and a confirmed close.
     timeout(SAVE_IDLE, file.close())
         .await
-        .map_err(|_| file_error("关闭预览文件", SftpError::Timeout))?
-        .context("服务器未确认关闭预览文件")?;
-    let (text, reset) = result.map_err(|_| file_error("读取预览文件", SftpError::Timeout))??;
+        .map_err(|_| file_error(FileAction::ClosePreview, SftpError::Timeout))?
+        .context(tr(
+            "服务器未确认关闭预览文件",
+            "The server did not confirm closing the preview file.",
+        ))?;
+    let (text, reset) =
+        result.map_err(|_| file_error(FileAction::ReadPreview, SftpError::Timeout))??;
     let response = cursor.response(&text, reset);
     *current = Some(cursor);
     Ok(response)
@@ -1281,11 +1681,11 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
         let op = cmd["op"].as_str().unwrap_or_default();
         let result: Result<()> = async {
             let path = field(&cmd, "path")?;
-            ensure!(!path.contains('\0'), "无效的路径");
+            ensure!(!path.contains('\0'), tr("无效的路径", "Invalid path"));
             if channel.is_none() {
-                channel = Some(reopen().await.context("无法重新建立 SFTP 通道")?);
+                channel = Some(reopen().await.context(tr("无法重新建立 SFTP 通道", "Could not reopen the SFTP channel."))?);
             }
-            let sftp = channel.as_ref().context("SFTP 通道不可用")?;
+            let sftp = channel.as_ref().context(tr("SFTP 通道不可用", "SFTP channel unavailable"))?;
             if op == "tree" {
                 let (names, partial) = tree(sftp, path).await?;
                 emit(json!({"type":"tree","path":path,"names":names,"partial":partial}));
@@ -1293,11 +1693,11 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
             }
             if op == "list" {
                 let dir = if path == ".." { parent(&cwd) } else { path };
-                ensure!(dir == "." || dir.starts_with('/'), "目录请输入绝对路径");
+                ensure!(dir == "." || dir.starts_with('/'), tr("目录请输入绝对路径", "Enter an absolute directory path."));
                 cwd = list(sftp, dir, &emit).await?;
                 return Ok(());
             }
-            ensure!(path.starts_with('/'), "文件路径必须是绝对路径");
+            ensure!(path.starts_with('/'), tr("文件路径必须是绝对路径", "Enter an absolute file path."));
             match op {
                 "preview" => emit(preview(sftp, &mut preview_cursor, path, &cmd).await?),
                 "open" => {
@@ -1305,13 +1705,13 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
                     if attrs.file_type().is_dir() {
                         cwd = list(sftp, path, &emit).await?;
                     } else {
-                        ensure!(attrs.file_type().is_file(), "只能编辑普通文件");
+                        ensure!(attrs.file_type().is_file(), tr("只能编辑普通文件", "Only regular files can be edited."));
                         ensure!(attrs.size.unwrap_or_default() <= MAX_TEXT as u64,
-                            "文件大于 2 MiB，请使用下载功能");
+                            tr("文件大于 2 MiB，请使用下载功能", "This file exceeds 2 MiB. Download it to continue."));
                         let real = sftp.canonicalize(path).await?;
                         let mut file = sftp.open(real.as_str()).await?;
                         let bytes = read_text(&mut file).await?;
-                        file.close().await.context("关闭文件时服务器未确认句柄")?;
+                        file.close().await.context(tr("关闭文件时服务器未确认句柄", "The server did not confirm closing the file handle."))?;
                         let txt = as_text(&bytes)?;
                         emit(json!({
                             "type":"editor","path":path,
@@ -1344,13 +1744,13 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
                 "createFile" | "mkdir" => {
                     create_remote(sftp, path, op == "mkdir").await?;
                     if op == "mkdir" && cmd["manualRefresh"] != true {
-                        cwd = list(sftp, parent(path), &emit).await.context("目录已创建，刷新失败")?;
+                        cwd = list(sftp, parent(path), &emit).await.context(tr("目录已创建，刷新失败", "Directory created, but the listing could not be refreshed."))?;
                     } else {
                         emit(json!({"type":"created","op":op,"path":path}));
                     }
                 }
                 "permissions" | "chmod" => emit(crate::permissions::handle(sftp, &cmd).await?),
-                _ => bail!("未知的文件操作"),
+                _ => bail!(tr("未知的文件操作", "Unknown file operation")),
             }
             Ok(())
         }.await;
@@ -1364,7 +1764,7 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
             let text = if denied && matches!(op, "list" | "open" | "tree" | "preview") {
-                "权限不足，无法访问该文件或目录，请检查当前登录账号的读取和目录访问权限".to_owned()
+                tr("权限不足，无法访问该文件或目录，请检查当前登录账号的读取和目录访问权限", "Permission denied. Check your account's read and directory access permissions.").to_owned()
             } else {
                 format!("{err:#}")
             };
@@ -1397,6 +1797,22 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn localized_move_errors_preserve_the_cause_and_uncertainty() {
+        use crate::i18n::Language;
+        let action = FileAction::Move;
+        let uncertain = UnconfirmedMutation(action);
+        assert!(uncertain.to_string().starts_with("移动结果未知"));
+        Language::English.activate();
+        let timeout = file_error(action, SftpError::Timeout).context(uncertain);
+        let details = format!("{timeout:#}");
+        Language::Chinese.activate();
+        assert!(details.starts_with("Move not confirmed"));
+        assert!(details.contains("Timed out"));
+        assert!(timeout.is::<UnconfirmedMutation>());
+        assert!(crate::stream::retryable(&timeout));
+    }
 
     async fn read_preview(
         view: &mut Preview,

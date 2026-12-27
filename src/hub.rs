@@ -1,5 +1,6 @@
 use crate::{
     connection::{Connection, Emit, Storage},
+    i18n::{Language, tr},
     store::{Profile, recordable},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -115,7 +116,7 @@ impl Hub {
             tokio::task::spawn_blocking(move || {
                 if let Some(db) = storage.upgrade() {
                     if let Err(e) = flush_pending(&db, &pending) {
-                        emit(json!({"type":"notice","text":format!("无法保存命令历史 · {e:#}")}));
+                        emit(json!({"type":"notice","text":crate::trf!("无法保存命令历史 · {e:#}", "Could not save command history · {e:#}")}));
                     }
                 }
             })
@@ -129,7 +130,9 @@ impl Hub {
     #[cfg(test)]
     pub fn handle(&mut self, raw: &str) {
         if raw.len() > 14 * 1024 * 1024 {
-            (self.emit)(json!({"type":"notice","text":"消息超过 14 MiB，已取消操作"}));
+            (self.emit)(
+                json!({"type":"notice","text":tr("消息超过 14 MiB，已取消操作", "Message exceeds 14 MiB. Operation canceled.")}),
+            );
             return;
         }
         let Ok(cmd) = serde_json::from_str::<Value>(raw) else {
@@ -185,13 +188,15 @@ impl Hub {
                 let remove = op == "removePlugins";
                 self.rt.spawn_blocking(move || {
                     if let Err(e) = registry.choose(&storage, &emit, remove) {
-                        emit(json!({"type":"notice","text":format!("无法加载插件 · {e:#}")}));
+                        emit(json!({"type":"notice","text":crate::trf!("无法加载插件 · {e:#}", "Could not load plugins · {e:#}")}));
                     }
                 });
             }
             "init" => {
                 if let Err(e) = self.plugins.restore(&self.storage, &emit) {
-                    emit(json!({"type":"notice","text":format!("插件未加载 · {e:#}")}));
+                    emit(
+                        json!({"type":"notice","text":crate::trf!("插件未加载 · {e:#}", "Plugins unavailable · {e:#}")}),
+                    );
                 }
                 let db = self.storage.lock().unwrap();
                 emit(json!({
@@ -224,22 +229,32 @@ impl Hub {
                 cmd["retries"] = json!(opt["retries"].as_u64().unwrap_or(3).min(6));
                 self.sessions
                     .get_mut(&id)
-                    .context("会话未连接")?
+                    .context(tr("会话未连接", "Not connected"))?
                     .link
                     .dispatch(cmd.take())?;
             }
             "saveGroups" => {
                 let raw = cmd["groups"].take();
-                let key = cmd["key"].as_str().context("缺少连接标识")?;
-                let request = cmd["request"].as_u64().context("缺少保存请求编号")?;
-                let base = cmd["base"].as_array().context("缺少原始命令组列表")?;
+                let key = cmd["key"]
+                    .as_str()
+                    .context(tr("缺少连接标识", "Missing connection ID"))?;
+                let request = cmd["request"]
+                    .as_u64()
+                    .context(tr("缺少保存请求编号", "Missing save request ID"))?;
+                let base = cmd["base"]
+                    .as_array()
+                    .context(tr("缺少原始命令组列表", "Missing original command groups"))?;
                 ensure!(
                     raw.as_array()
                         .is_some_and(|items| items.iter().all(Value::is_object)),
-                    "命令组列表格式错误"
+                    tr("命令组列表格式错误", "Invalid command group list")
                 );
-                let groups = serde_json::from_value(raw)
-                    .map_err(|_| anyhow::anyhow!("请检查名称、工作目录和命令格式"))?;
+                let groups = serde_json::from_value(raw).map_err(|_| {
+                    anyhow::anyhow!(tr(
+                        "请检查名称、工作目录和命令格式",
+                        "Check the name, working directory and commands"
+                    ))
+                })?;
                 let reply = {
                     let mut db = self.storage.lock().unwrap();
                     // Check the ordered snapshot under the write lock. Index-based
@@ -261,14 +276,18 @@ impl Hub {
                         json!({"type":"groups","id":id,"request":request,"key":key,"groups":saved})
                     } else {
                         json!({"type":"groupsError","id":id,"request":request,"key":key,
-                            "groups":current,"text":"命令组已在其他标签修改，本次未保存，请核对后重试"})
+                            "groups":current,"text":tr("命令组已在其他标签修改，本次未保存，请核对后重试", "Command groups changed in another tab. Review the changes and try saving again.")})
                     }
                 };
                 emit(reply);
             }
             "processNote" => {
-                let key = cmd["key"].as_str().context("缺少进程标识")?;
-                let note = cmd["note"].as_str().context("缺少进程备注")?;
+                let key = cmd["key"]
+                    .as_str()
+                    .context(tr("缺少进程标识", "Missing process ID"))?;
+                let note = cmd["note"]
+                    .as_str()
+                    .context(tr("缺少进程备注", "Missing process note"))?;
                 let saved = self.storage.lock().unwrap().set_process_note(key, note)?;
                 emit(json!({"type":"processNote","key":key,"note":saved}));
             }
@@ -283,8 +302,10 @@ impl Hub {
                 let mut storage = self.storage.lock().unwrap();
                 storage.change(|db| {
                     let download_limit = o["downloadLimit"].as_u64().unwrap_or(0).min(1048576);
+                    let language = Language::from_code(o["language"].as_str().or_else(|| db.options["language"].as_str()));
                     let retries = o["retries"].as_u64().unwrap_or(3).min(6);
                     db.options = json!({
+                        "language":language.code(),
                         "font":font,"scrollback":scrollback,"interval":interval,"keep":keep,
                         "blink":blink,"downloadLimit":download_limit,"retries":retries,"lowLoad":low_load
                     });
@@ -327,15 +348,20 @@ impl Hub {
                 }
             }
             "command" => {
-                let command = cmd["command"].as_str().context("缺少命令")?;
+                let command = cmd["command"]
+                    .as_str()
+                    .context(tr("缺少命令", "Missing command"))?;
                 ensure!(
                     !command.trim().is_empty()
                         && !command
                             .chars()
                             .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
-                    "请输入单行命令"
+                    tr("请输入单行命令", "Enter a single-line command")
                 );
-                let session = self.sessions.get_mut(&id).context("会话未连接")?;
+                let session = self
+                    .sessions
+                    .get_mut(&id)
+                    .context(tr("会话未连接", "Not connected"))?;
                 session
                     .link
                     .dispatch(json!({"op":"input","data":format!("{command}\r")}))?;
@@ -343,7 +369,9 @@ impl Hub {
                 self.record(&key, command);
             }
             "clearHistory" => {
-                let key = cmd["key"].as_str().context("缺少连接标识")?;
+                let key = cmd["key"]
+                    .as_str()
+                    .context(tr("缺少连接标识", "Missing connection ID"))?;
                 let mut db = self.storage.lock().unwrap();
                 if db.data.commands.contains_key(key) {
                     db.change(|d| {
@@ -357,14 +385,23 @@ impl Hub {
                 let p: Profile = serde_json::from_value(cmd["profile"].take())?;
                 p.validate()?;
                 let mut db = self.storage.lock().unwrap();
-                ensure!(db.data.profiles.contains(&p), "原连接已被更改或移除");
+                ensure!(
+                    db.data.profiles.contains(&p),
+                    tr(
+                        "原连接已被更改或移除",
+                        "The connection was changed or deleted"
+                    )
+                );
                 db.forget_password(&p.id())?;
                 emit(db.data.password_event());
             }
             "editProfile" => {
                 ensure!(
                     cmd["previous"].is_object() && cmd["profile"].is_object(),
-                    "缺少原连接或新连接信息"
+                    tr(
+                        "缺少原连接或新连接信息",
+                        "Missing original or updated connection"
+                    )
                 );
                 let previous: Profile = serde_json::from_value(cmd["previous"].take())?;
                 let profile: Profile = serde_json::from_value(cmd["profile"].take())?;
@@ -374,15 +411,27 @@ impl Hub {
                 let reply = {
                     let mut db = self.storage.lock().unwrap();
                     let saved = &db.data.profiles;
-                    let index = saved
-                        .iter()
-                        .position(|p| p == &previous)
-                        .context("原连接已被更改或移除，请重新打开编辑窗口")?;
+                    let index = saved.iter().position(|p| p == &previous).context(tr(
+                        "原连接已被更改或移除，请重新打开编辑窗口",
+                        "The connection was changed or deleted. Reopen the editor.",
+                    ))?;
                     for (i, other) in saved.iter().enumerate() {
                         if i != index {
                             let id = other.id();
-                            ensure!(id != old_id, "原连接记录重复，请先核对连接列表");
-                            ensure!(id != new_id, "该主机、端口和账号已存在，请勿重复保存");
+                            ensure!(
+                                id != old_id,
+                                tr(
+                                    "原连接记录重复，请先核对连接列表",
+                                    "Duplicate connections found. Check the server list."
+                                )
+                            );
+                            ensure!(
+                                id != new_id,
+                                tr(
+                                    "该主机、端口和账号已存在，请勿重复保存",
+                                    "This host, port and username are already saved."
+                                )
+                            );
                         }
                     }
                     // Trust, history, notes and groups belong to their original keys.
@@ -432,7 +481,7 @@ impl Hub {
             "selectKey" => {
                 self.rt.spawn_blocking(move || {
                     if let Some(path) = rfd::FileDialog::new()
-                        .set_title("选择 SSH 私钥文件")
+                        .set_title(tr("选择 SSH 私钥文件", "Select SSH private key"))
                         .pick_file()
                     {
                         emit(json!({"type":"key","path":path.to_string_lossy()}));
@@ -440,22 +489,30 @@ impl Hub {
                 });
             }
             "copy" => {
-                let text = cmd["text"].as_str().context("无可复制的内容")?;
+                let text = cmd["text"]
+                    .as_str()
+                    .context(tr("无可复制的内容", "Nothing to copy"))?;
                 arboard::Clipboard::new()?.set_text(text)?;
-                emit(json!({"type":"notice","text":"已复制到剪贴板"}));
+                emit(json!({"type":"notice","text":tr("已复制到剪贴板", "Copied to clipboard")}));
             }
             "paste" => {
                 let text = arboard::Clipboard::new()?
                     .get_text()
-                    .context("剪贴板中没有文本")?;
+                    .context(tr("剪贴板中没有文本", "No text on clipboard"))?;
                 ensure!(
                     text.len() <= 1024 * 1024,
-                    "粘贴内容超过 1 MiB，请使用文件上传"
+                    tr(
+                        "粘贴内容超过 1 MiB，请使用文件上传",
+                        "Text exceeds 1 MiB. Upload it as a file instead."
+                    )
                 );
                 emit(json!({"type":"paste","id":id,"text":text}));
             }
             "connect" => {
-                ensure!(id != 0 && !self.sessions.contains_key(&id), "会话编号重复");
+                ensure!(
+                    id != 0 && !self.sessions.contains_key(&id),
+                    tr("会话编号重复", "Duplicate session ID")
+                );
                 let profile: Profile = serde_json::from_value(cmd["profile"].take())?;
                 profile.validate()?;
                 let secret = match cmd["password"].take() {
@@ -488,14 +545,14 @@ impl Hub {
                 self.plugins.authorize(cmd)?;
                 self.sessions
                     .get_mut(&id)
-                    .context("会话未连接")?
+                    .context(tr("会话未连接", "Not connected"))?
                     .link
                     .dispatch(cmd.clone())?;
             }
             _ => match self.sessions.get_mut(&id) {
                 Some(s) => s.link.dispatch(cmd.take())?,
                 None if op == "ack" || op == "resize" => {}
-                None => bail!("会话未连接"),
+                None => bail!(tr("会话未连接", "Not connected")),
             },
         }
         Ok(())
@@ -504,7 +561,10 @@ impl Hub {
 fn download_settings(storage: &Storage, action: &str, emit: &Emit) -> Result<()> {
     if action == "openDownloads" {
         let path = storage.lock().unwrap().downloads()?;
-        std::fs::create_dir_all(&path).context("无法创建下载目录")?;
+        std::fs::create_dir_all(&path).context(tr(
+            "无法创建下载目录",
+            "Could not create the download folder",
+        ))?;
         let program = if cfg!(windows) {
             "explorer.exe"
         } else if cfg!(target_os = "macos") {
@@ -515,11 +575,12 @@ fn download_settings(storage: &Storage, action: &str, emit: &Emit) -> Result<()>
         std::process::Command::new(program)
             .arg(path)
             .status()
-            .context("无法打开下载目录")?;
+            .context(tr("无法打开下载目录", "Could not open the download folder"))?;
         return Ok(());
     }
     let selected = if action == "chooseDownloads" {
-        let mut picker = rfd::FileDialog::new().set_title("选择下载目录");
+        let mut picker =
+            rfd::FileDialog::new().set_title(tr("选择下载目录", "Select download folder"));
         if let Ok(dir) = storage.lock().unwrap().downloads() {
             picker = picker.set_directory(dir);
         }
@@ -528,7 +589,7 @@ fn download_settings(storage: &Storage, action: &str, emit: &Emit) -> Result<()>
         };
         ensure!(
             path.is_absolute() && path.is_dir() && path.to_str().is_some(),
-            "下载目录不可用"
+            tr("下载目录不可用", "Download folder unavailable")
         );
         Some(path)
     } else {
@@ -722,7 +783,11 @@ mod tests {
                 &stored,
                 json!([demo, {"name":"损坏的分组","commands":" "} ]),
             ),
-            save(key, &stored, json!([{"name":"缺少命令"}])),
+            save(
+                key,
+                &stored,
+                json!([{"name":tr("缺少命令", "Missing command")}]),
+            ),
             save("wrong", &json!([]), json!([])),
             json!({"op":"saveGroups","id":3,"request":12,"key":key,"groups":[]}),
         ] {
@@ -814,6 +879,29 @@ mod tests {
         assert_eq!(restarted(update("　 ")), success(""));
         drop(restarted);
         assert_eq!(scratch.client()(init)["notes"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn language_is_validated_and_survives_other_settings_changes() {
+        let scratch = Scratch::new("language");
+        for (options, expected) in [
+            (json!({}), "zh-CN"),
+            (json!({"language":"en"}), "en"),
+            (json!({"font": 17}), "en"),
+            (json!({"language":"unknown"}), "zh-CN"),
+        ] {
+            let mut hub = Hub::new(
+                Arc::new(Mutex::new(Store::load(scratch.0.clone()).unwrap())),
+                Arc::new(|v| assert_ne!(v["type"], "notice", "{v}")),
+                Handle::current(),
+            );
+            hub.handle(&json!({"op":"options","options":options}).to_string());
+            drop(hub);
+            assert_eq!(
+                Store::load(scratch.0.clone()).unwrap().data.options["language"],
+                expected
+            );
+        }
     }
 
     #[tokio::test]

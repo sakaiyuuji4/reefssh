@@ -1,6 +1,8 @@
 use super::model::{FIELDS, Field, NETWORK, STATES, Sort, bytes};
 use super::{Monitor, Msg};
-use crate::native::{icons::icon, view::input_style};
+use crate::i18n::{english, tr};
+use crate::native::{Phase, icons::icon, view::input_style};
+use crate::trf;
 use iced::widget::{
     Column, Row, button, canvas, checkbox, column, container, mouse_area, pick_list, progress_bar,
     responsive, row, scrollable, space, stack, text, text_input, tooltip,
@@ -207,14 +209,19 @@ fn meter(
         "--".to_owned()
     };
     row![
-        text(label).size(13).color(INK).width(42),
+        text(label)
+            .size(13)
+            .color(INK)
+            .width(if english() { 57 } else { 42 }),
         stack![
             bar(percent, tone, 16),
             container(
                 text(if loaded { detail } else { String::new() })
                     .size(12)
+                    .wrapping(text::Wrapping::None)
                     .color(INK)
             )
+            .clip(true)
             .align_right(Fill)
             .center_y(16)
             .padding([0, 6]),
@@ -337,7 +344,13 @@ impl canvas::Program<Msg> for Plot {
     }
 }
 
-fn head<'a>(key: Field, label: &str, width: f32, sort: Sort, msg: Msg) -> button::Button<'a, Msg> {
+fn head<'a>(
+    key: Field,
+    label: &'static str,
+    width: f32,
+    sort: Sort,
+    msg: Msg,
+) -> button::Button<'a, Msg> {
     let mini = matches!(msg, Msg::MiniSort(_));
     let selected = key == sort.field;
     let tone = match (selected, mini) {
@@ -350,7 +363,7 @@ fn head<'a>(key: Field, label: &str, width: f32, sort: Sort, msg: Msg) -> button
         contents = contents.push(space::horizontal());
     }
     contents = contents.push(
-        text(label.to_owned())
+        text(label)
             .wrapping(text::Wrapping::None)
             .size(12.5)
             .color(tone),
@@ -428,13 +441,15 @@ fn line_button<'a>(row: Row<'a, Msg>, bg: Color, msg: Msg, height: u16) -> butto
 }
 
 impl Monitor {
-    pub fn sidebar(&self, host: &str, status: &str) -> View<'_> {
+    pub(in crate::native) fn sidebar(&self, host: &str, phase: Option<Phase>) -> View<'_> {
         let data = &self.live;
+        let margin = if english() { 10 } else { 15 };
         let loaded = data.cores > 0;
         let minutes = data.uptime as u64 / 60;
         let uptime = if loaded {
-            format!(
+            trf!(
                 "{} 天 {} 小时 {} 分",
+                "{}d {}h {}m",
                 minutes / 1440,
                 minutes / 60 % 24,
                 minutes % 60
@@ -447,26 +462,27 @@ impl Monitor {
         } else {
             "—".into()
         };
-        let state = match status {
-            "已连接" => color!(0x11b885),
-            "连接中" => AMBER,
-            "已断开" => color!(0xe36b54),
-            _ => color!(0xa1afc0),
+        let status = phase.map_or(tr("未连接", "Offline"), Phase::label);
+        let state = match phase {
+            Some(Phase::Ready) => color!(0x11b885),
+            Some(Phase::Connecting) => AMBER,
+            Some(Phase::Closed) => color!(0xe36b54),
+            None => color!(0xa1afc0),
         };
         let header = container(
             row![
                 icon("Activity", 19, BLUE),
-                title("系统监控"),
+                title(tr("系统监控", "Monitor")),
                 space::horizontal(),
                 dot(state),
-                text(status.to_owned()).color(DIM).size(12)
+                text(status).color(DIM).size(12)
             ]
             .align_y(Alignment::Center)
             .spacing(7),
         )
         .width(Fill)
         .center_y(43)
-        .padding([0, 15])
+        .padding([0, margin])
         .style(|_| {
             container::Style::default().background(surface(color!(0xfbfdff), color!(0xf4f8fc)))
         });
@@ -475,7 +491,7 @@ impl Monitor {
                 icon("Server", 16, MUTED),
                 container(
                     text(if host.is_empty() {
-                        "主机地址　--".to_string()
+                        tr("主机地址　--", "Host   --").to_string()
                     } else {
                         host.to_owned()
                     })
@@ -491,25 +507,29 @@ impl Monitor {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            status_line("运行时长", uptime),
-            status_line("系统负载", load),
+            status_line(tr("运行时长", "Uptime"), uptime),
+            status_line(tr("系统负载", "Load"), load),
             space().height(1),
             meter(
                 "CPU",
                 data.cpu,
-                format!("{} 核", data.cores),
+                if english() && data.cores == 1 {
+                    "1 core".to_owned()
+                } else {
+                    trf!("{} 核", "{} cores", data.cores)
+                },
                 color!(0x78d4b8),
                 loaded
             ),
             meter(
-                "内存",
+                tr("内存", "Memory"),
                 data.memory.percent(),
                 data.memory.label(),
                 color!(0x88bdf9),
                 loaded
             ),
             meter(
-                "交换",
+                tr("交换", "Swap"),
                 data.swap.percent(),
                 data.swap.label(),
                 color!(0xf8c68a),
@@ -518,8 +538,8 @@ impl Monitor {
         ]
         .spacing(9)
         .width(Fill);
-        if !self.error.is_empty() {
-            facts = facts.push(text(&self.error).color(AMBER).size(12));
+        if let Some(error) = &self.error {
+            facts = facts.push(text(error.message()).color(AMBER).size(12));
         }
         let top = data.mini();
         let sort = if loaded {
@@ -531,9 +551,16 @@ impl Monitor {
             }
         };
         let mut mini = column![row![
-            head("command", "进程名", 109., sort, Msg::MiniSort("command")).width(Fill),
+            head(
+                "command",
+                tr("进程名", "Name"),
+                109.,
+                sort,
+                Msg::MiniSort("command")
+            )
+            .width(Fill),
             head("cpu", "CPU", 61., sort, Msg::MiniSort("cpu")),
-            head("rss", "内存", 69., sort, Msg::MiniSort("rss")),
+            head("rss", tr("内存", "RAM"), 69., sort, Msg::MiniSort("rss")),
         ]];
         if top.is_empty() {
             mini = mini.push(space().width(Fill).height(100));
@@ -575,12 +602,12 @@ impl Monitor {
         };
         let processes = column![
             row![
-                heading("Cpu", "进程"),
+                heading("Cpu", tr("进程", "Processes")),
                 text(process_count).size(12).color(DIM),
                 space::horizontal(),
                 button(
                     row![
-                        text("更多").size(12),
+                        text(tr("更多", "More")).size(12),
                         icon("ChevronRight", 13, if loaded { BLUE } else { DIM })
                     ]
                     .spacing(2)
@@ -614,7 +641,7 @@ impl Monitor {
         };
         let net = column![
             row![
-                heading("Network", "网络速率"),
+                heading("Network", tr("网络速率", "Network")),
                 space::horizontal(),
                 pick_list(
                     data.nets.iter().map(|n| n.name.clone()).collect::<Vec<_>>(),
@@ -622,7 +649,13 @@ impl Monitor {
                     Msg::Interface
                 )
                 .placeholder("--")
-                .width(if loaded { 123 } else { 68 })
+                .width(if !loaded {
+                    68
+                } else if english() {
+                    108
+                } else {
+                    123
+                })
                 .padding([4, 6])
                 .text_size(12)
                 .style(select_style)
@@ -647,15 +680,17 @@ impl Monitor {
                 false
             ),
             row![
-                text("SSH 延迟").size(12).color(DIM),
+                text(tr("SSH 延迟", "SSH latency")).size(12).color(DIM),
                 text(latency)
                     .size(12)
                     .color(if loaded { BLUE } else { DIM }),
                 space::horizontal(),
-                text(if loaded {
-                    format!("最近 {} 次采样", self.charts.latency.len())
-                } else {
+                text(if !loaded {
                     String::new()
+                } else if english() && self.charts.latency.len() == 1 {
+                    "1 sample".to_owned()
+                } else {
+                    trf!("最近 {} 次采样", "{} samples", self.charts.latency.len())
                 })
                 .size(11.5)
                 .color(DIM)
@@ -674,9 +709,9 @@ impl Monitor {
         .spacing(8);
         let mut disks = column![
             row![
-                heading("HardDrive", "磁盘占用"),
+                heading("HardDrive", tr("磁盘占用", "Disk usage")),
                 space::horizontal(),
-                text("已用 / 总量").size(12).color(DIM)
+                text(tr("已用 / 总量", "Used / total")).size(12).color(DIM)
             ]
             .height(24)
             .align_y(Alignment::Center),
@@ -712,20 +747,26 @@ impl Monitor {
             disks = disks.push(
                 tooltip(
                     line_button(line, Color::WHITE, Msg::Volume(disk.path.clone()), 30),
-                    text(format!("{}   可用 {}", disk.path, bytes(disk.free as f64))).size(13),
+                    text(trf!(
+                        "{}   可用 {}",
+                        "{}   {} free",
+                        disk.path,
+                        bytes(disk.free as f64)
+                    ))
+                    .size(13),
                     tooltip::Position::Top,
                 )
                 .style(container::rounded_box),
             );
         }
         let body = column![
-            container(facts).width(Fill).padding([12, 15]),
+            container(facts).width(Fill).padding([12, margin]),
             line(),
-            container(processes).width(Fill).padding([12, 15]),
+            container(processes).width(Fill).padding([12, margin]),
             line(),
-            container(net).width(Fill).padding([12, 15]),
+            container(net).width(Fill).padding([12, margin]),
             line(),
-            container(disks).width(Fill).padding([12, 15])
+            container(disks).width(Fill).padding([12, margin])
         ]
         .width(Fill);
         column![
@@ -750,9 +791,9 @@ impl Monitor {
                 .into();
         }
         let heading = if network {
-            "网络接口"
+            tr("网络接口", "Interfaces")
         } else {
-            "进程监控"
+            tr("进程监控", "Processes")
         };
         let tools = self.tools(network);
         column![
@@ -777,7 +818,7 @@ impl Monitor {
         let mut tools = Row::new().spacing(8).width(Fill).align_y(Alignment::Center);
         if network {
             tools = tools.push(
-                text_input("搜索网卡", &self.network_query)
+                text_input(tr("搜索网卡", "Search interfaces"), &self.network_query)
                     .on_input(Msg::NetFilter)
                     .size(13)
                     .style(input_style)
@@ -786,47 +827,43 @@ impl Monitor {
             );
         } else {
             tools = tools.push(
-                text_input("进程、用户、PID 或备注", &table.query)
-                    .on_input(Msg::Filter)
-                    .size(13)
-                    .style(input_style)
-                    .padding([5, 8])
-                    .width(Fill),
+                text_input(
+                    tr("进程、用户、PID 或备注", "Process, user, PID or note"),
+                    &table.query,
+                )
+                .on_input(Msg::Filter)
+                .size(13)
+                .style(input_style)
+                .padding([5, 8])
+                .width(Fill),
             );
             if self.managing {
-                let selected = STATES
-                    .iter()
-                    .find(|&&(key, _)| key == table.state)
-                    .map(|&(_, label)| label);
+                let selected = STATES.iter().find(|s| s.0 == table.state).copied();
                 tools = tools.push(
-                    pick_list(
-                        STATES.iter().map(|&(_, s)| s).collect::<Vec<_>>(),
-                        selected,
-                        Msg::State,
-                    )
-                    .text_size(13)
-                    .style(select_style)
-                    .padding([5, 7]),
+                    pick_list(STATES, selected, |state| Msg::State(state.0))
+                        .text_size(13)
+                        .style(select_style)
+                        .padding([5, 7]),
                 );
             }
         }
         let info = if self.paused() {
-            "已暂停".into()
+            tr("已暂停", "Paused").into()
         } else if (!network && data.summary) || data.cores == 0 {
-            "等待采集".into()
+            tr("等待采集", "Waiting for data").into()
         } else {
             let n = if network {
                 self.network_order.len()
             } else {
                 table.order.len()
             };
-            format!("{n} 项 · {} 秒刷新", self.interval)
+            trf!("{n} 项 · {} 秒刷新", "{n} · every {}s", self.interval)
         };
         tools = tools.push(text(info).size(12).color(DIM));
         if !network {
-            tools = tools.push(action("选择列", Msg::Columns(None)));
+            tools = tools.push(action(tr("选择列", "Columns"), Msg::Columns(None)));
             if !self.managing {
-                tools = tools.push(action("更多", Msg::Manage));
+                tools = tools.push(action(tr("更多", "More"), Msg::Manage));
             }
         }
         tools
@@ -835,9 +872,9 @@ impl Monitor {
                     row![
                         icon(if self.paused() { "Play" } else { "Pause" }, 14, MUTED),
                         text(if self.paused() {
-                            "继续刷新"
+                            tr("继续刷新", "Resume")
                         } else {
-                            "暂停刷新"
+                            tr("暂停刷新", "Pause")
                         })
                         .size(13)
                     ]
@@ -859,12 +896,17 @@ impl Monitor {
             let table = self.active();
             let data = self.frame();
             let fields: Vec<_> = if network {
-                NETWORK.to_vec()
+                NETWORK.iter().map(|spec| spec.layout()).collect()
             } else {
                 table
                     .columns
                     .iter()
-                    .filter_map(|field| FIELDS.iter().find(|(key, ..)| field == key).copied())
+                    .filter_map(|field| {
+                        FIELDS
+                            .iter()
+                            .find(|spec| *field == spec.0)
+                            .map(|spec| spec.layout())
+                    })
                     .collect()
             };
             let width_sum = fields
@@ -894,8 +936,14 @@ impl Monitor {
                 let count = self.network_order.len();
                 let range = visible_rows(self.network_scroll, size.height, 28, count);
                 if count == 0 {
-                    body =
-                        body.push(container(text("暂无网络接口").color(DIM).size(13)).padding(14));
+                    body = body.push(
+                        container(
+                            text(tr("暂无网络接口", "No network interfaces"))
+                                .color(DIM)
+                                .size(13),
+                        )
+                        .padding(14),
+                    );
                 }
                 body = body.push(space::vertical().height(range.start as f32 * 28.));
                 let tail = count - range.end;
@@ -921,12 +969,12 @@ impl Monitor {
                 let n = table.order.len();
                 let range = visible_rows(table.scroll, size.height, height, n);
                 if n == 0 {
-                    let empty = if !self.error.is_empty() {
-                        &self.error
+                    let empty = if let Some(error) = &self.error {
+                        error.message()
                     } else if data.summary {
-                        "等待采集"
+                        tr("等待采集", "Waiting for data")
                     } else {
-                        "没有匹配的进程"
+                        tr("没有匹配的进程", "No matching processes")
                     };
                     body = body.push(container(text(empty).size(13).color(DIM)).padding(14));
                 }
@@ -951,7 +999,7 @@ impl Monitor {
                                     container(
                                         row![
                                             icon("Pencil", 13, DIM),
-                                            text("添加备注").size(12).color(DIM)
+                                            text(tr("添加备注", "Add note")).size(12).color(DIM)
                                         ]
                                         .spacing(5)
                                         .align_y(Alignment::Center),
@@ -1034,9 +1082,9 @@ impl Monitor {
         let cols = &self.active().columns;
         let mut body = column![
             row![
-                heading("SlidersHorizontal", "选择显示的列"),
+                heading("SlidersHorizontal", tr("选择显示的列", "Choose columns")),
                 space::horizontal(),
-                action("恢复默认", Msg::Reset)
+                action(tr("恢复默认", "Reset"), Msg::Reset)
             ]
             .align_y(Alignment::Center),
             line(),
@@ -1045,13 +1093,13 @@ impl Monitor {
         if let Some(key) = field
             && cols.len() > 1
             && cols.contains(&key)
-            && let Some(&(_, label, _)) = FIELDS.iter().find(|&&(name, _, _)| name == key)
+            && let Some(spec) = FIELDS.iter().find(|spec| spec.0 == key)
         {
             body = body.push(
                 button(
                     row![
                         icon("EyeOff", 14, BLUE),
-                        text(format!("隐藏此列 · {label}")).size(13)
+                        text(trf!("隐藏此列 · {}", "Hide column · {}", spec.label())).size(13)
                     ]
                     .align_y(Alignment::Center)
                     .spacing(6),
@@ -1062,7 +1110,8 @@ impl Monitor {
         }
         for chunk in FIELDS.chunks(3) {
             let mut line = Row::new().spacing(10);
-            for &(key, label, _) in chunk {
+            for &spec in chunk {
+                let (key, label, _) = spec.layout();
                 let selected = cols.contains(&key);
                 let cb = checkbox(selected)
                     .label(label)
@@ -1078,30 +1127,41 @@ impl Monitor {
             body = body.push(line);
         }
         card(
-            body.push(row![space::horizontal(), action("完成", Msg::Close)])
-                .width(Fill),
-            450.,
+            body.push(row![
+                space::horizontal(),
+                action(tr("完成", "Done"), Msg::Close)
+            ])
+            .width(Fill),
+            if english() { 540. } else { 450. },
             false,
         )
     }
 
     fn details(&self) -> View<'_> {
         let Some(id) = self.selected else {
-            return container(text("选择一个进程查看详情").color(DIM).size(13))
-                .padding(8)
-                .into();
+            return container(
+                text(tr(
+                    "选择一个进程查看详情",
+                    "Select a process to see details",
+                ))
+                .color(DIM)
+                .size(13),
+            )
+            .padding(8)
+            .into();
         };
         let mut facts = Row::new().spacing(12).align_y(Alignment::Center);
         let p = self.current();
         if let Some(p) = p {
             facts = facts.push(text(&p.command).color(INK).font(face()).size(14))
-                .push(text(format!("PID {}    父 PID {}    线程 {}    CPU {:.1}%    常驻内存 {}    虚拟内存 {}    已运行 {}",
+                .push(text(trf!("PID {}    父 PID {}    线程 {}    CPU {:.1}%    常驻内存 {}    虚拟内存 {}    已运行 {}",
+                    "PID {}    Parent PID {}    Threads {}    CPU {:.1}%    Resident RAM {}    Virtual memory {}    Elapsed {}",
                     p.pid,p.cell("ppid"),p.cell("threads"),p.cpu,p.cell("rss"),p.cell("vms"),p.cell("elapsed"))).color(INK).size(13));
         } else {
             let info = if self.frame().summary {
-                "正在读取"
+                tr("正在读取", "Loading")
             } else {
-                "已离开列表"
+                tr("已离开列表", "No longer listed")
             };
             facts = facts.push(
                 text(format!("PID {}  ·  {info}", id.1))
@@ -1113,18 +1173,21 @@ impl Monitor {
             .and_then(|p| p.cmdline.as_deref())
             .filter(|s| !s.is_empty());
         let fallback = if self.frame().detailed {
-            "无命令行或无权限"
+            tr(
+                "无命令行或无权限",
+                "Command line unavailable or access denied",
+            )
         } else {
-            "正在读取…"
+            tr("正在读取…", "Loading…")
         };
         let valid = id.0 > 0 && id.1 > 0 && id.2 != u64::MAX;
         let saved = self.notes.get(&id).map_or("", String::as_str);
         let note = self.drafts.get(&id).map_or(saved, String::as_str);
         let editor = text_input(
             if valid {
-                "进程用途"
+                tr("进程用途", "What does this process do?")
             } else {
-                "无法确认进程启动时间"
+                tr("无法确认进程启动时间", "Process start time unavailable")
             },
             note,
         )
@@ -1139,7 +1202,7 @@ impl Monitor {
         };
         let pending = self.writing.contains_key(&id);
         let copy = button(
-            row![icon("Copy", 14, MUTED), text("复制").size(13)]
+            row![icon("Copy", 14, MUTED), text(tr("复制", "Copy")).size(13)]
                 .align_y(Alignment::Center)
                 .spacing(6),
         )
@@ -1154,7 +1217,10 @@ impl Monitor {
             scrollable(facts).horizontal().width(Fill).height(27),
             row![
                 icon("SquareTerminal", 15, MUTED),
-                text("命令行").size(13).color(DIM).width(48),
+                text(tr("命令行", "Command line"))
+                    .size(13)
+                    .color(DIM)
+                    .width(if english() { 96 } else { 48 }),
                 scrollable(
                     text(args.unwrap_or(fallback))
                         .wrapping(text::Wrapping::None)
@@ -1170,7 +1236,10 @@ impl Monitor {
             .spacing(5),
             row![
                 icon("Pencil", 15, MUTED),
-                text("备注").size(13).color(DIM).width(44),
+                text(tr("备注", "Note"))
+                    .size(13)
+                    .color(DIM)
+                    .width(if english() { 92 } else { 44 }),
                 editor,
                 text(format!("{} / 50", note.chars().count()))
                     .size(12)
@@ -1178,7 +1247,12 @@ impl Monitor {
                 button(
                     row![
                         icon("Save", 14, Color::WHITE),
-                        text(if pending { "保存中" } else { "保存" }).size(13)
+                        text(if pending {
+                            tr("保存中", "Saving…")
+                        } else {
+                            tr("保存", "Save")
+                        })
+                        .size(13)
                     ]
                     .align_y(Alignment::Center)
                     .spacing(6)
@@ -1203,23 +1277,21 @@ impl Monitor {
         }
         let data = self.frame();
         let (running, threads) = data.totals();
-        let status = if !self.error.is_empty() {
-            "采样失败"
+        let (status, tone) = if self.error.is_some() {
+            (tr("采样失败", "Update failed"), DIM)
         } else if self.paused() {
-            "已暂停"
+            (tr("已暂停", "Paused"), DIM)
         } else if data.summary {
-            "等待采集"
+            (tr("等待采集", "Waiting for data"), DIM)
         } else {
-            "实时"
+            (tr("实时", "Live"), GREEN)
         };
         let top = row![
             icon("Activity", 18, BLUE),
-            title("进程管理器"),
+            title(tr("进程管理器", "Process Manager")),
             clip(&self.key, Fill, DIM),
-            dot(if status == "实时" { GREEN } else { DIM }),
-            text(status)
-                .size(13)
-                .color(if status == "实时" { GREEN } else { DIM }),
+            dot(tone),
+            text(status).size(13).color(tone),
             divider(16.),
             glyph_button(
                 if self.expanded {
@@ -1245,19 +1317,36 @@ impl Monitor {
             ),
             divider(31.),
             icon("MemoryStick", 16, BLUE),
-            text(format!("内存   {:.1}%", data.memory.percent()))
-                .size(14)
-                .color(BLUE),
+            text(trf!(
+                "内存   {:.1}%",
+                "Memory   {:.1}%",
+                data.memory.percent()
+            ))
+            .size(14)
+            .color(BLUE),
             Plot::draw_widget(
                 vec![(BLUE, self.charts.memory.iter().copied().collect())],
                 33,
                 true
             ),
             divider(31.),
-            text(format!(
-                "{} 个进程　{running} 个运行中　{threads} 个线程",
-                data.process_count
-            ))
+            text(if english() {
+                format!(
+                    "{} {}   {running} running   {threads} {}",
+                    data.process_count,
+                    if data.process_count == 1 {
+                        "process"
+                    } else {
+                        "processes"
+                    },
+                    if threads == 1 { "thread" } else { "threads" }
+                )
+            } else {
+                format!(
+                    "{} 个进程　{running} 个运行中　{threads} 个线程",
+                    data.process_count
+                )
+            })
             .color(INK)
             .size(14)
         ]

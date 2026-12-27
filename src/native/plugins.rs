@@ -1,5 +1,6 @@
 //! Data-only renderer for independently installed API 2 plugins.
 use crate::components::{Command, Filter, View};
+use crate::i18n::{english, tr};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -153,14 +154,20 @@ impl Plugins {
     pub fn update(&mut self, id: u64, msg: Msg) -> Vec<Value> {
         match msg {
             Msg::Choose | Msg::Disconnect if self.sessions.keys().any(|&sid| self.dirty(sid)) => {
-                vec![toast("先完成或取消插件中的编辑")]
+                vec![toast(tr(
+                    "先完成或取消插件中的编辑",
+                    "Save or cancel your plugin edits first",
+                ))]
             }
             Msg::Choose => vec![json!({"op":"choosePlugins"})],
             Msg::Disconnect => vec![json!({"op":"removePlugins"})],
             Msg::Enable(key) if self.catalog.contains_key(&key) => {
                 if !self.enabled.contains(&key) {
                     if self.enabled.len() >= 24 {
-                        return vec![toast("最多添加 24 个插件标签")];
+                        return vec![toast(tr(
+                            "最多添加 24 个插件标签",
+                            "You can open up to 24 plugin tabs",
+                        ))];
                     }
                     self.enabled.push(key.clone());
                 }
@@ -172,7 +179,10 @@ impl Plugins {
                         .values()
                         .any(|boards| boards.get(&key).is_some_and(|b| b.dirty(p)))
                 }) {
-                    return vec![toast("先完成或取消组件中的编辑")];
+                    return vec![toast(tr(
+                        "先完成或取消组件中的编辑",
+                        "Save or cancel your plugin edits first",
+                    ))];
                 }
                 self.enabled.retain(|k| k != &key);
                 for group in self.sessions.values_mut() {
@@ -202,7 +212,7 @@ impl Plugins {
             "localPlugin" if id == 0 => {
                 let meta = &m["meta"];
                 let Ok(view) = serde_json::from_value::<View>(m["view"].clone()) else {
-                    return vec![toast("无法加载插件视图")];
+                    return vec![toast(tr("无法加载插件视图", "Could not load plugin view"))];
                 };
                 self.catalog.insert(
                     format!("extra-{}", scalar(&meta["tab"])),
@@ -224,7 +234,10 @@ impl Plugins {
                     return vec![
                         self.save_tabs(),
                         open("files"),
-                        toast("插件目录已更改，请重启应用"),
+                        toast(tr(
+                            "插件目录已更改，请重启应用",
+                            "Plugin folder changed. Restart ReefSSH.",
+                        )),
                     ];
                 }
             }
@@ -468,20 +481,36 @@ impl Board {
             let value = value.trim();
             if value.is_empty() || (!f.choices.is_empty() && !f.choices.iter().any(|s| s == value))
             {
-                self.error = format!("请填写{}", f.title);
+                self.error = if english() {
+                    format!("Enter {}", f.title)
+                } else {
+                    format!("请填写{}", f.title)
+                };
                 return None;
             }
             args[&f.key] = if f.number {
                 let Ok(n) = value.parse::<u16>() else {
-                    self.error = format!("{}应为 1 至 65535 的整数", f.title);
+                    self.error = if english() {
+                        format!("{} must be an integer from 1 to 65535", f.title)
+                    } else {
+                        format!("{}应为 1 至 65535 的整数", f.title)
+                    };
                     return None;
                 };
                 if n == 0 {
-                    self.error = format!("{}不能为零", f.title);
+                    self.error = if english() {
+                        format!("{} cannot be zero", f.title)
+                    } else {
+                        format!("{}不能为零", f.title)
+                    };
                     return None;
                 }
                 if f.protect && (n == 22 || n == port) {
-                    self.error = "不能修改 SSH 管理端口".into();
+                    self.error = tr(
+                        "不能修改 SSH 管理端口",
+                        "Cannot change the SSH management port",
+                    )
+                    .into();
                     return None;
                 }
                 json!(n)
@@ -526,13 +555,16 @@ impl Board {
             self.preferred_name = None;
             self.error = m["text"]
                 .as_str()
-                .unwrap_or("读取失败，请核对权限")
+                .unwrap_or(tr(
+                    "读取失败，请核对权限",
+                    "Could not read. Check your permissions.",
+                ))
                 .to_owned();
             self.sampling = None;
             return;
         }
         let Some(items) = m["items"].as_array() else {
-            self.error = "响应格式无效".into();
+            self.error = tr("响应格式无效", "Invalid response format").into();
             self.sampling = None;
             return;
         };
@@ -555,7 +587,7 @@ impl Board {
                         editor.preview = Some(first.clone());
                         editor.reviewing = true;
                     } else {
-                        self.error = "预览无效，请重试".into();
+                        self.error = tr("预览无效，请重试", "Invalid preview. Try again.").into();
                     }
                 }
                 return;
@@ -568,7 +600,7 @@ impl Board {
                             editor.page =
                                 message.lines().count().saturating_sub(1) / display::TEXT_PAGE;
                         } else {
-                            self.error = "响应中缺少文本".into();
+                            self.error = tr("响应中缺少文本", "Missing text in response").into();
                         }
                     }
                     return;
@@ -581,7 +613,7 @@ impl Board {
                                 self.header["note"] = first["note"].clone();
                             }
                         } else {
-                            self.error = "采样格式无效".into();
+                            self.error = tr("采样格式无效", "Invalid sample format").into();
                             self.sampling = None;
                         }
                     }
@@ -616,7 +648,11 @@ impl Board {
                         .as_ref()
                         .is_some_and(|expected| first[&v.selector] != *expected))
             {
-                self.error = "返回的区域与请求不符，请刷新".into();
+                self.error = tr(
+                    "返回的区域与请求不符，请刷新",
+                    "Unexpected zone. Refresh and try again.",
+                )
+                .into();
                 return;
             }
             self.rows = rows.clone();
@@ -631,7 +667,7 @@ impl Board {
             );
             self.notice = scalar(&first["message"]);
         } else {
-            self.error = "列表格式无效".into();
+            self.error = tr("列表格式无效", "Invalid list format").into();
             return;
         }
         self.selected = self

@@ -1,3 +1,4 @@
+use crate::i18n::{english, tr};
 use crate::native::{icons::icon, view::input_style};
 use iced::widget::{
     button, column, container, progress_bar, row, scrollable, space, text, text_input,
@@ -42,12 +43,12 @@ impl State {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Working => "传输中",
-            Self::Retrying => "正在重试",
-            Self::Paused => "已暂停",
-            Self::Failed => "传输失败",
-            Self::Waiting => "等待恢复",
-            Self::Complete => "已完成",
+            Self::Working => tr("传输中", "Active"),
+            Self::Retrying => tr("正在重试", "Retrying"),
+            Self::Paused => tr("已暂停", "Paused"),
+            Self::Failed => tr("传输失败", "Failed"),
+            Self::Waiting => tr("等待恢复", "Waiting"),
+            Self::Complete => tr("已完成", "Done"),
         }
     }
 }
@@ -244,9 +245,11 @@ impl Transfers {
             }
         }
         match (up, down) {
-            (true, true) => Some("正在上传和下载文件".into()),
-            (false, true) => Some("正在下载文件".into()),
-            (true, false) => Some("正在上传文件".into()),
+            (true, true) => {
+                Some(tr("正在上传和下载文件", "Uploads and downloads in progress").into())
+            }
+            (false, true) => Some(tr("正在下载文件", "Downloads in progress").into()),
+            (true, false) => Some(tr("正在上传文件", "Uploads in progress").into()),
             _ => None,
         }
     }
@@ -267,11 +270,17 @@ impl Transfers {
         if active == 0 {
             return if pending == 0 {
                 String::new()
+            } else if english() {
+                format!("{pending} pending")
             } else {
                 format!("{pending} 项待处理")
             };
         }
-        let mut label = format!("{active} 项传输中");
+        let mut label = if english() {
+            format!("{active} active")
+        } else {
+            format!("{active} 项传输中")
+        };
         if active == 1
             && let Some(p) = percent
         {
@@ -292,7 +301,7 @@ impl Transfers {
                 self.forgetting = None;
                 for task in self.tasks.iter_mut().filter(|t| t.state.active()) {
                     task.state = State::Waiting;
-                    task.text = "连接已断开，重连后可恢复".into();
+                    task.text.clear();
                     task.speed = 0;
                     task.sample = None;
                 }
@@ -431,7 +440,7 @@ impl Transfers {
                         };
                         let Some(kib) = l.kib() else {
                             return vec![
-                                json!({"op":"toast","text":"限速为 1 KiB/s 至 1024 MiB/s，0 不限速"}),
+                                json!({"op":"toast","text":tr("限速为 1 KiB/s 至 1024 MiB/s，0 不限速", "Enter 1 KiB/s to 1024 MiB/s, or 0 for no limit.")}),
                             ];
                         };
                         self.limit = None;
@@ -463,9 +472,19 @@ impl Transfers {
             &t.label
         };
         let (kind, symbol, ink, fill) = if t.download() {
-            ("下载", "Download", color!(0x0b67cb), color!(0xe9f3ff))
+            (
+                tr("下载", "Download"),
+                "Download",
+                color!(0x0b67cb),
+                color!(0xe9f3ff),
+            )
         } else {
-            ("上传", "Upload", color!(0x007c66), color!(0xe5f7f1))
+            (
+                tr("上传", "Upload"),
+                "Upload",
+                color!(0x007c66),
+                color!(0xe5f7f1),
+            )
         };
         let badge = container(
             row![icon(symbol, 14, ink), text(kind).size(12).color(ink)]
@@ -496,27 +515,35 @@ impl Transfers {
         .align_y(Alignment::Center)
         .spacing(6);
         if done {
-            head = head.push(action("X", "清除", Msg::Clear(key.clone())));
+            head = head.push(action("X", tr("清除", "Clear"), Msg::Clear(key.clone())));
         } else if self.connected {
             if t.state.active() {
-                head = head.push(action("Pause", "暂停", Msg::Pause(key.clone())));
+                head = head.push(action(
+                    "Pause",
+                    tr("暂停", "Pause"),
+                    Msg::Pause(key.clone()),
+                ));
             } else {
                 let (glyph, label) = if t.state == State::Failed {
-                    ("RotateCw", "重试")
+                    ("RotateCw", tr("重试", "Retry"))
                 } else {
-                    ("Play", "继续")
+                    ("Play", tr("继续", "Resume"))
                 };
                 head = head
                     .push(action(glyph, label, Msg::Resume(key.clone())))
-                    .push(action("Trash2", "移除", Msg::Forget(key.clone())));
+                    .push(action(
+                        "Trash2",
+                        tr("移除", "Remove"),
+                        Msg::Forget(key.clone()),
+                    ));
             }
         }
         let mut body = column![head].spacing(5);
         if !t.destination.is_empty() {
             let target = if t.download() {
-                "本地目录"
+                tr("本地目录", "Local folder")
             } else {
-                "远程目录"
+                tr("远程目录", "Remote folder")
             };
             body = body.push(
                 text(format!("{target}　{}", t.destination))
@@ -546,9 +573,18 @@ impl Transfers {
             stats = stats.push(text(format!("{}/s", bytes(t.speed))).size(12).color(status));
         }
         body = body.push(progress).push(stats);
-        let mut files = format!("已完成 {} 项", t.finished);
+        let mut files = if english() {
+            format!("{} completed", t.finished)
+        } else {
+            format!("已完成 {} 项", t.finished)
+        };
         if !done {
-            files.push_str(&format!(" · 剩余 {} 项", t.remaining));
+            let remaining = if english() {
+                format!(" · {} remaining", t.remaining)
+            } else {
+                format!(" · 剩余 {} 项", t.remaining)
+            };
+            files.push_str(&remaining);
         }
         if !t.name.is_empty() && &t.name != title {
             files.push_str(&format!("　{}", t.name));
@@ -565,14 +601,18 @@ impl Transfers {
         ]
         .align_y(Alignment::Center);
         if t.download() && self.connected && !done {
-            detail = detail.push(action("Gauge", "限速", Msg::Limit(key.clone())));
+            detail = detail.push(action(
+                "Gauge",
+                tr("限速", "Speed limit"),
+                Msg::Limit(key.clone()),
+            ));
         }
         body = body.push(detail);
         if let Some(l) = self.limit.as_ref().filter(|l| &l.key == key) {
             body = body.push(
                 row![
                     space::horizontal(),
-                    text_input("0 不限速", &l.amount)
+                    text_input(tr("0 不限速", "0 = unlimited"), &l.amount)
                         .size(12)
                         .padding([5, 7])
                         .width(102)
@@ -584,20 +624,28 @@ impl Transfers {
                         if l.mib { "MiB/s" } else { "KiB/s" },
                         Msg::Unit
                     ),
-                    action("Check", "应用", Msg::Apply(key.clone())),
-                    action("", "取消", Msg::Cancel)
+                    action("Check", tr("应用", "Apply"), Msg::Apply(key.clone())),
+                    action("", tr("取消", "Cancel"), Msg::Cancel)
                 ]
                 .align_y(Alignment::Center)
                 .spacing(5),
             );
         }
+        let message = if t.state == State::Waiting && t.text.is_empty() && !self.connected {
+            tr(
+                "连接已断开，重连后可恢复",
+                "Disconnected. Reconnect to resume.",
+            )
+        } else {
+            t.text.as_str()
+        };
         if matches!(
             t.state,
             State::Failed | State::Waiting | State::Retrying | State::Paused
-        ) && !t.text.is_empty()
+        ) && !message.is_empty()
         {
             body = body.push(
-                text(&t.text)
+                text(message)
                     .size(12)
                     .color(status)
                     .wrapping(text::Wrapping::WordOrGlyph),
@@ -608,12 +656,19 @@ impl Transfers {
                 container(
                     row![
                         icon("CircleAlert", 15, color!(0xb67723)),
-                        text("移除续传记录并保留文件？")
-                            .size(12)
-                            .color(color!(0x81521a))
-                            .width(Fill),
-                        action("", "取消", Msg::Cancel),
-                        action("", "确认移除", Msg::ConfirmForget(key.clone()))
+                        text(tr(
+                            "移除续传记录并保留文件？",
+                            "Remove the resume record and keep the files?"
+                        ))
+                        .size(12)
+                        .color(color!(0x81521a))
+                        .width(Fill),
+                        action("", tr("取消", "Cancel"), Msg::Cancel),
+                        action(
+                            "",
+                            tr("确认移除", "Remove"),
+                            Msg::ConfirmForget(key.clone())
+                        )
                     ]
                     .align_y(Alignment::Center)
                     .spacing(5),
@@ -631,10 +686,13 @@ impl Transfers {
     pub fn view<'a>(&'a self, host: &'a str) -> Element<'a, Msg> {
         let head = row![
             icon("ArrowRightLeft", 16, BLUE),
-            text("传输").size(14).color(INK).font(Font {
-                weight: font::Weight::Semibold,
-                ..super::ui_font()
-            }),
+            text(tr("传输", "Transfers"))
+                .size(14)
+                .color(INK)
+                .font(Font {
+                    weight: font::Weight::Semibold,
+                    ..super::ui_font()
+                }),
             container(space())
                 .width(1)
                 .height(15)
@@ -647,8 +705,12 @@ impl Transfers {
             )
             .width(Fill)
             .clip(true),
-            action("FolderOpen", "打开下载目录", Msg::Downloads),
-            action("ChevronDown", "收起", Msg::Hide)
+            action(
+                "FolderOpen",
+                tr("打开下载目录", "Downloads"),
+                Msg::Downloads
+            ),
+            action("ChevronDown", tr("收起", "Collapse"), Msg::Hide)
         ]
         .align_y(Alignment::Center)
         .spacing(6);
@@ -663,7 +725,7 @@ impl Transfers {
                 container(
                     row![
                         icon("Files", 21, color!(0x90aac7)),
-                        text("暂无传输任务").size(14).color(DIM)
+                        text(tr("暂无传输任务", "No transfers")).size(14).color(DIM)
                     ]
                     .align_y(Alignment::Center)
                     .spacing(8),
@@ -687,8 +749,11 @@ impl Transfers {
             }
             let pending = self.tasks.len() - running - done;
             let mut counts = Vec::new();
-            for (label, n) in [("传输中", running), ("待处理", pending), ("已完成", done)]
-            {
+            for (label, n) in [
+                (tr("传输中", "Active"), running),
+                (tr("待处理", "Pending"), pending),
+                (tr("已完成", "Done"), done),
+            ] {
                 if n > 0 {
                     counts.push(format!("{label} {n}"));
                 }
@@ -699,7 +764,11 @@ impl Transfers {
             ]
             .align_y(Alignment::Center);
             if done > 0 {
-                foot = foot.push(action("Eraser", "清除已完成", Msg::ClearDone));
+                foot = foot.push(action(
+                    "Eraser",
+                    tr("清除已完成", "Clear done"),
+                    Msg::ClearDone,
+                ));
             }
             panel = panel
                 .push(scrollable(list).height(Fill).width(Fill))
@@ -746,6 +815,20 @@ mod tests {
     fn progress(id: &str, state: &str, direction: &str) -> Value {
         json!({"type":"transferTask","key":id,"state":state,"direction":direction,
             "name":"中文.txt","total":8192,"done":2048,"limit":2048})
+    }
+
+    #[test]
+    fn transfer_status_follows_language_and_preserves_file_names() {
+        let mut ui = Transfers::default();
+        ui.receive(&progress("a", "working", "download"));
+        crate::i18n::Language::English.activate();
+        assert_eq!(ui.pending().as_deref(), Some("Downloads in progress"));
+        assert!(ui.status().starts_with("1 active"));
+        assert_eq!(ui.tasks[0].name, "中文.txt");
+        ui.receive(&json!({"type":"closed"}));
+        assert_eq!(ui.status(), "1 pending");
+        crate::i18n::Language::Chinese.activate();
+        assert_eq!(ui.status(), "1 项待处理");
     }
 
     #[test]

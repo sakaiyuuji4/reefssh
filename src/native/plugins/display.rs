@@ -13,6 +13,21 @@ use std::cmp::Ordering;
 
 pub(super) const TEXT_PAGE: usize = 120;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FilterChoice {
+    All,
+    Plugin(String),
+}
+
+impl std::fmt::Display for FilterChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::All => tr("全部", "All"),
+            Self::Plugin(title) => title.as_str(),
+        })
+    }
+}
+
 fn both() -> scrollable::Direction {
     scrollable::Direction::Both {
         vertical: Default::default(),
@@ -47,8 +62,9 @@ fn format_cell(col: &Column, v: &Value) -> String {
         ("time", Some(n)) => {
             let seconds = n.max(0.) as u64;
             format!(
-                "{}天 {:02}:{:02}",
+                "{}{} {:02}:{:02}",
                 seconds / 86400,
+                tr("天", "d"),
                 (seconds / 3600) % 24,
                 (seconds / 60) % 60
             )
@@ -75,11 +91,15 @@ fn format_cell(col: &Column, v: &Value) -> String {
 
 fn pager(index: usize, len: usize, action: fn(usize) -> Event) -> Element<'static, Event> {
     row![
-        line("上一页", action(index.saturating_sub(1)), index > 0),
+        line(
+            tr("上一页", "Previous"),
+            action(index.saturating_sub(1)),
+            index > 0
+        ),
         text(format!("{} / {}", index + 1, len))
             .size(12)
             .color(color!(0x657d95)),
-        line("下一页", action(index + 1), index + 1 < len)
+        line(tr("下一页", "Next"), action(index + 1), index + 1 < len)
     ]
     .spacing(3)
     .align_y(Alignment::Center)
@@ -91,7 +111,9 @@ impl Plugins {
         let mut body = column![
             row![
                 icon("LayoutGrid", 16, color!(0x126cda)),
-                text("添加组件").size(15).color(color!(0x142e49))
+                text(tr("添加组件", "Add component"))
+                    .size(15)
+                    .color(color!(0x142e49))
             ]
             .spacing(7)
             .align_y(Alignment::Center),
@@ -102,13 +124,19 @@ impl Plugins {
         ]
         .spacing(8);
         if self.restart {
-            return container(body.push(text("重启应用后生效").size(13)))
-                .width(Fill)
-                .padding(12)
-                .into();
+            return container(
+                body.push(text(tr("重启应用后生效", "Restart ReefSSH to apply changes.")).size(13)),
+            )
+            .width(Fill)
+            .padding(12)
+            .into();
         }
         if self.catalog.is_empty() {
-            body = body.push(text("未加载插件").size(13).color(color!(0x627c99)));
+            body = body.push(
+                text(tr("未加载插件", "No plugins loaded"))
+                    .size(13)
+                    .color(color!(0x627c99)),
+            );
         }
         for (key, p) in &self.catalog {
             let enabled = self.enabled.contains(key);
@@ -135,9 +163,16 @@ impl Plugins {
                     .on_press(open)
                     .width(Fill)
                     .padding([4, 3]),
-                    button(text(if enabled { "移除" } else { "添加" }).size(13))
-                        .style(secondary_style)
-                        .on_press(action)
+                    button(
+                        text(if enabled {
+                            tr("移除", "Remove")
+                        } else {
+                            tr("添加", "Add")
+                        })
+                        .size(13)
+                    )
+                    .style(secondary_style)
+                    .on_press(action)
                 ]
                 .align_y(Alignment::Center),
             );
@@ -146,7 +181,7 @@ impl Plugins {
             button(
                 row![
                     icon("FolderOpen", 16, color!(0x126cda)),
-                    text("选择插件目录").size(13)
+                    text(tr("选择插件目录", "Choose plugin folder")).size(13)
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center)
@@ -157,7 +192,7 @@ impl Plugins {
         .spacing(8);
         if !self.directory.is_empty() {
             tools = tools.push(
-                button(text("断开目录").size(13))
+                button(text(tr("断开目录", "Disconnect")).size(13))
                     .style(secondary_style)
                     .on_press(Msg::Disconnect),
             );
@@ -173,10 +208,10 @@ impl Plugins {
 
     pub fn view(&self, id: u64, pane: &str) -> Element<'_, Msg> {
         let Some(p) = self.catalog.get(pane) else {
-            return text("组件未加载").into();
+            return text(tr("组件未加载", "Plugin not loaded")).into();
         };
         let Some(b) = self.sessions.get(&id).and_then(|s| s.get(pane)) else {
-            return text("正在读取…").into();
+            return text(tr("正在读取…", "Loading…")).into();
         };
         let host = self.hosts.get(&id).map_or("", |(s, _)| s.as_str());
         let key = pane.to_owned();
@@ -221,31 +256,40 @@ impl Board {
         }
         if v.reader.is_empty() {
             tools = tools.push(
-                text_input("搜索", &self.query)
+                text_input(tr("搜索", "Search"), &self.query)
                     .on_input(Event::Query)
                     .width(138)
                     .size(13)
                     .padding(5),
             );
             if !v.filters.is_empty() {
-                let mut labels = vec!["全部".to_owned()];
-                labels.extend(v.filters.iter().map(|f| f.title.clone()));
+                let mut labels = vec![FilterChoice::All];
+                labels.extend(
+                    v.filters
+                        .iter()
+                        .map(|f| FilterChoice::Plugin(f.title.clone())),
+                );
                 let selected = if self.filter.is_empty() {
-                    labels[0].clone()
+                    FilterChoice::All
                 } else {
-                    self.filter.clone()
+                    FilterChoice::Plugin(self.filter.clone())
                 };
                 tools = tools.push(
-                    pick_list(labels, Some(selected), Event::Filter)
-                        .text_size(13)
-                        .padding(4),
+                    pick_list(labels, Some(selected), |item| {
+                        Event::Filter(match item {
+                            FilterChoice::All => String::new(),
+                            FilterChoice::Plugin(value) => value,
+                        })
+                    })
+                    .text_size(13)
+                    .padding(4),
                 );
             }
         }
-        tools = tools.push(line("刷新", Event::Refresh, idle));
+        tools = tools.push(line(tr("刷新", "Refresh"), Event::Refresh, idle));
         for (i, c) in v.commands.iter().enumerate().filter(|(_, c)| !c.row) {
             if self.sampling == Some(i) {
-                tools = tools.push(bar("停止监控", Event::Stop, true));
+                tools = tools.push(bar(tr("停止监控", "Stop monitoring"), Event::Stop, true));
             } else {
                 let enabled = idle && self.error.is_empty() && self.attempted;
                 let e = Event::Run(i, None, self.generation);
@@ -257,7 +301,11 @@ impl Board {
             }
         }
         if self.pending.is_some() {
-            tools = tools.push(text("读取中…").size(12).color(color!(0x728599)));
+            tools = tools.push(
+                text(tr("读取中…", "Loading…"))
+                    .size(12)
+                    .color(color!(0x728599)),
+            );
         }
         let mut form = column![
             scrollable(tools).direction(scrollable::Direction::Horizontal(Default::default()))
@@ -292,7 +340,7 @@ impl Board {
                 let name = scalar(&item["name"]);
                 let short = name.rsplit('/').next().unwrap_or_default();
                 let title = if item["main"] == true {
-                    format!("主配置 · {short}")
+                    format!("{} · {short}", tr("主配置", "Main config"))
                 } else {
                     short.to_owned()
                 };
@@ -315,7 +363,7 @@ impl Board {
                 let content = item[&v.reader].as_str().unwrap_or_default();
                 let title = row![
                     text(path).size(13).width(Fill),
-                    line("复制", Event::Copy, true)
+                    line(tr("复制", "Copy"), Event::Copy, true)
                 ]
                 .align_y(Alignment::Center);
                 form = form.push(
@@ -395,7 +443,7 @@ impl Board {
                     .on_press(Event::Sort(col.key.clone())),
             );
         }
-        heading = heading.push(text("操作").size(13).width(207));
+        heading = heading.push(text(tr("操作", "Actions")).size(13).width(207));
         let mut table = column![
             container(heading)
                 .padding([2, 4])
@@ -443,7 +491,7 @@ impl Board {
             };
         }
         if ids.is_empty() && self.pending.is_none() {
-            table = table.push(text("暂无记录").size(13));
+            table = table.push(text(tr("暂无记录", "No records")).size(13));
         }
         let mut result = column![
             scrollable(table)
@@ -455,7 +503,16 @@ impl Board {
         if pages > 1 {
             result = result.push(
                 row![
-                    text(format!("共 {} 项", ids.len())).size(12),
+                    text(if english() {
+                        format!(
+                            "{} {}",
+                            ids.len(),
+                            if ids.len() == 1 { "item" } else { "items" }
+                        )
+                    } else {
+                        format!("共 {} 项", ids.len())
+                    })
+                    .size(12),
                     space().width(Fill),
                     pager(page, pages, Event::Page)
                 ]
@@ -472,12 +529,16 @@ impl Board {
             text(format!("{} · {}", p.name, action.title)).size(15),
             text(host).size(13).color(color!(0x637891)),
             space().width(Fill),
-            line("返回", Event::Cancel, true)
+            line(tr("返回", "Back"), Event::Cancel, true)
         ]
         .align_y(Alignment::Center)
         .spacing(12);
         if action.result == "text" {
-            top = top.push(line("复制", Event::Copy, editor.output.is_some()));
+            top = top.push(line(
+                tr("复制", "Copy"),
+                Event::Copy,
+                editor.output.is_some(),
+            ));
         }
         let mut form = column![top].spacing(6);
         if let Some(args) = editor.params.as_object() {
@@ -509,16 +570,16 @@ impl Board {
             tools = tools
                 .push(line(
                     if editor.wrap {
-                        "取消换行"
+                        tr("取消换行", "Disable wrapping")
                     } else {
-                        "自动换行"
+                        tr("自动换行", "Wrap lines")
                     },
                     Event::Wrap,
                     true,
                 ))
-                .push(bar("刷新", Event::Submit, !busy));
+                .push(bar(tr("刷新", "Refresh"), Event::Submit, !busy));
             if busy {
-                tools = tools.push(text("读取中…").size(12));
+                tools = tools.push(text(tr("读取中…", "Loading…")).size(12));
             }
             form = form.push(tools);
             if let Some(value) = &editor.output {
@@ -563,18 +624,18 @@ impl Board {
             );
         }
         if busy {
-            form = form.push(text("处理中…").size(13));
+            form = form.push(text(tr("处理中…", "Working…")).size(13));
         } else if editor.reviewing && !action.confirm.is_empty() {
             form = form
                 .push(text(&action.confirm).size(13).color(color!(0xab5428)))
                 .push(
                     row![
-                        line("取消", Event::Cancel, true),
+                        line(tr("取消", "Cancel"), Event::Cancel, true),
                         bar(
                             if action.preview.is_empty() {
-                                "确认执行"
+                                tr("确认执行", "Run")
                             } else {
-                                "确认写入并校验"
+                                tr("确认写入并校验", "Save and verify")
                             },
                             Event::Confirm,
                             true
@@ -585,12 +646,12 @@ impl Board {
         } else {
             form = form.push(
                 row![
-                    line("取消", Event::Cancel, true),
+                    line(tr("取消", "Cancel"), Event::Cancel, true),
                     bar(
                         if action.preview.is_empty() {
-                            "下一步"
+                            tr("下一步", "Next")
                         } else {
-                            "预览配置"
+                            tr("预览配置", "Preview config")
                         },
                         Event::Submit,
                         true
@@ -616,7 +677,7 @@ fn read(content: &str, page: usize, wrap: bool) -> Element<'static, Event> {
         .collect::<Vec<_>>()
         .join("\n");
     let label = text(if body.is_empty() {
-        String::from("暂无内容")
+        String::from(tr("暂无内容", "No content"))
     } else {
         body
     })

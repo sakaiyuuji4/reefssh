@@ -63,6 +63,31 @@ pub(super) fn display(value: &str) -> String {
     output
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EntryKind {
+    Folder,
+    Symlink,
+    File,
+    Archive,
+    Text,
+    Config,
+    Script,
+}
+
+impl EntryKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Folder => tr("文件夹", "Folder"),
+            Self::Symlink => tr("符号链接", "Link"),
+            Self::File => tr("文件", "File"),
+            Self::Archive => tr("压缩文件", "Archive"),
+            Self::Text => tr("文本文件", "Text file"),
+            Self::Config => tr("配置文件", "Config file"),
+            Self::Script => tr("脚本文件", "Script"),
+        }
+    }
+}
+
 impl Entry {
     fn parse(item: &Value) -> Option<Self> {
         let name = field(item, "name");
@@ -86,28 +111,28 @@ impl Entry {
         }
     }
 
-    pub fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> EntryKind {
         if self.dir {
-            return "文件夹";
+            return EntryKind::Folder;
         }
         if self.link {
-            return "符号链接";
+            return EntryKind::Symlink;
         }
         let Some((_, suffix)) = self.name.rsplit_once('.') else {
-            return "文件";
+            return EntryKind::File;
         };
         let mut extension = [0; 4];
         let Some(ext) = extension.get_mut(..suffix.len()) else {
-            return "文件";
+            return EntryKind::File;
         };
         ext.copy_from_slice(suffix.as_bytes());
         ext.make_ascii_lowercase();
         match &*ext {
-            b"zip" | b"rar" | b"gz" | b"tar" | b"xz" | b"7z" => "压缩文件",
-            b"txt" | b"md" | b"log" => "文本文件",
-            b"json" | b"xml" | b"yml" | b"yaml" | b"toml" | b"ini" | b"conf" => "配置文件",
-            b"sh" | b"js" | b"py" => "脚本文件",
-            _ => "文件",
+            b"zip" | b"rar" | b"gz" | b"tar" | b"xz" | b"7z" => EntryKind::Archive,
+            b"txt" | b"md" | b"log" => EntryKind::Text,
+            b"json" | b"xml" | b"yml" | b"yaml" | b"toml" | b"ini" | b"conf" => EntryKind::Config,
+            b"sh" | b"js" | b"py" => EntryKind::Script,
+            _ => EntryKind::File,
         }
     }
     pub fn size_text(&self) -> String {
@@ -201,7 +226,7 @@ impl Files {
             b.dir.cmp(&a.dir).then_with(|| {
                 let order = match sort {
                     1 => a.size.cmp(&b.size),
-                    2 => a.kind().cmp(b.kind()),
+                    2 => a.kind().label().cmp(b.kind().label()),
                     3 => a.mtime.cmp(&b.mtime),
                     4 => a.mode.cmp(&b.mode),
                     5 => (a.uid, a.gid).cmp(&(b.uid, b.gid)),
@@ -391,7 +416,10 @@ impl Files {
             }
         }
         if self.partial {
-            effects.push(toast("仅显示部分项目，目录过大或含无效名称"))
+            effects.push(toast(tr(
+                "仅显示部分项目，目录过大或含无效名称",
+                "Partial listing. The folder is too large or contains invalid names.",
+            )))
         }
         effects
     }

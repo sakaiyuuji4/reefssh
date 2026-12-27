@@ -1,5 +1,6 @@
 //! A single login Keychain item protects all locally stored SSH passwords.
 //! Each envelope is version || nonce || ciphertext || tag, authenticated to its profile.
+use crate::i18n::tr;
 use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, MAX_TAG_LEN, NONCE_LEN, Nonce, UnboundKey};
@@ -11,7 +12,12 @@ const MAX_PASSWORD: usize = 16 * 1024;
 const KEY_BYTES: usize = 32;
 
 fn random(bytes: &mut [u8]) -> Result<()> {
-    getrandom::fill(bytes).map_err(|_| anyhow!("系统无法生成安全随机数"))
+    getrandom::fill(bytes).map_err(|_| {
+        anyhow!(tr(
+            "系统无法生成安全随机数",
+            "The system could not generate secure random data"
+        ))
+    })
 }
 
 #[cfg(not(test))]
@@ -85,12 +91,21 @@ fn master_key(create: bool) -> Result<Zeroizing<Vec<u8>>> {
             // Another instance won the first-use race. Never overwrite its key.
             return master_key(false);
         }
-        ensure!(added == 0, "无法在钥匙串中创建 ReefSSH 密钥（{added}）");
+        ensure!(
+            added == 0,
+            crate::trf!(
+                "无法在钥匙串中创建 ReefSSH 密钥（{added}）",
+                "Could not create a ReefSSH key in Keychain ({added})"
+            )
+        );
         return Ok(key);
     }
     ensure!(
         status == 0 && !data.is_null(),
-        "无法读取 ReefSSH 钥匙串密钥（{status}）"
+        crate::trf!(
+            "无法读取 ReefSSH 钥匙串密钥（{status}）",
+            "Could not read the ReefSSH key from Keychain ({status})"
+        )
     );
     // SAFETY: On success the caller owns exactly length bytes until FreeContent.
     // Clear the OS-provided copy even for a malformed item, then release it once.
@@ -104,7 +119,10 @@ fn master_key(create: bool) -> Result<Zeroizing<Vec<u8>>> {
     }
     ensure!(
         length as usize == KEY_BYTES,
-        "钥匙串中的 ReefSSH 密钥长度无效"
+        tr(
+            "钥匙串中的 ReefSSH 密钥长度无效",
+            "Invalid length for the ReefSSH key in Keychain"
+        )
     );
     Ok(key)
 }
@@ -125,11 +143,19 @@ fn cipher(create: bool) -> Result<LessSafeKey> {
     let key = master_key(create)?;
     UnboundKey::new(&AES_256_GCM, &key)
         .map(LessSafeKey::new)
-        .map_err(|_| anyhow!("无法初始化密码加密"))
+        .map_err(|_| {
+            anyhow!(tr(
+                "无法初始化密码加密",
+                "Could not initialize password encryption"
+            ))
+        })
 }
 
 pub(super) fn seal(scope: &[u8], password: &str) -> Result<String> {
-    ensure!((1..=MAX_PASSWORD).contains(&password.len()), "密码长度无效");
+    ensure!(
+        (1..=MAX_PASSWORD).contains(&password.len()),
+        tr("密码长度无效", "Invalid password length")
+    );
     let mut nonce = [0u8; NONCE_LEN];
     random(&mut nonce)?;
     let mut data = Zeroizing::new(Vec::with_capacity(HEADER + password.len() + MAX_TAG_LEN));
@@ -142,19 +168,27 @@ pub(super) fn seal(scope: &[u8], password: &str) -> Result<String> {
             Aad::from(scope),
             &mut data[HEADER..],
         )
-        .map_err(|_| anyhow!("密码加密失败"))?;
+        .map_err(|_| anyhow!(tr("密码加密失败", "Could not encrypt the password")))?;
     data.extend_from_slice(tag.as_ref());
     Ok(STANDARD.encode(&data[..]))
 }
 
 pub(super) fn unseal(scope: &[u8], blob: &str) -> Result<Zeroizing<String>> {
-    let invalid = || anyhow!("无法解密保存的密码，请重新输入");
-    ensure!(blob.len() <= 128 * 1024, "密码密文过长");
+    let invalid = || {
+        anyhow!(tr(
+            "无法解密保存的密码，请重新输入",
+            "Could not decrypt the saved password. Enter it again."
+        ))
+    };
+    ensure!(
+        blob.len() <= 128 * 1024,
+        tr("密码密文过长", "Encrypted password too large")
+    );
     let mut data = Zeroizing::new(STANDARD.decode(blob).map_err(|_| invalid())?);
     let overhead = HEADER + AES_256_GCM.tag_len();
     ensure!(
         data.len() > overhead && data.len() <= overhead + MAX_PASSWORD && data[0] == VERSION,
-        "密码密文格式无效"
+        tr("密码密文格式无效", "Invalid encrypted password format")
     );
     let nonce = Nonce::try_assume_unique_for_key(&data[1..HEADER]).map_err(|_| invalid())?;
     let plain = cipher(false)?

@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use crate::{
     components,
     credentials::Credential,
@@ -127,7 +128,10 @@ impl client::Handler for Server {
         let mut store = self.store.lock().unwrap();
         ensure!(
             store.data.hosts.get(&self.endpoint) == old.as_ref(),
-            "服务器密钥已在其他会话中更新，请重试"
+            tr(
+                "服务器密钥已在其他会话中更新，请重试",
+                "Another session updated the host key. Try again."
+            )
         );
         let before = store.data.encrypted_passwords.len();
         store.change(|data| {
@@ -210,7 +214,7 @@ impl Connection {
         let remember = cmd["rememberPassword"] == true && p.key_path.is_empty();
         let task = rt.spawn(async move {
             let msg = match worker.start(p, (password, remember), size).await {
-                Ok(()) => "会话已结束".to_owned(),
+                Ok(()) => tr("会话已结束", "Session ended").to_owned(),
                 Err(e) => format!("{e:#}"),
             };
             emit(json!({"type":"closed","text":msg}));
@@ -249,21 +253,24 @@ impl Connection {
             "checkForeground" => {
                 let probe = cmd["probe"].as_u64().unwrap_or_default();
                 if let Err(mpsc::error::TrySendError::Closed(_)) = self.foreground.try_send(probe) {
-                    bail!("终端已关闭");
+                    bail!(tr("终端已关闭", "Terminal closed"));
                 }
             }
             "provideSecret" => {
                 let Value::String(value) = cmd["password"].take() else {
-                    bail!("登录凭据格式错误");
+                    bail!(tr("登录凭据格式错误", "Invalid login credentials"));
                 };
                 let value = Zeroizing::new(value);
                 let tx = self
                     .prompt
                     .as_ref()
                     .and_then(|prompt| prompt.lock().unwrap().take())
-                    .context("当前会话没有待确认的登录请求")?;
+                    .context(tr(
+                        "当前会话没有待确认的登录请求",
+                        "No pending login request for this session",
+                    ))?;
                 tx.send((value, cmd["rememberPassword"] == true))
-                    .map_err(|_| anyhow::anyhow!("登录请求已过期"))?;
+                    .map_err(|_| anyhow::anyhow!(tr("登录请求已过期", "Login request expired")))?;
             }
             "trust" => {
                 if let Some(tx) = self.trust.take() {
@@ -305,31 +312,47 @@ impl Connection {
                     true
                 });
             }
-            "input" | "resize" => self
-                .input
-                .try_send(cmd)
-                .map_err(|_| anyhow::anyhow!("终端未连接或输入过快"))?,
-            "component" if self.settings.borrow().low_load => bail!("低负载模式下组件已暂停"),
-            "component" => self
-                .tools
-                .try_send(cmd)
-                .map_err(|_| anyhow::anyhow!("组件连接已断开或队列已满"))?,
-            "download" | "upload" | "transferControl" => self
-                .transfers
-                .try_send(cmd)
-                .map_err(|_| anyhow::anyhow!("传输管理器未连接或队列已满"))?,
+            "input" | "resize" => self.input.try_send(cmd).map_err(|_| {
+                anyhow::anyhow!(tr(
+                    "终端未连接或输入过快",
+                    "Terminal disconnected or input queue full"
+                ))
+            })?,
+            "component" if self.settings.borrow().low_load => bail!(tr(
+                "低负载模式下组件已暂停",
+                "Plugins are paused in low-load mode"
+            )),
+            "component" => self.tools.try_send(cmd).map_err(|_| {
+                anyhow::anyhow!(tr(
+                    "组件连接已断开或队列已满",
+                    "Plugin disconnected or request queue full"
+                ))
+            })?,
+            "download" | "upload" | "transferControl" => {
+                self.transfers.try_send(cmd).map_err(|_| {
+                    anyhow::anyhow!(tr(
+                        "传输管理器未连接或队列已满",
+                        "Transfer manager disconnected or queue full"
+                    ))
+                })?
+            }
             "list" | "tree" | "open" | "mkdir" | "move" | "rename" | "createFile"
             | "permissions" | "chmod" | "preview"
                 if self.settings.borrow().low_load =>
             {
-                bail!("请先退出低负载模式再浏览文件")
+                bail!(tr(
+                    "请先退出低负载模式再浏览文件",
+                    "Turn off low-load mode to browse files"
+                ))
             }
             "list" | "tree" | "open" | "save" | "mkdir" | "move" | "rename" | "createFile"
-            | "permissions" | "chmod" | "preview" => self
-                .file
-                .try_send(cmd)
-                .map_err(|_| anyhow::anyhow!("SFTP 不可用或队列已满"))?,
-            _ => bail!("未知操作"),
+            | "permissions" | "chmod" | "preview" => self.file.try_send(cmd).map_err(|_| {
+                anyhow::anyhow!(tr(
+                    "SFTP 不可用或队列已满",
+                    "SFTP unavailable or request queue full"
+                ))
+            })?,
+            _ => bail!(tr("未知操作", "Unknown action")),
         }
         Ok(())
     }
@@ -351,8 +374,11 @@ async fn ask_secret(prompt: &SecretPrompt, emit: &Emit, reason: &str) -> Result<
     let result = timeout(Duration::from_secs(120), rx).await;
     prompt.lock().unwrap().take();
     result
-        .context("等待输入登录凭据超时")?
-        .context("登录已取消")
+        .context(tr(
+            "等待输入登录凭据超时",
+            "Timed out waiting for login credentials",
+        ))?
+        .context(tr("登录已取消", "Login canceled"))
 }
 
 impl Worker {
@@ -388,17 +414,25 @@ impl Worker {
             tokio::net::TcpStream::connect((p.host.as_str(), p.port)),
         )
         .await
-        .context("连接超时")?
-        .context("无法连接到此主机，请检查地址和端口")?;
+        .context(tr("连接超时", "Connection timed out"))?
+        .context(tr(
+            "无法连接到此主机，请检查地址和端口",
+            "Could not connect. Check the host and port.",
+        ))?;
         socket.set_nodelay(true)?;
         let mut session = timeout(
             Duration::from_secs(125),
             client::connect_stream(Arc::new(config), socket, server),
         )
         .await
-        .context("等待 SSH 握手或确认指纹超时")?
-        .context("SSH 握手未完成")?;
-        let fingerprint = verified.get().context("未确认主机指纹")?;
+        .context(tr(
+            "等待 SSH 握手或确认指纹超时",
+            "Timed out waiting for the SSH handshake or host key verification",
+        ))?
+        .context(tr("SSH 握手未完成", "SSH handshake failed"))?;
+        let fingerprint = verified
+            .get()
+            .context(tr("未确认主机指纹", "Host key fingerprint not verified"))?;
         let auth = if p.key_path.is_empty() {
             // No password is decrypted before check_server_key has verified this host.
             let mut from_store = false;
@@ -416,7 +450,15 @@ impl Worker {
                         }
                         Ok(None) => ask_secret(prompt, &emit, "").await?,
                         Err(_) => {
-                            ask_secret(prompt, &emit, "无法读取已保存的密码，请重新输入").await?
+                            ask_secret(
+                                prompt,
+                                &emit,
+                                tr(
+                                    "无法读取已保存的密码，请重新输入",
+                                    "Could not read the saved password. Enter it again.",
+                                ),
+                            )
+                            .await?
                         }
                     }
                 }
@@ -431,15 +473,17 @@ impl Worker {
                     session.authenticate_password(&p.user, password.as_str()),
                 )
                 .await
-                .context("登录超时")??;
+                .context(tr("登录超时", "Login timed out"))??;
                 if auth.success() {
                     if remember {
                         let result = match save_to {
                             Some(record) => record.save(&storage, &emit, password).await,
-                            None => Err(anyhow::anyhow!("连接未保存")),
+                            None => Err(anyhow::anyhow!(tr("连接未保存", "Connection not saved"))),
                         };
                         if result.is_err() {
-                            emit(json!({"type":"notice","text":"已登录，但未能加密保存密码"}));
+                            emit(
+                                json!({"type":"notice","text":tr("已登录，但未能加密保存密码", "Connected, but the password could not be stored securely")}),
+                            );
                         }
                     }
                     break auth;
@@ -455,9 +499,14 @@ impl Worker {
                     record.rejected(&storage, &emit)?;
                 }
                 (password, remember) = ask_secret(
-                    prompt.as_ref().context("请重新连接")?,
+                    prompt
+                        .as_ref()
+                        .context(tr("请重新连接", "Please reconnect"))?,
                     &emit,
-                    "已保存的密码未通过验证，请重新输入",
+                    tr(
+                        "已保存的密码未通过验证，请重新输入",
+                        "The server rejected the saved password. Enter it again.",
+                    ),
                 )
                 .await?;
             }
@@ -496,7 +545,10 @@ impl Worker {
             } else {
                 first
             }
-            .context("读取私钥失败，请检查文件与口令")?;
+            .context(tr(
+                "读取私钥失败，请检查文件与口令",
+                "Could not read the private key. Check the file and passphrase.",
+            ))?;
             let hash = timeout(WAIT, session.best_supported_rsa_hash())
                 .await??
                 .flatten();
@@ -508,17 +560,20 @@ impl Worker {
                 ),
             )
             .await
-            .context("私钥登录超时")??
+            .context(tr("私钥登录超时", "Private key authentication timed out"))??
         };
         ensure!(
             auth.success(),
-            "登录失败，请核对用户名、密码或私钥及服务器的登录方式"
+            tr(
+                "登录失败，请核对用户名、密码或私钥及服务器的登录方式",
+                "Login failed. Check your username, password or private key and the authentication methods allowed by the server."
+            )
         );
         let session = Arc::new(session);
         let task_dir = transfer::directory(&transfers_root, &account, fingerprint);
         let mut shell = timeout(WAIT, session.channel_open_session())
             .await
-            .context("终端通道超时")??;
+            .context(tr("终端通道超时", "Timed out opening the terminal channel"))??;
         shell
             .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
             .await?;
@@ -532,12 +587,18 @@ impl Worker {
                 match shell.wait().await {
                     Some(ChannelMsg::Success) => replies += 1,
                     Some(ChannelMsg::Failure) | None | Some(ChannelMsg::Close) => {
-                        bail!("服务器拒绝启动交互式终端")
+                        bail!(tr(
+                            "服务器拒绝启动交互式终端",
+                            "The server refused to start an interactive terminal"
+                        ))
                     }
                     Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
                         ensure!(
                             startup.len() + data.len() <= STARTUP_BYTES,
-                            "终端启动输出过大"
+                            tr(
+                                "终端启动输出过大",
+                                "Terminal startup output exceeded the limit"
+                            )
                         );
                         startup.extend_from_slice(&data);
                     }
@@ -547,7 +608,7 @@ impl Worker {
             Ok::<_, anyhow::Error>(())
         })
         .await
-        .context("启动终端超时")??;
+        .context(tr("启动终端超时", "Timed out starting the terminal"))??;
         if !startup.is_empty() {
             credit.try_acquire()?.forget();
             emit(json!({"type":"output","base64":STANDARD.encode(startup),"ack":true}));
@@ -595,7 +656,7 @@ impl Worker {
             let open_browser = || async {
                 timeout(WAIT, open_sftp(&session))
                     .await
-                    .context("SFTP 启动超时")?
+                    .context(tr("SFTP 启动超时", "Timed out starting SFTP"))?
             };
             match open_browser().await {
                 Ok(sftp) => {
@@ -610,7 +671,7 @@ impl Worker {
                     files::run(sftp, file, move |v| send(v), open_browser).await;
                 }
                 Err(e) => emit(
-                    json!({"type":"fileError","op":"init","text":format!("无法启动 SFTP · {e:#}")}),
+                    json!({"type":"fileError","op":"init","text":crate::trf!("无法启动 SFTP · {e:#}", "Could not start SFTP. {e:#}")}),
                 ),
             }
             std::future::pending::<()>().await
@@ -632,13 +693,16 @@ impl Worker {
                 let action = cmd["action"].as_str().unwrap_or_default();
                 if components_settings.borrow().low_load {
                     emit(
-                        json!({"type":"component","tool":tool,"action":action,"ok":false,"items":[],"text":"低负载模式下组件已暂停"}),
+                        json!({"type":"component","tool":tool,"action":action,"ok":false,"items":[],"text":tr("低负载模式下组件已暂停", "Plugins are paused in low-load mode")}),
                     );
                     continue;
                 }
                 let result = timeout(Duration::from_secs(45), run_component(&session, &cmd))
                     .await
-                    .context("请求超时，请刷新核实服务器的实际状态")
+                    .context(tr(
+                        "请求超时，请刷新核实服务器的实际状态",
+                        "Request timed out. Refresh to check the server status.",
+                    ))
                     .and_then(|r| r);
                 let (ok, items, text) = match result {
                     Ok(items) => (true, items, String::new()),
@@ -809,11 +873,14 @@ async fn run_component(session: &Session, cmd: &Value) -> Result<Vec<Value>> {
             ChannelMsg::Data { data } => {
                 ensure!(
                     buf.len() + data.len() <= 4 * 1024 * 1024,
-                    "组件数据超过 4 MiB"
+                    tr("组件数据超过 4 MiB", "Plugin data exceeds 4 MiB")
                 );
                 buf.extend_from_slice(&data);
             }
-            ChannelMsg::Failure => bail!("服务器拒绝了组件命令"),
+            ChannelMsg::Failure => bail!(tr(
+                "服务器拒绝了组件命令",
+                "The server rejected the plugin command"
+            )),
             ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
             ChannelMsg::Close => break,
             _ => {}
@@ -821,8 +888,14 @@ async fn run_component(session: &Session, cmd: &Value) -> Result<Vec<Value>> {
     }
     match status {
         Some(0) => components::response(&buf),
-        Some(127) => bail!("服务器需要安装 Python 3，且当前账号可执行 python3"),
-        _ => bail!("远程插件运行失败，请检查 Python 3 版本和当前账号的权限"),
+        Some(127) => bail!(tr(
+            "服务器需要安装 Python 3，且当前账号可执行 python3",
+            "Install Python 3 on the server and allow this account to run python3"
+        )),
+        _ => bail!(tr(
+            "远程插件运行失败，请检查 Python 3 版本和当前账号的权限",
+            "Remote plugin failed. Check the Python 3 version and account permissions."
+        )),
     }
 }
 async fn open_sftp(session: &Session) -> Result<SftpSession> {
@@ -850,11 +923,17 @@ async fn snapshot(session: &Session, options: MonitorOptions) -> Result<(Vec<u8>
     while let Some(msg) = channel.wait().await {
         match msg {
             ChannelMsg::Data { data } => {
-                ensure!(buf.len() + data.len() <= max_bytes, "监控数据超过限制");
+                ensure!(
+                    buf.len() + data.len() <= max_bytes,
+                    tr("监控数据超过限制", "Monitoring data exceeds the size limit")
+                );
                 buf.extend_from_slice(&data)
             }
             ChannelMsg::Close | ChannelMsg::Eof => break,
-            ChannelMsg::Failure => bail!("服务器拒绝监控命令"),
+            ChannelMsg::Failure => bail!(tr(
+                "服务器拒绝监控命令",
+                "The server rejected the monitoring command"
+            )),
             _ => {}
         }
     }
@@ -941,7 +1020,9 @@ async fn monitor(
             let result = match response {
                 Ok(Ok((raw, ms))) if options.light() => metrics::light_load(&raw)
                     .map(|load| json!({"type":"lightMetrics","load":load,"latency":ms}))
-                    .ok_or_else(|| "无法获取系统负载".to_string()),
+                    .ok_or_else(|| {
+                        tr("无法获取系统负载", "Could not read the system load").to_string()
+                    }),
                 Ok(Ok((raw, ms))) => {
                     let raw = String::from_utf8_lossy(&raw);
                     let data = if summary {
@@ -957,7 +1038,7 @@ async fn monitor(
                     })
                 }
                 Ok(Err(e)) => Err(e.to_string()),
-                Err(_) => Err("采集超时".to_string()),
+                Err(_) => Err(tr("采集超时", "Monitoring request timed out").to_string()),
             };
             let (mut event, delay) = match result {
                 Ok(event) => (event, current.interval),

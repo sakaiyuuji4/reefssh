@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -31,22 +32,31 @@ impl Profile {
         Self::validate_account(&self.user, &self.host, self.port)?;
         ensure!(
             self.name.len() <= 256 && self.key_path.len() <= 4096,
-            "名称或路径过长"
+            tr("名称或路径过长", "Name or path too long")
         );
         Ok(())
     }
     fn validate_account(user: &str, host: &str, port: u16) -> Result<()> {
-        ensure!(port > 0, "端口应在 1 到 65535 之间");
+        ensure!(
+            port > 0,
+            tr(
+                "端口应在 1 到 65535 之间",
+                "Enter a port between 1 and 65535"
+            )
+        );
         ensure!(
             !host.is_empty()
                 && host.len() <= 255
                 && !host.contains(['/', '\\', '@', '[', ']'])
                 && !host.chars().any(|c| c.is_whitespace() || c.is_control()),
-            "请输入主机名或 IP 地址，无需协议前缀"
+            tr(
+                "请输入主机名或 IP 地址，无需协议前缀",
+                "Enter a hostname or IP address without a protocol prefix"
+            )
         );
         ensure!(
             !user.is_empty() && user.len() <= 256 && !user.chars().any(char::is_control),
-            "请填写用户名"
+            tr("请填写用户名", "Enter a username")
         );
         Ok(())
     }
@@ -55,22 +65,31 @@ impl Profile {
 // Only the connection ID, boot time, PID and start ticks may enter a note key.
 // Keep the same compact representation as JSON.stringify in the client.
 fn validate_note_key(key: &str) -> Result<()> {
-    ensure!(key.len() <= 2048, "进程标识过长");
-    let parts: (String, u64, u32, u64) = serde_json::from_str(key).context("进程标识格式错误")?;
+    ensure!(
+        key.len() <= 2048,
+        tr("进程标识过长", "Process identifier too long")
+    );
+    let parts: (String, u64, u32, u64) = serde_json::from_str(key)
+        .context(tr("进程标识格式错误", "Invalid process identifier format"))?;
     ensure!(
         parts.2 > 0 && serde_json::to_string(&parts)? == key,
-        "进程标识无效"
+        tr("进程标识无效", "Invalid process identifier")
     );
     validate_connection_key(&parts.0)
 }
 
 fn validate_connection_key(key: &str) -> Result<()> {
-    let (user, address) = key.rsplit_once("@[").context("缺少连接标识")?;
-    let (host, port) = address.rsplit_once("]:").context("连接标识格式错误")?;
-    let number: u16 = port.parse().context("端口无效")?;
+    let (user, address) = key
+        .rsplit_once("@[")
+        .context(tr("缺少连接标识", "Missing connection identifier"))?;
+    let (host, port) = address.rsplit_once("]:").context(tr(
+        "连接标识格式错误",
+        "Invalid connection identifier format",
+    ))?;
+    let number: u16 = port.parse().context(tr("端口无效", "Invalid port"))?;
     ensure!(
         !user.contains(char::is_whitespace) && number.to_string() == port,
-        "连接标识无效"
+        tr("连接标识无效", "Invalid connection identifier")
     );
     Profile::validate_account(user, host, number)?;
     Ok(())
@@ -92,7 +111,10 @@ impl CommandGroup {
             !self.name.is_empty()
                 && self.name.chars().count() <= 60
                 && self.name.chars().all(single_line),
-            "名称需为 1 到 60 个字符的单行文本"
+            tr(
+                "名称需为 1 到 60 个字符的单行文本",
+                "Enter a single-line name of 1 to 60 characters"
+            )
         );
         // Spaces in Linux paths and indentation in scripts are significant.
         ensure!(
@@ -100,18 +122,30 @@ impl CommandGroup {
                 || (self.dir.starts_with('/')
                     && self.dir.chars().count() <= 1024
                     && self.dir.chars().all(single_line)),
-            "工作目录须留空或填写不超过 1024 个字符的 Linux 绝对路径"
+            tr(
+                "工作目录须留空或填写不超过 1024 个字符的 Linux 绝对路径",
+                "Leave the working directory blank or enter an absolute Linux path of up to 1024 characters"
+            )
         );
-        ensure!(!self.commands.trim().is_empty(), "命令不能为空");
+        ensure!(
+            !self.commands.trim().is_empty(),
+            tr("命令不能为空", "Enter a command")
+        );
         ensure!(
             self.commands.len() <= 8192,
-            "命令的 UTF-8 长度不能超过 8192 字节"
+            tr(
+                "命令的 UTF-8 长度不能超过 8192 字节",
+                "Commands cannot exceed 8192 UTF-8 bytes"
+            )
         );
         ensure!(
             self.commands
                 .chars()
                 .all(|c| !c.is_control() || matches!(c, '\n' | '\t')),
-            "命令中仅允许换行和制表符两种控制字符"
+            tr(
+                "命令中仅允许换行和制表符两种控制字符",
+                "Only line breaks and tabs are allowed as control characters in commands"
+            )
         );
         Ok(())
     }
@@ -149,13 +183,22 @@ pub fn prepare_data_directory(dir: &Path) -> Result<()> {
     builder.mode(0o700);
     builder.create(dir)?;
     let attrs = fs::symlink_metadata(dir)?;
-    ensure!(attrs.is_dir(), "数据目录必须为独立文件夹");
+    ensure!(
+        attrs.is_dir(),
+        tr(
+            "数据目录必须为独立文件夹",
+            "The data directory must be a regular folder"
+        )
+    );
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         ensure!(
             attrs.file_attributes() & 0x400 == 0,
-            "请勿使用重解析点作为数据目录"
+            tr(
+                "请勿使用重解析点作为数据目录",
+                "The data directory cannot be a reparse point"
+            )
         );
     }
     #[cfg(unix)]
@@ -253,10 +296,16 @@ impl Store {
             Some(path) => path.clone(),
             None => dirs::download_dir()
                 .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
-                .context("未找到下载目录，请在设置中选择文件夹")?
+                .context(tr(
+                    "未找到下载目录，请在设置中选择文件夹",
+                    "Download folder not found. Choose a folder in Settings.",
+                ))?
                 .join("ReefSSH"),
         };
-        ensure!(path.is_absolute(), "请重新选择下载目录");
+        ensure!(
+            path.is_absolute(),
+            tr("请重新选择下载目录", "Select the download folder again")
+        );
         Ok(path)
     }
     pub fn transfer_dir(&self) -> PathBuf {
@@ -276,15 +325,25 @@ impl Store {
         options.mode(0o600);
         for file in [&lock_path, &path] {
             match fs::symlink_metadata(file) {
-                Ok(attrs) => ensure!(attrs.is_file(), "配置或锁文件必须是普通文件"),
+                Ok(attrs) => ensure!(
+                    attrs.is_file(),
+                    tr(
+                        "配置或锁文件必须是普通文件",
+                        "The configuration and lock files must be regular files"
+                    )
+                ),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        let lease = options.open(&lock_path).context("无法打开配置锁文件")?;
-        lease
-            .try_lock()
-            .context("此数据目录已被占用，请在已打开的 ReefSSH 窗口新建会话")?;
+        let lease = options.open(&lock_path).context(tr(
+            "无法打开配置锁文件",
+            "Could not open the configuration lock file",
+        ))?;
+        lease.try_lock().context(tr(
+            "此数据目录已被占用，请在已打开的 ReefSSH 窗口新建会话",
+            "This data folder is already in use. Start a session in the open ReefSSH window.",
+        ))?;
         #[cfg(unix)]
         {
             lease.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -296,8 +355,10 @@ impl Store {
             }
         }
         let mut data: Settings = match fs::read(&path) {
-            Ok(raw) => serde_json::from_slice(&raw)
-                .context("连接配置损坏，请备份后修复 connections.json")?,
+            Ok(raw) => serde_json::from_slice(&raw).context(tr(
+                "连接配置损坏，请备份后修复 connections.json",
+                "Connection settings are damaged. Back up connections.json before repairing it.",
+            ))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
             Err(e) => return Err(e.into()),
         };
@@ -323,12 +384,21 @@ impl Store {
     }
     pub fn set_process_note(&mut self, key: &str, note: &str) -> Result<String> {
         validate_note_key(key)?;
-        ensure!(note.chars().count() <= 50, "进程备注最多 50 个字符");
+        ensure!(
+            note.chars().count() <= 50,
+            tr(
+                "进程备注最多 50 个字符",
+                "Process notes cannot exceed 50 characters"
+            )
+        );
         ensure!(
             !note
                 .chars()
                 .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
-            "进程备注仅支持单行文本"
+            tr(
+                "进程备注仅支持单行文本",
+                "Process notes must fit on a single line"
+            )
         );
         let note = if note.trim().is_empty() { "" } else { note };
         self.change(|db| {
@@ -346,11 +416,17 @@ impl Store {
         mut groups: Vec<CommandGroup>,
     ) -> Result<&[CommandGroup]> {
         validate_connection_key(key)?;
-        ensure!(groups.len() <= 100, "每个连接最多保存 100 个命令组");
+        ensure!(
+            groups.len() <= 100,
+            tr(
+                "每个连接最多保存 100 个命令组",
+                "Each connection can have up to 100 command groups"
+            )
+        );
         for (i, group) in groups.iter_mut().enumerate() {
             group
                 .normalize()
-                .with_context(|| format!("第 {} 个命令组", i + 1))?;
+                .with_context(|| crate::trf!("第 {} 个命令组", "Command group {}", i + 1))?;
         }
         self.change(|db| {
             if groups.is_empty() {
@@ -392,7 +468,8 @@ impl Store {
             file.write_all(&serde_json::to_vec(&next)?)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&tmp, &self.path).context("无法保存连接配置")?;
+            fs::rename(&tmp, &self.path)
+                .context(tr("无法保存连接配置", "Could not save connection settings"))?;
             Ok(())
         })();
         if let Err(err) = result {
