@@ -69,7 +69,7 @@ function fileChangeResult(s, m) {
   }
   if (visible) closeDialog();
   if (m.type === 'renamed') {
-    if (s.fileSelection?.delete(fileNameOf(m.path)) && parentPath(m.path) === s.path) {
+    if (parentPath(m.path) === s.path && s.fileSelection?.delete(fileNameOf(m.path))) {
       s.selected = s.fileAnchor = fileNameOf(m.destination);
       s.fileSelection.add(s.selected);
     }

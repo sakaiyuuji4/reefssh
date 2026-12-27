@@ -161,7 +161,8 @@ function initFileMoves() {
       panel.dispatchEvent(new Event('filedragstart'));
       const s = d.s;
       if (d.src.name && !s.fileSelection.has(d.src.name)) selectFile(s, d.src.name);
-      d.paths = d.src.name ? [...s.fileSelection].map((n) => joinPath(s.path, n)) : [d.src.path];
+      d.paths = d.src.name ? selectedPaths(s, s.fileSelection) : [d.src.path];
+      if (!d.paths?.length) return stop();
       d.tag = document.createElement('div');
       d.tag.className = 'move-tag';
       d.tag.textContent = d.paths.length === 1 ? displayPath(fileNameOf(d.src.path)) || '/' : `${d.paths.length} 项`;

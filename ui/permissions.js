@@ -47,6 +47,9 @@ function filePermissions(s, path) {
 
 function editPermissions(s, req, m) {
   const previous = m.mode;
+  const { kind, uid, gid } = m;
+  const identified = (kind === 'file' || kind === 'directory') &&
+    [uid, gid].every((value) => Number.isInteger(value) && value >= 0 && value <= 0xffffffff);
   const special = previous & 0o7000;
   const input = $('permissionMode');
   const bits = $('permissionBits');
@@ -60,7 +63,7 @@ function editPermissions(s, req, m) {
     return special | value;
   };
   const render = (mode) => {
-    req.apply.disabled = mode === null || mode === previous;
+    req.apply.disabled = !identified || mode === null || mode === previous;
     input.setAttribute('aria-invalid', mode === null);
     if (mode === null) {
       bits.textContent = '—';
@@ -89,7 +92,7 @@ function editPermissions(s, req, m) {
     ));
   req.apply.onclick = () => {
     const mode = parse();
-    if (mode === null || mode === previous || req.op || s.permissionRequest !== req) return;
+    if (!identified || mode === null || mode === previous || req.op || s.permissionRequest !== req) return;
     if (!modal.open || $('permissionValues') !== req.panel) return;
     if (s !== active || s.phase !== 'ready' || options.lowLoad) return error('会话不可用，请重新打开权限窗口。');
     req.op = 'chmod';
@@ -97,10 +100,11 @@ function editPermissions(s, req, m) {
     req.panel.disabled = req.apply.disabled = true;
     req.apply.textContent = '应用中…';
     $('cancel').textContent = '关闭';
-    send(s, { op: 'chmod', path: req.path, mode, previous });
+    send(s, { op: 'chmod', path: req.path, mode, previous, kind, uid, gid });
   };
-  req.panel.disabled = false;
+  req.panel.disabled = !identified;
   setMode(previous);
+  if (!identified) error('服务器未提供完整的文件类型或归属信息，仅支持查看权限。');
 }
 
 function receivePermissions(s, m) {
@@ -111,13 +115,16 @@ function receivePermissions(s, m) {
   const visible = modal.open && $('permissionValues') === req.panel;
   s.permissionRequest = null;
   if (m.type === 'closed' || m.type === 'fileError' || !Number.isInteger(m.mode) || m.mode < 0 || m.mode > 0o7777) {
+    const reason = m.type === 'closed' ? '连接已断开，请重新连接后核对权限。' : m.text || '无法确认文件权限。';
     if (visible) {
       req.panel.disabled = req.apply.disabled = true;
       req.apply.textContent = '应用';
       $('cancel').textContent = '关闭';
       if (req.op === 'permissions') $('permissionOwner').textContent = '';
-      error(m.type === 'closed' ? '连接已断开，请重新连接后核对权限。' : m.text || '无法确认文件权限。');
-    }
+      error(reason);
+    } else if (req.op === 'chmod') toast(displayPath(req.path) + ' · ' + reason);
+    if (m.unconfirmed && s.phase === 'ready' && s.path === req.directory)
+      send(s, { op: 'list', path: s.path });
     return true;
   }
   if (op === 'chmod') {

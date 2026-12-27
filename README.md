@@ -58,6 +58,7 @@ Double-click folders to browse. Press Alt+D to enter a path. Double-click a UTF-
 | Action | How it works |
 | --- | --- |
 | Browse | Dimmed folders have not been read. Click a folder to load it. Only folders with known subfolders have an arrow. |
+| Preview | Right-click a UTF-8 file and choose **预览**. Read from the top or bottom in ten-line pages, bounded by the file size when the mode opens. Live preview starts with the last 20 lines and checks for changes about once per second. Pause or close it to stop polling. |
 | Move | Drag between the tree and list, or within either pane. Check the destination and confirm. A conflict stops the batch without undoing earlier moves. Cross-filesystem moves may be refused. |
 | Manage | Right-click to create files or folders, copy paths, refresh, rename or edit permissions. In the list, press F2 or click a selected name again after a pause. Permission changes apply only to the selected item and preserve special bits. |
 | Download | Select files and folders together with Ctrl or Command, or select a range with Shift. The default folder is `ReefSSH` under the system Downloads directory. Choose another folder under **设置 → 下载目录**. New items receive numbered names on conflicts. On macOS the destination must support hard links. |

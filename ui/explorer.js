@@ -118,6 +118,8 @@ function stamp(sec) {
 }
 // Bound both many small folders and a handful of large ones. Map iteration
 // order tracks visits and explicit expansions, not background repaints.
+const treeRowLimit = 1600;
+const treeDepthLimit = 36;
 function touchTree(s, path) {
   if (!s.tree.has(path)) return false;
   const names = s.tree.get(path);
@@ -137,11 +139,16 @@ function cacheTree(s, path, names, complete = true) {
   s.treeCosts ??= new Map();
   s.treeNames ??= 0;
   s.treeUnits ??= 0;
+  // A late parent response may arrive after its placeholder was evicted.
+  // Keep the current route open, but respect explicitly collapsed entries.
+  if (!s.tree.has(path) && s.path?.startsWith(path === '/' ? '/' : path + '/')) {
+    s.expanded.add(path);
+  }
   forgetTree(s, path);
   let units = path.length;
   const kept = [];
   for (const name of names) {
-    if (kept.length >= 1600 || units + name.length > 128 * 1024) break;
+    if (kept.length >= treeRowLimit || units + name.length > 128 * 1024) break;
     kept.push(name);
     units += name.length;
   }
@@ -183,6 +190,10 @@ function gotFiles(s, m) {
   s.partialFiles = !!m.partial;
   if (done) s.fileBatch = null;
   if (changed) {
+    // Direct path navigation can skip more than the parent prefetch depth.
+    for (const ancestor of s.tree.keys()) {
+      if (ancestor === '/' || m.path.startsWith(ancestor + '/')) s.expanded.add(ancestor);
+    }
     s.selected = null;
     s.fileSelection = new Set();
     s.fileAnchor = null;
@@ -199,7 +210,7 @@ function gotFiles(s, m) {
   s.pendingPos = null;
   cacheTree(s, m.path, s.entries.filter((e) => e.dir).map((e) => e.name), done && !m.partial);
   let cur = m.path;
-  for (let depth = 0; depth < 36; depth++) {
+  for (let depth = 0; depth < treeDepthLimit; depth++) {
     s.expanded.add(cur);
     if (cur === '/') break;
     cur = parentPath(cur);
@@ -216,12 +227,17 @@ function gotFiles(s, m) {
 function renderTree(s) {
   const box = $('tree');
   const html = [];
+  const parts = s.path.split('/').filter(Boolean);
+  // Reserve one slot per component of the active route before visiting any
+  // expanded siblings. The remaining rows stay in their usual sort order.
+  let otherRows = treeRowLimit - 1 - Math.min(parts.length, treeDepthLimit + 1);
   s.nodes = [];
   function item(path, name, level) {
     const idx = s.nodes.push(path) - 1;
     const cached = s.tree.get(path);
     const expandable = !!cached?.length;
-    const unloaded = !cached || (!expandable && s.treePartial?.has(path));
+    const partial = s.treePartial?.has(path);
+    const unloaded = !cached || (!expandable && partial);
     const base = path === '/' ? '/' : path + '/';
     const ancestor = s.path.startsWith(base) && s.path !== path;
     // Keep the route to the active path visible even when an ancestor was
@@ -231,14 +247,24 @@ function renderTree(s) {
     const arrow = expandable
       ? icon(open ? 'ChevronDown' : 'ChevronRight')
       : '<span class="treeSpacer" aria-hidden="true"></span>';
+    const hint = partial && expandable ? ' title="仅列出部分子目录，点击名称查看文件列表"' : '';
     html.push(
-      `<button data-node="${idx}" title="${esc(path)}" class="${classes}"${expandable ? ` aria-expanded="${open}"` : ''} style="padding-left:${7 + level * 14}px">${arrow}${path === '/' ? icon('HardDrive') : folderIcon(open)}<label>${esc(name)}</label></button>`,
+      `<button data-node="${idx}" title="${esc(path)}" class="${classes}"${expandable ? ` aria-expanded="${open}"` : ''} style="padding-left:${7 + level * 14}px">${arrow}${path === '/' ? icon('HardDrive') : folderIcon(open)}<label${hint}>${esc(name)}</label></button>`,
     );
-    if (!open || level > 36 || html.length > 1600) return;
+    if (!open || (!ancestor && !otherRows)) return;
+    if (level >= treeDepthLimit) {
+      // Compress the rest of a deep route into one exact, actionable path.
+      if (ancestor) item(s.path, (parts.length > level + 1 ? '…/' : '') + parts.at(-1), level + 1);
+      return;
+    }
     const names = new Set(cached);
-    if (ancestor) names.add(s.path.slice(base.length).split('/')[0]);
+    const next = ancestor ? parts[level] : null;
+    if (next) names.add(next);
     for (const n of [...names].sort(byName.compare)) {
-      if (html.length > 1600) break;
+      if (n !== next) {
+        if (!otherRows) continue;
+        otherRows--;
+      }
       item(joinPath(path, n), n, level + 1);
     }
   }
@@ -353,13 +379,30 @@ function navigate(path, position = null) {
   active.pendingPos = position;
   send(active, { op: 'list', path });
 }
+function selectedPaths(s, names) {
+  // Bound the IPC message before expanding deep directory prefixes thousands
+  // of times. Include JSON escaping and leave room for the command envelope.
+  const encoder = new TextEncoder();
+  const cost = (value) => encoder.encode(JSON.stringify(value)).length;
+  const prefix = cost(s.path === '/' ? '/' : s.path + '/');
+  let left = 12 * 1024 * 1024;
+  const paths = [];
+  for (const name of names) {
+    left -= prefix + cost(name);
+    if (left < 0) {
+      toast('所选路径过长，请分批操作');
+      return null;
+    }
+    paths.push(joinPath(s.path, name));
+  }
+  return paths;
+}
 function fileAction(op) {
   const s = active;
   if (!s.selected) return;
   if (op === 'copy' || op === 'download') {
-    const paths = s.visible
-      .filter((f) => s.fileSelection.has(f.name))
-      .map((f) => joinPath(s.path, f.name));
+    const paths = selectedPaths(s, s.visible.filter((f) => s.fileSelection.has(f.name)).map((f) => f.name));
+    if (!paths) return;
     if (op === 'copy') return copy(paths.join('\n'));
     if (paths.length && s.phase === 'ready') send(s, { op, path: paths[0], paths });
     return;
@@ -439,11 +482,13 @@ function fileContextMenu(e, s, item, treePath = '') {
   if (single) {
     actions.push([item.dir ? '打开文件夹' : '打开编辑器', item.dir ? 'FolderOpen' : 'Pencil',
       run(() => treePath ? navigate(path) : fileAction('open'))]);
+    if (!item.dir && !item.link) actions.push(['预览', 'Eye', run(() => openPreview(s, path))]);
   }
   actions.push(
     ['刷新', 'RefreshCw', run(() => {
       if (!treePath || treePath === base) return navigate(base);
       s.expanded.add(treePath);
+      s.refreshTree = treePath;
       send(s, { op: 'tree', path: treePath });
     })],
     ['复制路径', 'Copy', run(() => selected ? fileAction('copy') : copy(path))],

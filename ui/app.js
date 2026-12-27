@@ -22,7 +22,7 @@ function bridge(op, data = {}) {
   window.ipc.postMessage(JSON.stringify({ op, ...data }));
 }
 const panelRequests = new Set([
-  'list', 'tree', 'open', 'mkdir', 'move', 'rename', 'createFile', 'permissions', 'chmod',
+  'list', 'tree', 'open', 'mkdir', 'move', 'rename', 'createFile', 'permissions', 'chmod', 'preview',
   'upload', 'download', 'component', 'processView',
 ]);
 function send(s, message) {
@@ -80,6 +80,7 @@ let modalCancel = null,
 const modal = $('dialog');
 const profileId = (p) => p.user + '@[' + p.host.toLowerCase() + ']:' + p.port;
 function closeDialog() {
+  closePreview();
   releaseProcesses();
   modalCancel = null;
   delete modal.dataset.trust;
@@ -894,6 +895,7 @@ function receive(m) {
       s.phase = 'closed';
       if (s.moving) moveResult(s, { text: '连接已断开，移动结果未确认。请重新连接后检查两处目录。' });
       if (s.fileChange) fileChangeResult(s, { text: '连接已断开，请重新连接后核对结果。' });
+      receivePreview(s, m);
       receivePermissions(s, m);
       s.needSecret = false;
       if (modal.dataset.credential === String(s.id)) closeDialog();
@@ -920,7 +922,8 @@ function receive(m) {
       gotFiles(s, m);
       break;
     case 'tree':
-      cacheTree(s, m.path, m.names);
+      if (s.refreshTree === m.path) s.refreshTree = null;
+      cacheTree(s, m.path, m.names, !m.partial);
       if (filesVisible(s)) renderTree(s);
       break;
     case 'editor':
@@ -933,6 +936,9 @@ function receive(m) {
     case 'moved':
       moveResult(s, m);
       break;
+    case 'preview':
+      receivePreview(s, m);
+      break;
     case 'permissions':
     case 'chmod':
       receivePermissions(s, m);
@@ -942,6 +948,10 @@ function receive(m) {
       fileChangeResult(s, m);
       break;
     case 'fileError':
+      if (m.op === 'preview') {
+        receivePreview(s, m);
+        break;
+      }
       if (m.op === 'permissions' || m.op === 'chmod') {
         receivePermissions(s, m);
         break;
@@ -955,6 +965,10 @@ function receive(m) {
         break;
       }
       if (m.op === 'tree') {
+        if (s.refreshTree === m.path) {
+          s.refreshTree = null;
+          if (active === s) toast(m.text);
+        }
         forgetTree(s, m.path);
         s.expanded.delete(m.path);
         if (filesVisible(s)) renderTree(s);

@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::{
     fs,
-    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
+    io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt, SeekFrom},
     sync::mpsc,
     time::{Duration, timeout},
 };
@@ -187,32 +187,35 @@ const BATCH_BYTES: usize = 128 * 1024;
 const TREE_ROWS: usize = 1600;
 const TREE_BYTES: usize = 256 * 1024;
 
-async fn tree(sftp: &SftpSession, path: &str) -> Result<Vec<String>> {
+async fn tree(sftp: &SftpSession, path: &str) -> Result<(Vec<String>, bool)> {
     ensure!(
         path.starts_with('/') && path.len() <= MAX_PATH_BYTES,
         "目录路径无效"
     );
     let mut names = Vec::new();
     let mut bytes = 0;
-    sftp.read_dir_batches(path, BROWSE_ENTRIES, BROWSE_BYTES, |entries| {
-        for entry in entries {
-            if !entry.file_type().is_dir() {
-                continue;
+    let mut omitted = false;
+    let complete = sftp
+        .read_dir_batches(path, BROWSE_ENTRIES, BROWSE_BYTES, |entries| {
+            for entry in entries {
+                if !entry.file_type().is_dir() {
+                    continue;
+                }
+                let name = entry.file_name();
+                if !valid_name(&name) || name.len() + path.len() + 1 > MAX_PATH_BYTES {
+                    omitted = true;
+                    continue;
+                }
+                bytes += name.len();
+                if bytes > TREE_BYTES || names.len() >= TREE_ROWS {
+                    return false;
+                }
+                names.push(name);
             }
-            let name = entry.file_name();
-            if !valid_name(&name) {
-                continue;
-            }
-            bytes += name.len();
-            if bytes > TREE_BYTES || names.len() >= TREE_ROWS {
-                return false;
-            }
-            names.push(name);
-        }
-        true
-    })
-    .await?;
-    Ok(names)
+            true
+        })
+        .await?;
+    Ok((names, !complete || omitted))
 }
 
 async fn list(sftp: &SftpSession, dir: &str, emit: &impl Fn(Value)) -> Result<String> {
@@ -1099,6 +1102,171 @@ pub(crate) async fn prepare(cmd: &Value) -> Result<Option<Queue>> {
     Ok(Some(queue))
 }
 
+// A preview is a cursor, not an open SFTP handle. Static pages keep the
+// original byte boundary. Live pages remember at most the last 64 bytes to
+// distinguish an append from a rotation when the metadata changes.
+#[derive(Clone)]
+struct Preview {
+    path: String,
+    mode: String,
+    token: u64,
+    end: u64,
+    next: u64,
+    more: bool,
+    stamp: (Option<u32>, Option<u32>, Option<u32>),
+    anchor: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl Preview {
+    fn new(path: &str, mode: &str, token: u64) -> Self {
+        Self {
+            path: path.to_owned(),
+            mode: mode.to_owned(),
+            token,
+            end: 0,
+            next: 0,
+            more: false,
+            stamp: (None, None, None),
+            anchor: Default::default(),
+        }
+    }
+
+    fn response(&self, text: &str, reset: bool) -> Value {
+        json!({
+            "type":"preview", "path":self.path, "mode":self.mode, "token":self.token,
+            "text":text, "next":self.next, "more":self.more, "reset":reset
+        })
+    }
+
+    fn unchanged(&self, attrs: &FileAttributes) -> bool {
+        attrs.size == Some(self.end) && self.stamp == (attrs.mtime, attrs.uid, attrs.gid)
+    }
+
+    fn remember(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        let suffix = &bytes[bytes.len().saturating_sub(64)..];
+        let discard = (self.anchor.len() + suffix.len()).saturating_sub(64);
+        self.anchor.drain(..discard);
+        self.anchor.extend_from_slice(suffix);
+    }
+
+    async fn read(
+        &mut self,
+        file: &mut (impl AsyncRead + AsyncSeek + Unpin),
+        attrs: &FileAttributes,
+        start: bool,
+    ) -> Result<(String, bool)> {
+        ensure!(attrs.file_type().is_file(), "只能预览普通文件");
+        let size = attrs.size.context("服务器未返回预览文件大小")?;
+        if self.mode != "live" {
+            let reverse = self.mode == "tail";
+            if start {
+                self.end = size;
+                self.next = if reverse { size } else { 0 };
+            }
+            ensure!(size >= self.end, "文件已截断，请重新打开预览");
+            let page = crate::preview::page(file, self.next, self.end, reverse, 10).await?;
+            self.next = page.next;
+            self.more = page.more;
+            return Ok((page.text, false));
+        }
+
+        let mut reset = !start && size < self.end;
+        if !start && !reset && !self.unchanged(attrs) && !self.anchor.is_empty() {
+            let mut previous = [0u8; 64];
+            let len = self.anchor.len();
+            file.seek(SeekFrom::Start(self.next - len as u64)).await?;
+            file.read_exact(&mut previous[..len])
+                .await
+                .context("无法核对日志尾部")?;
+            reset = previous[..len] != self.anchor[..];
+        }
+        let reverse = start || reset;
+        let (offset, count) = if reverse {
+            self.anchor.clear();
+            (size, 20)
+        } else {
+            (self.next, 200)
+        };
+        let (page, consumed_end) =
+            crate::preview::live_page(file, offset, size, reverse, count).await?;
+        self.end = size;
+        self.stamp = (attrs.mtime, attrs.uid, attrs.gid);
+        // Keep a split trailing UTF-8 code point for the next append. Older
+        // lines preceding the initial tail are not pending live updates.
+        self.next = consumed_end;
+        self.more = !reverse && page.more;
+        self.remember(&page.text);
+        Ok((page.text, reset))
+    }
+}
+
+async fn preview(
+    sftp: &SftpSession,
+    current: &mut Option<Preview>,
+    path: &str,
+    cmd: &Value,
+) -> Result<Value> {
+    let mode = field(cmd, "mode")?;
+    let token = cmd["token"].as_u64().context("无效的预览编号")?;
+    let start = cmd["start"] == true;
+    ensure!(remote_path(path), "请选择有效的文件路径");
+    ensure!(matches!(mode, "head" | "tail" | "live"), "无效的预览模式");
+    if start {
+        *current = None;
+    } else {
+        let previous = current.as_ref().context("请重新打开文件预览")?;
+        ensure!(
+            previous.path == path && previous.mode == mode && previous.token == token,
+            "预览已切换，请重新打开文件"
+        );
+        if mode != "live" && !previous.more {
+            return Ok(previous.response("", false));
+        }
+    }
+    let attrs = file_request(sftp.symlink_metadata(path))
+        .await
+        .map_err(|e| file_error("检查预览文件", e))?;
+    ensure!(
+        attrs.file_type().is_file(),
+        "只能预览普通文件，请勿选择目录、链接或设备"
+    );
+    // An idle live poll uses just one LSTAT. Do not repeatedly open the
+    // file or fetch a partial final character while waiting for new bytes.
+    if let Some(previous) = current.as_ref()
+        && mode == "live"
+        && !previous.more
+        && previous.unchanged(&attrs)
+    {
+        return Ok(previous.response("", false));
+    }
+    let mut cursor = current
+        .clone()
+        .unwrap_or_else(|| Preview::new(path, mode, token));
+    let mut file = file_request(sftp.open(path))
+        .await
+        .map_err(|e| file_error("打开预览文件", e))?;
+    let result = timeout(SAVE_IDLE, async {
+        // The handle can refer to a newer log than the one seen by LSTAT.
+        let attrs = file
+            .metadata()
+            .await
+            .map_err(|e| file_error("检查预览文件", e))?;
+        cursor.read(&mut file, &attrs, start).await
+    })
+    .await;
+    // Always close, including on decoding failures and timeouts, and only
+    // advance the cursor after a successful read and a confirmed close.
+    timeout(SAVE_IDLE, file.close())
+        .await
+        .map_err(|_| file_error("关闭预览文件", SftpError::Timeout))?
+        .context("服务器未确认关闭预览文件")?;
+    let (text, reset) = result.map_err(|_| file_error("读取预览文件", SftpError::Timeout))??;
+    let response = cursor.response(&text, reset);
+    *current = Some(cursor);
+    Ok(response)
+}
+
 pub async fn run<F: Future<Output = Result<SftpSession>>>(
     sftp: SftpSession,
     mut rx: mpsc::Receiver<Value>,
@@ -1106,6 +1274,7 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
     reopen: impl Fn() -> F,
 ) {
     let mut channel = Some(sftp);
+    let mut preview_cursor = None;
     let mut cwd = String::from("/");
     let mut next = Some(json!({"op":"list", "path":"."}));
     while let Some(cmd) = next {
@@ -1118,8 +1287,8 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
             }
             let sftp = channel.as_ref().context("SFTP 通道不可用")?;
             if op == "tree" {
-                let names = tree(sftp, path).await?;
-                emit(json!({"type":"tree","path":path,"names":names}));
+                let (names, partial) = tree(sftp, path).await?;
+                emit(json!({"type":"tree","path":path,"names":names,"partial":partial}));
                 return Ok(());
             }
             if op == "list" {
@@ -1130,6 +1299,7 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
             }
             ensure!(path.starts_with('/'), "文件路径必须是绝对路径");
             match op {
+                "preview" => emit(preview(sftp, &mut preview_cursor, path, &cmd).await?),
                 "open" => {
                     let attrs = sftp.metadata(path).await?;
                     if attrs.file_type().is_dir() {
@@ -1193,7 +1363,7 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
                 || err
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
-            let text = if denied && matches!(op, "list" | "open" | "tree") {
+            let text = if denied && matches!(op, "list" | "open" | "tree" | "preview") {
                 "权限不足，无法访问该文件或目录，请检查当前登录账号的读取和目录访问权限".to_owned()
             } else {
                 format!("{err:#}")
@@ -1204,6 +1374,9 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
             });
             if op == "move" {
                 message["target"] = cmd["target"].clone();
+            } else if op == "preview" {
+                message["mode"] = cmd["mode"].clone();
+                message["token"] = cmd["token"].clone();
             }
             emit(message);
             // Quarantine the failed channel. Keep the current directory and
@@ -1224,6 +1397,75 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn read_preview(
+        view: &mut Preview,
+        bytes: &[u8],
+        start: bool,
+        mtime: u32,
+    ) -> (String, bool) {
+        let mut attrs = FileAttributes::empty();
+        attrs.permissions = Some(0o100644);
+        attrs.size = Some(bytes.len() as u64);
+        attrs.mtime = Some(mtime);
+        view.read(&mut std::io::Cursor::new(bytes), &attrs, start)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_preview_resumes_split_unicode_and_resets_only_after_rotation() {
+        let mut view = Preview::new("/log", "live", 1);
+        let full = "开头\r\n未换行".as_bytes();
+        let cut = &full[..full.len() - 1];
+        assert_eq!(
+            read_preview(&mut view, cut, true, 1).await,
+            ("开头\r\n未换".into(), false)
+        );
+        assert!(!view.more);
+        assert_eq!(
+            read_preview(&mut view, full, false, 1).await,
+            ("行".into(), false)
+        );
+        assert_eq!(view.next as usize, full.len());
+        let rotated = "轮转\r\n替换了";
+        assert_eq!(rotated.len(), full.len());
+        assert_eq!(
+            read_preview(&mut view, rotated.as_bytes(), false, 2).await,
+            (rotated.into(), true)
+        );
+        assert_eq!(
+            read_preview(&mut view, b"", false, 2).await,
+            (String::new(), true)
+        );
+        assert_eq!(view.next, 0);
+        assert_eq!(
+            read_preview(&mut view, b"first", false, 2).await,
+            ("first".into(), false)
+        );
+    }
+
+    #[tokio::test]
+    async fn live_preview_batches_catch_up_without_replaying_old_lines() {
+        let mut view = Preview::new("/log", "live", 2);
+        let old = "日志\n".repeat(30);
+        assert_eq!(
+            read_preview(&mut view, old.as_bytes(), true, 1).await.0,
+            "日志\n".repeat(20)
+        );
+        assert!(!view.more);
+        let appended = format!("{old}{}end", "abc\n".repeat(201));
+        let first = read_preview(&mut view, appended.as_bytes(), false, 2).await;
+        assert_eq!(first, ("abc\n".repeat(200), false));
+        assert!(view.more);
+        assert_eq!(
+            read_preview(&mut view, appended.as_bytes(), false, 2).await,
+            ("abc\nend".into(), false)
+        );
+        assert!(!view.more);
+        assert_eq!(view.next as usize, appended.len());
+        assert_eq!(view.anchor.len(), 64);
+    }
 
     #[test]
     fn moves_retain_the_basename_and_reject_ambiguous_paths() {

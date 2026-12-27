@@ -208,11 +208,15 @@ impl Harness {
     }
 
     async fn requests(&mut self) -> Value {
+        self.fixture("requests").await
+    }
+
+    async fn fixture(&mut self, command: &str) -> Value {
         self.child
             .stdin
             .as_mut()
             .unwrap()
-            .write_all(b"requests\n")
+            .write_all(format!("{command}\n").as_bytes())
             .await
             .unwrap();
         let line = timeout(WAIT, self.control.next_line())
@@ -221,6 +225,19 @@ impl Harness {
             .unwrap()
             .unwrap();
         serde_json::from_str(&line).unwrap()
+    }
+
+    async fn preview(&mut self, mode: &str, token: u32, start: bool) -> Value {
+        let path = "/tmp/foo.txt";
+        let mut cmd = json!({"op":"preview","path":path,"mode":mode,"token":token});
+        if start {
+            cmd["start"] = json!(true);
+        }
+        let reply = self.request(cmd, "preview").await;
+        assert_eq!(reply["path"], path);
+        assert_eq!(reply["mode"], mode);
+        assert_eq!(reply["token"], token);
+        reply
     }
 
     async fn transfer_until(&mut self, state: &str, min_done: u64) -> Value {
@@ -625,10 +642,15 @@ async fn sftp_permissions_preserve_file_type_check_previous_and_reject_links() {
     h.trust(None, true).await;
     h.event("files").await;
     let read = |path: &str| json!({"op":"permissions","path":path});
-    let change = |path: &str, previous: u32, mode: u32| json!({"op":"chmod","path":path,"previous":previous,"mode":mode});
     let path = "/home/dev/app.toml";
     let folder = "/home/dev/scripts";
-    for (item, old, new) in [(path, 0o644, 0o640), (folder, 0o755, 0o2750)] {
+    let change = |path: &str, previous: u32, mode: u32| {
+        json!({
+            "op":"chmod","path":path,"previous":previous,"mode":mode,
+            "kind":if path==folder {"directory"} else {"file"},"uid":1000,"gid":1000
+        })
+    };
+    for (item, old, new) in [(path, 0o644, 0o640), (folder, 0o755, 0o750)] {
         let initial = h.request(read(item), "permissions").await;
         assert_eq!(initial["mode"], old);
         let changed = h.request(change(item, old, new), "chmod").await;
@@ -639,7 +661,11 @@ async fn sftp_permissions_preserve_file_type_check_previous_and_reject_links() {
         assert_eq!(h.request(read(item), "permissions").await["mode"], new);
     }
     let denied = "/home/dev/.config/readonly.txt";
+    let mut replaced = change(path, 0o640, 0o600);
+    replaced["uid"] = json!(999);
     for (cmd, reason) in [
+        (replaced, "类型或归属已变化"),
+        (change(folder, 0o750, 0o2750), "特殊权限位"),
         (change(path, 0o644, 0o600), "权限已变化"),
         (change(path, 0o640, 0o10000), "权限值"),
         (change(denied, 0o644, 0o600), "权限不足"),
@@ -658,7 +684,7 @@ async fn sftp_permissions_preserve_file_type_check_previous_and_reject_links() {
     let listing = h
         .request(json!({"op":"list","path":"/home/dev"}), "files")
         .await;
-    for (name, expected) in [("app.toml", "-rw-r-----"), ("scripts", "drwxr-s---")] {
+    for (name, expected) in [("app.toml", "-rw-r-----"), ("scripts", "drwxr-x---")] {
         let entry = listing["entries"]
             .as_array()
             .unwrap()
@@ -678,6 +704,144 @@ async fn sftp_permissions_preserve_file_type_check_previous_and_reject_links() {
     assert_eq!(error["op"], "chmod");
     assert_eq!(error["unconfirmed"], true, "{error}");
     assert_eq!(h.request(read(lost), "permissions").await["mode"], 0o600);
+}
+
+fn log_lines(start: usize, end: usize) -> String {
+    use std::fmt::Write;
+    let mut text = String::new();
+    for line in start..=end {
+        writeln!(text, "line {line}").unwrap();
+    }
+    text
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn sftp_preview_head_and_tail_page_within_the_original_file_size() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    let full_size = log_lines(1, 12345).len();
+    for (mode, token, start, first, last) in [
+        ("head", 1, true, 1, 10),
+        ("head", 1, false, 11, 20),
+        ("tail", 2, true, 12336, 12345),
+        ("tail", 2, false, 12326, 12335),
+    ] {
+        let page = h.preview(mode, token, start).await;
+        let offset = if mode == "head" { last } else { first - 1 };
+        assert_eq!(page["text"], log_lines(first, last));
+        assert_eq!(page["next"], log_lines(1, offset).len());
+        assert_eq!(page["more"], true);
+        assert_eq!(page["reset"], false);
+    }
+    // Four pages together must cost less than one complete download.
+    let bytes = h.fixture("preview-reads").await["bytes"].as_u64().unwrap();
+    assert!(bytes > 0 && bytes < full_size as u64, "read {bytes} bytes");
+
+    assert_eq!(h.fixture("truncate-preview").await["lines"], 25);
+    let head = h.preview("head", 3, true).await;
+    assert_eq!(head["text"], log_lines(1, 10));
+    assert_eq!(h.fixture("append").await["lines"], 27);
+    assert_eq!(h.preview("head", 3, false).await["text"], log_lines(11, 20));
+    let end = h.preview("head", 3, false).await;
+    assert_eq!(end["text"], log_lines(21, 25));
+    assert_eq!(end["next"], log_lines(1, 25).len());
+    assert_eq!(end["more"], false);
+    let tail = h.preview("tail", 4, true).await;
+    assert_eq!(tail["text"], log_lines(18, 27));
+    assert_eq!(h.fixture("append").await["lines"], 29);
+    assert_eq!(h.preview("tail", 4, false).await["text"], log_lines(8, 17));
+    let begin = h.preview("tail", 4, false).await;
+    assert_eq!(begin["text"], log_lines(1, 7));
+    assert_eq!(begin["next"], 0);
+    assert_eq!(begin["more"], false);
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn sftp_preview_live_handles_append_truncation_and_same_size_rotation() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    let initial = h.preview("live", 8, true).await;
+    assert_eq!(initial["text"], log_lines(12326, 12345));
+    assert_eq!(initial["next"], log_lines(1, 12345).len());
+    assert_eq!(initial["more"], false);
+    assert_eq!(initial["reset"], false);
+    let before = h.fixture("preview-reads").await;
+    let idle = h.preview("live", 8, false).await;
+    assert_eq!(idle["text"], "");
+    assert_eq!(idle["next"], initial["next"]);
+    assert_eq!(idle["more"], false);
+    assert_eq!(idle["reset"], false);
+    assert_eq!(h.fixture("preview-reads").await, before);
+
+    assert_eq!(h.fixture("append").await["lines"], 12347);
+    let appended = h.preview("live", 8, false).await;
+    assert_eq!(appended["text"], log_lines(12346, 12347));
+    assert_eq!(appended["next"], log_lines(1, 12347).len());
+    assert_eq!(appended["reset"], false);
+    assert_eq!(h.preview("live", 8, false).await["text"], "");
+    assert_eq!(h.fixture("truncate-preview").await["lines"], 25);
+    let shorter = h.preview("live", 8, false).await;
+    assert_eq!(shorter["reset"], true);
+    assert_eq!(shorter["text"], log_lines(6, 25));
+    assert_eq!(shorter["next"], log_lines(1, 25).len());
+    assert_eq!(h.fixture("rotate-preview").await["lines"], 25);
+    let rotated = h.preview("live", 8, false).await;
+    assert_eq!(rotated["reset"], true);
+    assert_eq!(rotated["text"], log_lines(6, 25).replace("line", "roll"));
+    assert_eq!(rotated["next"], shorter["next"]);
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn sftp_preview_isolates_cursors_and_rejects_unreadable_input() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    let log = "/tmp/foo.txt";
+    h.preview("head", 1, true).await;
+    h.preview("tail", 2, true).await;
+    for (path, mode, token) in [
+        (log, "head", 1),
+        (log, "tail", 1),
+        (log, "head", 2),
+        ("/home/dev/note.txt", "tail", 2),
+    ] {
+        let cmd = json!({"op":"preview","path":path,"mode":mode,"token":token});
+        let error = h.request(cmd, "fileError").await;
+        assert_eq!(error["op"], "preview");
+        assert_eq!(error["path"], path);
+        assert_eq!(error["mode"], mode);
+        assert_eq!(error["token"], token);
+    }
+    // Stale callbacks must not consume any of the current preview's bytes.
+    assert_eq!(
+        h.preview("tail", 2, false).await["text"],
+        log_lines(12326, 12335)
+    );
+    h.fixture("truncate-preview").await;
+    let stale = json!({"op":"preview","path":log,"mode":"tail","token":2});
+    let error = h.request(stale, "fileError").await;
+    assert!(error["text"].as_str().unwrap().contains("截断"), "{error}");
+    for (path, reason) in [
+        ("/tmp/denied.txt", "权限"),
+        ("/home/dev/data.bin", "UTF-8"),
+        ("/home/dev", "普通文件"),
+        ("/tmp/mixed/pipe", "普通文件"),
+        ("/tmp/editor-link", "普通文件"),
+    ] {
+        let cmd = json!({"op":"preview","path":path,"mode":"head","token":3,"start":true});
+        let error = h.request(cmd, "fileError").await;
+        assert_eq!(error["op"], "preview");
+        assert_eq!(error["path"], path);
+        assert_eq!(error["mode"], "head");
+        assert_eq!(error["token"], 3);
+        assert!(error["text"].as_str().unwrap().contains(reason), "{error}");
+    }
+    h.shell("whoami", "dev").await;
 }
 
 #[tokio::test]
@@ -749,6 +913,7 @@ async fn sftp_streams_bounded_pages_and_closes_early_stops() {
         .request(json!({"op":"tree","path":"/tmp/large-tree"}), "tree")
         .await;
     assert_eq!(tree["names"].as_array().unwrap().len(), 1600);
+    assert_eq!(tree["partial"], true);
     for (path, count, partial) in [("/tmp/limit", 50_000, true), ("/tmp/pages", 605, false)] {
         h.send(json!({"op":"list","path":path}));
         let mut offset = 0;

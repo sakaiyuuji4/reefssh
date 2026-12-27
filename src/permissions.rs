@@ -60,6 +60,33 @@ struct Permissions {
 }
 
 impl Permissions {
+    fn kind_name(&self) -> &'static str {
+        if self.kind == 0o040000 {
+            "directory"
+        } else {
+            "file"
+        }
+    }
+
+    fn verify_change(&self, cmd: &Value, previous: u32, desired: u32) -> Result<()> {
+        ensure!(self.mode == previous, "远程权限已变化，请重新查看后再修改");
+        ensure!(
+            self.uid.is_some() && self.gid.is_some(),
+            "服务器未提供完整的 UID 和 GID，无法核实文件归属，仅支持查看权限"
+        );
+        ensure!(
+            cmd["kind"].as_str() == Some(self.kind_name())
+                && cmd["uid"].as_u64() == self.uid.map(u64::from)
+                && cmd["gid"].as_u64() == self.gid.map(u64::from),
+            "文件类型或归属已变化，请重新查看后再修改"
+        );
+        ensure!(
+            (desired ^ self.mode) & 0o7000 == 0,
+            "请保留原有特殊权限位，仅可修改读、写和执行权限"
+        );
+        Ok(())
+    }
+
     fn read(attrs: FileAttributes) -> Result<Self> {
         let raw = attrs.permissions.context("服务器未返回权限信息")?;
         let kind = raw & 0o170000;
@@ -120,7 +147,7 @@ pub(crate) async fn handle(sftp: &SftpSession, cmd: &Value) -> Result<Value> {
     };
     let mut info = inspect(sftp, path).await?;
     if let Some((previous, desired)) = change_to {
-        ensure!(info.mode == previous, "远程权限已变化，请重新查看后再修改");
+        info.verify_change(cmd, previous, desired)?;
         if desired != previous {
             // SFTP v3 has no conditional SETSTAT. Do not replay after an
             // ambiguous response or assume success without rereading the path.
@@ -148,7 +175,7 @@ pub(crate) async fn handle(sftp: &SftpSession, cmd: &Value) -> Result<Value> {
     }
     Ok(json!({
         "type":cmd["op"], "path":path,
-        "mode":info.mode, "uid":info.uid, "gid":info.gid
+        "mode":info.mode, "kind":info.kind_name(), "uid":info.uid, "gid":info.gid
     }))
 }
 
@@ -190,6 +217,37 @@ mod tests {
     }
 
     #[test]
+    fn chmod_requires_a_matching_type_owner_group_and_special_bits() {
+        let mut info = Permissions::read(FileAttributes {
+            permissions: Some(0o102644),
+            uid: Some(0),
+            gid: Some(500),
+            ..Default::default()
+        })
+        .unwrap();
+        let original = json!({"kind":"file","uid":0,"gid":500});
+        assert!(info.verify_change(&original, 0o2644, 0o2600).is_ok());
+        for desired in [0o600, 0o3600, 0o6600] {
+            assert!(info.verify_change(&original, 0o2644, desired).is_err());
+        }
+        for (field, value) in [
+            ("kind", json!("directory")),
+            ("uid", json!(1)),
+            ("gid", json!(501)),
+            ("gid", json!("500")),
+            ("uid", Value::Null),
+        ] {
+            let mut stale = original.clone();
+            stale[field] = value;
+            assert!(info.verify_change(&stale, 0o2644, 0o2600).is_err());
+        }
+        assert!(info.verify_change(&json!({}), 0o2644, 0o2600).is_err());
+        info.gid = None;
+        let partial = json!({"kind":"file","uid":0,"gid":null});
+        assert!(info.verify_change(&partial, 0o2644, 0o2600).is_err());
+    }
+
+    #[test]
     fn inspection_rejects_links_and_unknown_types() {
         for raw in [
             None,
@@ -214,6 +272,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(target.mode, 0o3750);
+        assert_eq!(target.kind_name(), "directory");
         assert_eq!((target.uid, target.gid), (Some(0), Some(1000)));
     }
 }

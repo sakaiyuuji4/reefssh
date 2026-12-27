@@ -78,6 +78,30 @@ put('/tmp/paced.bin', binary);
 const retryFile = put('/tmp/retry.bin', binary);
 let lostOnce = false;
 let replayBytes = 0;
+// The SSH client can only read the log. The fixture's private stdin pipe
+// controls when its writer appends, truncates or replaces the file.
+const previewPath = '/tmp/foo.txt';
+const logLines = (start, count, tag = 'line') =>
+  Buffer.from(Array.from({ length: count }, (_, i) => tag + ' ' + (start + i) + '\n').join(''));
+let logCount = 12345;
+let previewBytes = 0;
+put(previewPath, logLines(1, logCount)).mode = 0o100444;
+put('/tmp/denied.txt', 'not readable\n').mode = 0o100000;
+function updateLog(action) {
+  const file = files.get(previewPath);
+  if (action === 'append') {
+    file.data = Buffer.concat([file.data, logLines(logCount + 1, 2)]);
+    logCount += 2;
+  } else if (action === 'truncate-preview') {
+    logCount = 25;
+    file.data = logLines(1, logCount);
+  } else {
+    // Keep the same size but change content and mtime, even within a second.
+    put(previewPath, logLines(1, logCount, 'roll')).mode = file.mode;
+  }
+  files.get(previewPath).mtime = file.mtime + 1;
+  console.log(JSON.stringify({ lines: logCount }));
+}
 const attrs = (f) => ({
   size: f.dir ? 4096 : f.data.length,
   mode: f.mode ?? (f.dir ? 0o40755 : 0o100644),
@@ -105,7 +129,7 @@ function sftpServer(s) {
   const missing = (id) => status(id, S.NO_SUCH_FILE);
   const fail = (id) => status(id, S.FAILURE);
   const denied = (id) => s.status(id, S.PERMISSION_DENIED, 'Permission denied');
-  const readOnly = (name) => name === '/home/dev/.config' || name.startsWith('/home/dev/.config/');
+  const readOnly = (name) => name === previewPath || name === '/home/dev/.config' || name.startsWith('/home/dev/.config/');
   function handle(id, name, flags) {
     // Preserve the original four-byte rollover at 128, then exercise
     // variable-length handles containing NULs and non-UTF-8 octets.
@@ -196,6 +220,7 @@ function sftpServer(s) {
   });
   s.on('OPEN', (id, name, flags, requested) => {
     const n = follow(name);
+    if (n === '/tmp/denied.txt') return denied(id);
     if (readOnly(n) && flags & (F.WRITE | F.CREAT | F.TRUNC | F.APPEND)) return denied(id);
     let file = files.get(n);
     // A competing writer creates this file between the client's stat and OPEN.
@@ -229,7 +254,9 @@ function sftpServer(s) {
         if (replayBytes > 64 * 1024) return fail(id);
       }
     }
-    s.data(id, data.subarray(off, off + n));
+    const chunk = data.subarray(off, off + n);
+    if (item.name === previewPath) previewBytes += chunk.length;
+    s.data(id, chunk);
   });
   s.on('WRITE', (id, h, off, b) => {
     const item = get(h);
@@ -520,5 +547,7 @@ const control = createInterface({ input: process.stdin });
 control.on('line', (line) => {
   if (line === 'rotate') rotate();
   if (line === 'requests') console.log(JSON.stringify(requests));
+  if (line === 'preview-reads') console.log(JSON.stringify({ bytes: previewBytes }));
+  if (['append', 'truncate-preview', 'rotate-preview'].includes(line)) updateLog(line);
 });
 control.on('close', () => process.exit(0));

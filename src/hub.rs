@@ -136,7 +136,16 @@ impl Hub {
         };
         let id = cmd["id"].as_u64().unwrap_or(0);
         let op = cmd["op"].as_str().unwrap_or_default().to_owned();
+        let preview_token = (op == "preview").then(|| cmd["token"].as_u64());
+        let path = matches!(op.as_str(), "permissions" | "chmod" | "tree" | "move")
+            .then(|| cmd["path"].clone());
         if let Err(e) = self.route(&op, id, &mut cmd) {
+            if let Some(token) = preview_token {
+                (self.emit)(
+                    json!({"type":"fileError","id":id,"op":op,"token":token,"text":format!("{e:#}")}),
+                );
+                return;
+            }
             if op == "component" {
                 (self.emit)(
                     json!({"type":"component","id":id,"tool":cmd["tool"],"action":cmd["action"],"items":[],"ok":false,"text":e.to_string()}),
@@ -155,11 +164,11 @@ impl Hub {
             }
             let kind = match op.as_str() {
                 "connect" => "closed",
-                "list" | "open" | "save" | "mkdir" | "move" | "rename" | "createFile"
+                "list" | "tree" | "open" | "save" | "mkdir" | "move" | "rename" | "createFile"
                 | "permissions" | "chmod" | "download" | "upload" => "fileError",
                 _ => "notice",
             };
-            (self.emit)(json!({"type":kind,"id":id,"op":op,"text":format!("{e:#}")}));
+            (self.emit)(json!({"type":kind,"id":id,"op":op,"path":path,"text":format!("{e:#}")}));
         }
     }
     fn route(&mut self, op: &str, id: u64, cmd: &mut Value) -> Result<()> {

@@ -443,6 +443,45 @@ async function testFileChanges() {
   await wait(() => active.path === '/home/dev');
   console.log('OK read/write permissions, context menu creation, F2, cancel and slow-click rename');
 }
+async function testFilePreview() {
+  const lines = page.locator('#previewText .preview-line');
+  const expectRange = async (first, last) => {
+    const expected = Array.from({ length: last - first + 1 }, (_, i) => 'line ' + (first + i));
+    await page.waitForFunction((values) => {
+      const rows = document.querySelectorAll('#previewText .preview-line');
+      return rows.length === values.length && values.every((value, i) => rows[i].textContent === value);
+    }, expected, { timeout: 8000 });
+    assert.deepEqual(await lines.allTextContents(), expected);
+  };
+  const scroll = async (delta) => {
+    await page.locator('#previewScroll').hover();
+    await page.mouse.wheel(0, delta);
+  };
+  // The loopback fixture denies writes to this 12,345-line file. Its final
+  // newline must not turn into a phantom row at the end of the preview.
+  await fill('#fileQuery', 'foo.txt');
+  await fileRow('foo.txt').click({ button: 'right' });
+  await page.locator('#popover > button').filter({ hasText: '预览' }).click();
+  await expectRange(1, 10);
+  assert(await page.locator('#previewText').evaluate((el) => !el.isContentEditable));
+  await click('#previewTail');
+  await expectRange(12336, 12345);
+  await scroll(-600);
+  await expectRange(12326, 12345);
+  await click('#previewHead');
+  await expectRange(1, 10);
+  await scroll(600);
+  await expectRange(1, 20);
+  await click('#previewLive');
+  await expectRange(12326, 12345);
+  // Only the in-memory fixture changes the file, outside the client session.
+  ssh.stdin.write('append\n');
+  await expectRange(12326, 12347);
+  await click('#close');
+  await page.locator('#dialog').waitFor({ state: 'hidden' });
+  await fill('#fileQuery', '');
+  console.log('OK read-only preview, head/tail pagination and live append from last 20 lines');
+}
 async function testTransfers() {
   // Stop before any download if this build did not load our disposable directory.
   const target = await page.evaluate(() => downloadPath);
@@ -508,6 +547,7 @@ async function testTransfers() {
   assert.equal(await page.inputValue(speed), '0.125');
   assert(
     await page.evaluate(() => document.activeElement === document.querySelector('.transferLimit input')),
+  await testFilePreview();
   );
   await control('limit');
   await wait(() => [...active.transferTasks.values()].some((t) => t.limit === 128));
