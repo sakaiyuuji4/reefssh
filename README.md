@@ -15,13 +15,13 @@ The native Rust client uses [Iced](https://github.com/iced-rs/iced) for the inte
 
 ## Interface language
 
-ReefSSH **v0.5.0** adds English alongside Simplified Chinese. The v0.4.0 installers only support Simplified Chinese.
+ReefSSH **v0.5.1** adds directory following for `cd` in the command bar, a **Stop task** menu, and syntax highlighting. The updated Docker plugin opens logs in the live viewer.
 
 The default is Simplified Chinese. Click the gear in the upper-right corner to open **Settings**. In the **Language** row at the top, choose **English**, then click the blue **Save** button at the bottom right. The interface switches immediately and remembers your choice. Server output and plugin content stay in their original languages.
 
 ## Download and launch
 
-Get the installer for your system from [GitHub Releases](https://github.com/sakaiyuuji4/reefssh/releases/latest). The filenames below are examples for v0.4.0. To download a build for a specific commit, sign in to GitHub, open the matching [workflow run](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml), and look under **Artifacts**. Workflow artifacts and [local builds](#build-from-source) omit the version number.
+Get the installer for your system from [GitHub Releases](https://github.com/sakaiyuuji4/reefssh/releases/latest). The filenames below are examples for v0.4.0. To download a build for a specific commit, sign in to GitHub, open the matching [workflow run](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml), and look under **Artifacts**. Starting in v0.5.1, workflow downloads include the version in the filename. [Local builds](#build-from-source) keep the shorter names.
 
 | Platform | Installer | Install location |
 | --- | --- | --- |
@@ -89,6 +89,7 @@ Enable SFTP on the server to use **Files**. **User / Group** shows numeric UIDs 
 | Browse | Dimmed folders in the tree have not yet been read. Click to load one. Only folders with known subfolders have an arrow. Double-click a folder in the list to open it, or enter an absolute path with Alt+D on Windows or Option+D on macOS. |
 | Preview | Right-click a UTF-8 file and choose **Preview**. Scroll past the bottom in **From start** or past the top in **From end** to load ten more lines from the opening snapshot. **Live** follows the last 20 lines, then polls about once a second until paused or closed. It reads in larger batches when behind. **Jump to latest** skips the backlog and reads the last 20 lines. The viewer hides terminal color codes and blocks detected binary files. |
 | Edit visible lines | In a static preview, click **Edit visible lines**, then **Save visible lines**. Only the displayed lines are editable. Logs containing terminal controls are read-only in this mode. |
+| Syntax highlighting | The built-in editor highlights YAML, JSON, JSONC, properties, INI, TOML and .env files. |
 | Edit full file | Click **Edit full file** to open a temporary UTF-8 copy (up to 256 MiB) in Notepad or TextEdit. Saving that copy updates the server until you choose **Stop sync** or close the preview. A remote conflict stops sync and keeps your draft. |
 | Move | Drag between the tree and list, or within either pane. Verify the destination and click **Move**. A conflict stops the batch without undoing earlier moves. Cross-filesystem moves may be refused. |
 | Manage | Right-click to create files or folders, copy paths, refresh, rename or edit permissions. In the list, press F2 or click a selected name again after a pause. Permission changes apply only to the selected item and preserve special bits. |
@@ -141,7 +142,7 @@ ReefSSH includes the terminal, monitoring, file browser, and commands. The five 
 
 The native client uses **plugin API 2**. Each plugin folder contains a `plugin.json` manifest with `"api": 2`, a `view.json` interface definition, and one remote script (`remote.sh`, `remote.js`, or `remote.py`). When upgrading from v0.3.0, replace plugins that use JavaScript views.
 
-**Portable setup.** Place the five folders from plugin revision `ce2a3d1` inside `plugins` next to `ReefSSH.exe` or alongside `ReefSSH.app` on macOS. On startup, ReefSSH checks the complete set against its expected SHA-256 digest. Connect to a server with **Low load** off, click **+** in the lower pane and select **Add** next to a plugin. Only opening its tab starts a server request.
+**Portable setup.** Place the five folders from plugin revision `0e196b8` inside `plugins` next to `ReefSSH.exe` or alongside `ReefSSH.app` on macOS. On startup, ReefSSH checks the complete set against its expected SHA-256 digest. Connect to a server with **Low load** off, click **+** in the lower pane and select **Add** next to a plugin. Only opening its tab starts a server request.
 
 **Custom setup.** A manually selected folder takes precedence. Use this option for other versions, edited files or a subset of plugins. **Disconnect** also disables automatic discovery on subsequent launches.
 
@@ -155,7 +156,7 @@ The native client uses **plugin API 2**. Each plugin folder contains a `plugin.j
 | Plugin | Use |
 | --- | --- |
 | PM2 | Manage projects, check CPU and memory, and follow the output or error log using **Live**. Right-click a row to open the first available log. Requires readable log files, `pm2`, `node` and a running PM2 daemon. |
-| Docker | Inspect and control containers. Right-click a container to read its logs. The default is the last 200 lines. Log output is capped at 256 KiB and may contain secrets. Requires Docker CLI access. |
+| Docker | Inspect and control containers. Right-click a container to follow logs, starting with the last 200 lines. You can pause, resume or change the line count. Requires Docker CLI access. Check logs for secrets before sharing. |
 | Nginx | Choose a file to see a card for each module. Click a card for its directives and child modules. **Source** shows the original text. Browse the main configuration and supported `include` files. Detection covers standard installations, BaoTa, OpenResty and common custom prefixes. Nonstandard or ambiguous instances are read-only. New sites require a directory enabled in the `http` context. |
 | Caddy | Switch between `/etc/caddy/Caddyfile` and supported `import` files. Review any proposed addition to the main file. |
 | firewalld | Inspect zones, services, and runtime TCP/UDP rules. Start monitoring to see inbound and outbound traffic, available process names, and PIDs per local port. Requires `firewall-cmd` and `ss`. |
@@ -225,7 +226,7 @@ Run `cargo test --release --locked` for unit tests. The [test guide in Chinese](
 
 Start the [packaging workflow](.github/workflows/package.yml) manually from **Actions → Package ReefSSH → Run workflow**. Branch and tag pushes skip packaging. It tests on Windows x64 and Apple silicon by default. Select `intel` to test on an Intel Mac. Both Mac runners build and verify the same universal package.
 
-**For maintainers** · Publishing requires a manual run on `main` with `publish` enabled. The Linux save tests and both desktop builds must pass, and both installers must match their SHA-256 digests. The workflow creates a new `vX.Y.Z` tag from the version in `Cargo.toml` and publishes both installers. Use an unused version and keep `main` on the tested commit until publication finishes.
+**For maintainers** · Publishing requires a manual run on `main` with `publish` enabled. The Linux save tests and both desktop builds must pass, and both installers must match their SHA-256 digests. The workflow creates a `vX.Y.Z` tag from `Cargo.toml` or verifies that the existing tag points to the tested commit. Keep `main` on that commit until publication finishes.
 
 ## License
 

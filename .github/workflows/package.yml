@@ -47,6 +47,7 @@ jobs:
     timeout-minutes: 35
     outputs:
       sha256: ${{ steps.hash.outputs.sha256 }}
+      file: ${{ steps.hash.outputs.file }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,7 +68,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ vars.REEFSSH_PLUGIN_REPOSITORY }}
-          ref: ce2a3d1a120ecf3b431e1e5800907717f91a162c
+          ref: 0e196b81bd1c3a51151f6f90fa0cc82f003a1d07
           path: .build/portable/plugins
           persist-credentials: false
       - name: Build and check the installer, then run the GNU test suite
@@ -91,12 +92,17 @@ jobs:
         id: hash
         shell: pwsh
         run: |
-          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath 'dist\ReefSSH-Windows-x64-Setup.exe').Hash
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages.Where({ $_.name -eq 'reefssh' }).version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable Cargo version' }
+          $file = "ReefSSH-v$version-Windows-x64-Setup.exe"
+          Rename-Item -LiteralPath 'dist\ReefSSH-Windows-x64-Setup.exe' -NewName $file
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath "dist\$file").Hash
+          "file=$file" >> $env:GITHUB_OUTPUT
           "sha256=$($digest.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - name: Upload Windows installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: dist/ReefSSH-Windows-x64-Setup.exe
+          path: dist/${{ steps.hash.outputs.file }}
           archive: false
           if-no-files-found: error
 
@@ -106,6 +112,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       sha256: ${{ steps.hash.outputs.sha256 }}
+      file: ${{ steps.hash.outputs.file }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
@@ -123,7 +130,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ vars.REEFSSH_PLUGIN_REPOSITORY }}
-          ref: ce2a3d1a120ecf3b431e1e5800907717f91a162c
+          ref: 0e196b81bd1c3a51151f6f90fa0cc82f003a1d07
           path: .build/portable/plugins
           persist-credentials: false
       - name: Test on the native Mac architecture
@@ -150,12 +157,17 @@ jobs:
         id: hash
         shell: bash
         run: |
-          digest="$(shasum -a 256 dist/ReefSSH-macOS-universal.dmg)"
+          version="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="reefssh"))')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          file="ReefSSH-v$version-macOS-universal.dmg"
+          mv dist/ReefSSH-macOS-universal.dmg "dist/$file"
+          digest="$(shasum -a 256 "dist/$file")"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
           echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
       - name: Upload macOS disk image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: dist/ReefSSH-macOS-universal.dmg
+          path: dist/${{ steps.hash.outputs.file }}
           archive: false
           if-no-files-found: error
 
@@ -172,20 +184,22 @@ jobs:
       - name: Fetch Windows installer from this run
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ReefSSH-Windows-x64-Setup.exe
+          name: ${{ needs.windows.outputs.file }}
           path: assets
           skip-decompress: true
           digest-mismatch: error
       - name: Fetch macOS disk image from this run
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ReefSSH-macOS-universal.dmg
+          name: ${{ needs.macos.outputs.file }}
           path: assets
           skip-decompress: true
           digest-mismatch: error
       - name: Check both files against the build jobs
         shell: bash
         env:
+          WINDOWS_FILE: ${{ needs.windows.outputs.file }}
+          MACOS_FILE: ${{ needs.macos.outputs.file }}
           WINDOWS_SHA256: ${{ needs.windows.outputs.sha256 }}
           MACOS_SHA256: ${{ needs.macos.outputs.sha256 }}
         run: |
@@ -195,8 +209,10 @@ jobs:
             [[ "$1" =~ ^[0-9a-f]{64}$ && -f "$2" && -s "$2" && ! -L "$2" ]] || exit 1
             printf '%s  %s\n' "$1" "$2" | sha256sum --check --strict
           }
-          verify "$WINDOWS_SHA256" ReefSSH-Windows-x64-Setup.exe
-          verify "$MACOS_SHA256" ReefSSH-macOS-universal.dmg
+          [[ "$WINDOWS_FILE" =~ ^ReefSSH-v[0-9]+\.[0-9]+\.[0-9]+-Windows-x64-Setup\.exe$ ]] || exit 1
+          [[ "$MACOS_FILE" =~ ^ReefSSH-v[0-9]+\.[0-9]+\.[0-9]+-macOS-universal\.dmg$ ]] || exit 1
+          verify "$WINDOWS_SHA256" "$WINDOWS_FILE"
+          verify "$MACOS_SHA256" "$MACOS_FILE"
       - name: Create or resume a verified release
         shell: bash
         env:
@@ -212,8 +228,7 @@ jobs:
           tag="v$version"
           windows_name="ReefSSH-${tag}-Windows-x64-Setup.exe"
           macos_name="ReefSSH-${tag}-macOS-universal.dmg"
-          mv -- assets/ReefSSH-Windows-x64-Setup.exe "assets/$windows_name"
-          mv -- assets/ReefSSH-macOS-universal.dmg "assets/$macos_name"
+          [[ -f "assets/$windows_name" && -f "assets/$macos_name" ]] || exit 1
           title="ReefSSH $tag · Windows 与 macOS 安装包"
           notes="$(cat <<EOF
           ## 安装说明
@@ -234,9 +249,13 @@ jobs:
               { echo "main changed during this run"; exit 1; }
           }
           check_tag() {
-            gh api "$repo/git/ref/tags/$tag" |
-              jq -e --arg sha "$GITHUB_SHA" '.object.type == "commit" and .object.sha == $sha' >/dev/null ||
-              { echo "Expected a direct tag on $GITHUB_SHA"; exit 1; }
+            local ref
+            ref="$(gh api "$repo/git/ref/tags/$tag")"
+            if [[ "$(jq -r '.object.type' <<< "$ref")" == tag ]]; then
+              ref="$(gh api "$repo/git/tags/$(jq -er '.object.sha' <<< "$ref")")"
+            fi
+            jq -e --arg sha "$GITHUB_SHA" '.object.type == "commit" and .object.sha == $sha' <<< "$ref" >/dev/null ||
+              { echo "Expected a tag pointing to $GITHUB_SHA"; exit 1; }
           }
           check_main
           # Match exact names, including private drafts. Never retarget a tag.
