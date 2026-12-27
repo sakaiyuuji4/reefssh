@@ -3,7 +3,8 @@ use crate::native::{icons::icon, view::input_style};
 use iced::{
     Alignment, Color, Fill, Font, Pixels,
     widget::{
-        button, checkbox, column, container, row, scrollable, space, text, text_editor, text_input,
+        button, checkbox, column, container, mouse_area, row, scrollable, space, text, text_editor,
+        text_input,
     },
 };
 
@@ -18,8 +19,32 @@ pub(super) enum Dialog {
     },
     Move(Move),
     Mode(Permissions),
-    Editor(Editor),
+    Editor(Box<Editor>),
     Preview(Preview),
+}
+
+impl Dialog {
+    pub fn editor(&self) -> Option<&Editor> {
+        match self {
+            Self::Editor(ed) => Some(ed),
+            Self::Preview(p) => p.edit.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn editor_mut(&mut self) -> Option<&mut Editor> {
+        match self {
+            Self::Editor(ed) => Some(ed),
+            Self::Preview(p) => p.edit.as_deref_mut(),
+            _ => None,
+        }
+    }
+}
+
+struct Segment {
+    token: u64,
+    offset: u64,
+    original: String,
 }
 
 pub(super) struct Move {
@@ -75,6 +100,7 @@ pub(super) struct Editor {
     pub changed: bool,
     pub discard: bool,
     pub blocked: bool,
+    segment: Option<Segment>,
 }
 
 impl Editor {
@@ -97,6 +123,7 @@ impl Editor {
             changed: false,
             discard: false,
             blocked: false,
+            segment: None,
         }
     }
 
@@ -113,12 +140,28 @@ impl Editor {
         }
         self.pending = true;
         self.discard = false;
+        if let Some(segment) = &self.segment {
+            return vec![
+                json!({"op":"saveSegment","token":segment.token,"path":self.path,
+                "offset":segment.offset,"original":segment.original,"text":content}),
+            ];
+        }
         vec![json!({"op":"save","token":self.token,"path":self.path,"text":content})]
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum SyncState {
+    Opening,
+    Watching,
+    Saving,
+    Saved,
+    Stopping,
+}
+
 pub(super) struct Preview {
     pub path: String,
+    pub checked: bool,
     pub token: u64,
     pub mode: &'static str,
     pub pending: bool,
@@ -128,6 +171,13 @@ pub(super) struct Preview {
     pub follow: bool,
     pub offset: f32,
     pub rows: VecDeque<String>,
+    pub edit: Option<Box<Editor>>,
+    pub sync: Option<SyncState>,
+    pub local_path: String,
+    pub confirm_close: bool,
+    pub close_after_stop: bool,
+    first_byte: Option<u64>,
+    editable: bool,
     partial: bool,
     trimmed: bool,
     size: usize,
@@ -137,6 +187,7 @@ impl Preview {
     pub fn new(path: String, token: u64, mode: &'static str) -> Self {
         Self {
             path,
+            checked: false,
             token,
             mode,
             pending: false,
@@ -146,6 +197,13 @@ impl Preview {
             follow: true,
             offset: 0.,
             rows: VecDeque::new(),
+            edit: None,
+            sync: None,
+            local_path: String::new(),
+            confirm_close: false,
+            close_after_stop: false,
+            first_byte: None,
+            editable: false,
             partial: false,
             trimmed: false,
             size: 0,
@@ -154,6 +212,8 @@ impl Preview {
 
     pub fn request(&mut self, start: bool) -> Vec<Value> {
         if self.pending
+            || self.edit.is_some()
+            || self.sync.is_some()
             || self.failed
             || self.paused
             || (!start && self.mode != "live" && !self.more)
@@ -175,6 +235,7 @@ impl Preview {
             return vec![];
         }
         self.pending = false;
+        self.checked = true;
         self.more = m["more"] == true;
         if m["reset"] == true {
             self.rows.clear();
@@ -184,18 +245,39 @@ impl Preview {
             self.trimmed = false;
         }
         let raw = field(m, "text");
+        let first = self.rows.is_empty();
+        let tail = self.mode == "tail";
+        let live = self.mode == "live";
+        // Keep the original bytes of static rows, including CRLF and BOM.
+        // Display-only lines in a live stream never become editable.
+        if !live {
+            let offset = m["offset"].as_u64();
+            let contiguous = match (self.first_byte, offset) {
+                (_, Some(_)) if first => true,
+                (Some(base), Some(start)) if tail => {
+                    start.checked_add(raw.len() as u64) == Some(base)
+                }
+                (Some(base), Some(start)) => base.checked_add(self.size as u64) == Some(start),
+                _ => false,
+            };
+            self.editable = (first || self.editable)
+                && contiguous
+                && m["editable"] == true
+                && !raw.contains('\x1b');
+            if first || tail {
+                self.first_byte = offset;
+            }
+        }
         if raw.is_empty() {
             return vec![];
         }
-        let first = self.rows.is_empty();
-        let tail = self.mode == "tail";
-        let mut lines = raw.split_terminator('\n');
-        if !tail
+        let mut lines = raw.split_inclusive('\n');
+        if live
             && self.partial
             && let Some(last) = self.rows.back_mut()
         {
             self.size -= last.len();
-            last.push_str(lines.next().unwrap_or_default());
+            last.push_str(lines.next().unwrap_or_default().trim_end_matches('\n'));
             if last.ends_with('\r') {
                 last.pop();
             }
@@ -210,7 +292,12 @@ impl Preview {
         let mut added = 0;
         let mut removed = 0;
         for line in lines {
-            let s = line.trim_end_matches('\r').to_string();
+            let s = if live {
+                line.trim_end_matches(['\r', '\n'])
+            } else {
+                line
+            }
+            .to_string();
             self.size += s.len();
             if tail {
                 self.rows.insert(added, s)
@@ -227,14 +314,17 @@ impl Preview {
             };
             if let Some(s) = old {
                 self.size -= s.len();
+                if !tail && let Some(start) = &mut self.first_byte {
+                    *start += s.len() as u64;
+                }
                 removed += 1;
                 self.trimmed = true;
             }
         }
-        if (tail && first) || (self.mode == "live" && self.follow) {
-            self.offset = self.rows.len() as f32 * LINE;
+        if (tail && first) || (live && self.follow) {
+            self.offset = self.max_scroll();
         } else if tail {
-            self.offset += added as f32 * LINE;
+            self.offset = (self.offset + added as f32 * LINE).min(self.max_scroll());
         } else if removed > 0 {
             self.offset = (self.offset - removed as f32 * LINE).max(0.);
         } else if !first {
@@ -242,21 +332,133 @@ impl Preview {
         }
         vec![scroll(PREVIEW, self.offset)]
     }
+
+    fn height(&self) -> f32 {
+        if self.rows.len() <= 10 {
+            10. * LINE
+        } else {
+            17. * LINE
+        }
+    }
+
+    fn max_scroll(&self) -> f32 {
+        (self.rows.len() as f32 * LINE - self.height()).max(0.)
+    }
+
+    pub fn wheel(&mut self, delta: f32) -> Vec<Value> {
+        if (self.mode == "head" && delta < 0. && self.offset >= self.max_scroll() - 1.)
+            || (self.mode == "tail" && delta > 0. && self.offset <= 1.)
+        {
+            self.request(false)
+        } else {
+            vec![]
+        }
+    }
+
+    fn can_edit(&self) -> bool {
+        self.editable
+            && !self.failed
+            && !self.pending
+            && self.mode != "live"
+            && self.edit.is_none()
+            && self.sync.is_none()
+    }
+
+    pub fn edit_visible(&mut self) -> Vec<Value> {
+        let Some(base) = self.first_byte.filter(|_| self.can_edit()) else {
+            return vec![];
+        };
+        let y = self.offset.min(self.max_scroll()).max(0.);
+        let start = (y / LINE).floor() as usize;
+        let end = (((y + self.height()) / LINE).ceil() as usize).min(self.rows.len());
+        let offset = base
+            + self
+                .rows
+                .iter()
+                .take(start)
+                .map(|s| s.len() as u64)
+                .sum::<u64>();
+        let original: String = self.rows.range(start..end).map(String::as_str).collect();
+        let visible = if offset == 0 {
+            original.strip_prefix('\u{feff}').unwrap_or(&original)
+        } else {
+            &original
+        };
+        if !Editor::fits(visible, 0) {
+            return vec![toast(tr(
+                "本段过大，请使用编辑全文",
+                "Selection too large. Edit the whole file instead.",
+            ))];
+        }
+        self.edit = Some(Box::new(Editor {
+            path: self.path.clone(),
+            token: String::new(),
+            content: text_editor::Content::with_text(visible),
+            pending: false,
+            changed: false,
+            discard: false,
+            blocked: false,
+            segment: Some(Segment {
+                token: self.token,
+                offset,
+                original,
+            }),
+        }));
+        vec![json!({"op":"fileFocus","widget":"sftp-editor"})]
+    }
 }
 
 fn title_line(symbol: &str, title: impl Into<String>) -> Element<'static, Msg> {
-    let title: String = title.into();
+    title_action(symbol, title.into(), None)
+}
+
+fn title_action(
+    symbol: &str,
+    title: String,
+    action: Option<Element<'static, Msg>>,
+) -> Element<'static, Msg> {
     column![
         row![
             icon(symbol, 18, iced::color!(0x126cda)),
             text(title).size(16).width(Fill)
         ]
+        .extend(action)
         .align_y(Alignment::Center)
         .spacing(9),
         container(space().height(1).width(Fill))
             .style(|_| container::Style::default().background(iced::color!(0xd5e1ed)))
     ]
     .spacing(12)
+    .into()
+}
+
+fn external_button(sync: Option<SyncState>, enabled: bool) -> Element<'static, Msg> {
+    let (title, msg) = if let Some(state) = sync {
+        (
+            tr("停止同步", "Stop sync"),
+            (!matches!(state, SyncState::Stopping | SyncState::Saving))
+                .then_some(Msg::StopExternal),
+        )
+    } else {
+        (
+            tr("编辑全文", "Edit full file"),
+            enabled.then_some(Msg::EditExternal),
+        )
+    };
+    button(
+        row![
+            icon(
+                if sync.is_some() { "Pause" } else { "SquarePen" },
+                15,
+                iced::color!(0x126cda)
+            ),
+            text(title).size(13)
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .style(crate::native::view::secondary_style)
+    .on_press_maybe(msg)
     .into()
 }
 
@@ -268,23 +470,54 @@ fn line_count(n: usize) -> String {
     }
 }
 
+pub(super) fn displayed_line(raw: &str) -> std::borrow::Cow<'_, str> {
+    let line = raw.trim_end_matches(['\r', '\n']);
+    if !line.contains('\x1b') {
+        return line.into();
+    }
+    // Use the terminal parser only for decoding. Never execute escape
+    // sequences (including clipboard requests) when viewing or copying logs.
+    struct Plain(String);
+    impl alacritty_terminal::vte::Perform for Plain {
+        fn print(&mut self, c: char) {
+            self.0.push(c);
+        }
+        fn execute(&mut self, byte: u8) {
+            if byte == b'\t' {
+                self.0.push('\t');
+            }
+        }
+    }
+    let mut plain = Plain(String::with_capacity(line.len()));
+    alacritty_terminal::vte::Parser::new().advance(&mut plain, line.as_bytes());
+    plain.0.into()
+}
+
 fn preview_content(p: &Preview) -> Element<'_, Msg> {
-    let mut tabs = row![].spacing(6);
+    let mut tabs = row![].spacing(6).align_y(Alignment::Center);
     for (mode, title) in [
         ("head", tr("正向预览", "From start")),
         ("tail", tr("反向预览", "From end")),
         ("live", tr("实时预览", "Live")),
     ] {
-        let mut tab = button(title).on_press(Msg::Preview(mode));
+        let mut tab = button(title).on_press_maybe(p.sync.is_none().then_some(Msg::Preview(mode)));
         if mode != p.mode {
             tab = tab.style(button::text);
         }
         tabs = tabs.push(tab);
     }
-    tabs = tabs.push(space().width(Fill)).push(
+    tabs = tabs.push(space().width(Fill));
+    if p.mode != "live" && p.sync.is_none() {
+        tabs = tabs.push(
+            button(tr("编辑本段", "Edit visible lines"))
+                .style(crate::native::view::secondary_style)
+                .on_press_maybe(p.can_edit().then_some(Msg::EditSegment)),
+        );
+    }
+    tabs = tabs.push(
         button(tr("刷新", "Refresh"))
             .style(button::text)
-            .on_press(Msg::Preview(p.mode)),
+            .on_press_maybe(p.sync.is_none().then_some(Msg::Preview(p.mode))),
     );
     let first = ((p.offset / LINE) as usize)
         .saturating_sub(36)
@@ -293,7 +526,7 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
     let mut lines = column![space().height(first as f32 * LINE)];
     for line in p.rows.range(first..end) {
         lines = lines.push(
-            text(line.as_str())
+            text(displayed_line(line))
                 .size(14)
                 .font(Font::MONOSPACE)
                 .height(LINE)
@@ -305,13 +538,28 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
     let body = scrollable(lines)
         .id(PREVIEW)
         .width(Fill)
-        .height(if p.rows.len() <= 10 { 195. } else { 345. })
+        .height(p.height())
         .direction(scrollable::Direction::Both {
             vertical: Default::default(),
             horizontal: Default::default(),
         })
         .on_scroll(|v| Msg::PreviewScroll(v.absolute_offset().y, v.absolute_offset_reversed().y));
-    let label = if p.failed {
+    // The scrollable does not notify again if its offset no longer changes.
+    // Handle the unconsumed wheel at either edge, even for a short first page.
+    let body = mouse_area(body).on_scroll(|delta| match delta {
+        iced::mouse::ScrollDelta::Lines { y, .. } | iced::mouse::ScrollDelta::Pixels { y, .. } => {
+            Msg::PreviewWheel(y)
+        }
+    });
+    let label = if let Some(sync) = p.sync {
+        match sync {
+            SyncState::Opening => tr("正在打开本地编辑器…", "Opening local editor…"),
+            SyncState::Watching => tr("本地保存后自动同步", "Syncing on local save"),
+            SyncState::Saving => tr("正在同步…", "Syncing…"),
+            SyncState::Saved => tr("已同步 · 继续监听", "Synced · Watching"),
+            SyncState::Stopping => tr("正在停止同步…", "Stopping sync…"),
+        }
+    } else if p.failed {
         tr("已停止", "Stopped")
     } else if p.pending {
         tr("读取中…", "Loading…")
@@ -335,17 +583,19 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
     let mut footer = row![text(info).size(13), space().width(Fill)]
         .spacing(5)
         .align_y(Alignment::Center);
-    if !p.failed && p.mode == "live" && !p.follow {
+    if p.sync.is_none() && !p.failed && p.mode == "live" && !p.follow {
         footer = footer.push(button(tr("回到最新", "Jump to latest")).on_press(Msg::Follow));
     }
-    if !p.failed && (p.mode == "live" || p.more) {
+    if p.sync.is_none() && !p.failed && (p.mode == "live" || p.more) {
         let title = match p.mode {
             "live" if p.paused => tr("继续", "Resume"),
             "live" => tr("暂停", "Pause"),
             "head" => tr("后 10 行", "Next 10 lines"),
             _ => tr("前 10 行", "Previous 10 lines"),
         };
-        footer = footer.push(button(title).on_press(Msg::More));
+        footer = footer.push(
+            button(title).on_press_maybe((p.mode == "live" || !p.pending).then_some(Msg::More)),
+        );
     }
     footer = footer.push(
         button(tr("复制内容", "Copy text"))
@@ -516,9 +766,14 @@ impl Files {
                     panel = panel.push(text(tr("读取中…", "Loading…")));
                 }
             }
-            Dialog::Editor(ed) => {
+            Dialog::Editor(ed) | Dialog::Preview(Preview { edit: Some(ed), .. }) => {
                 width = 920.;
-                close_label = tr("关闭", "Close");
+                let segment = ed.segment.is_some();
+                close_label = if segment {
+                    tr("返回预览", "Back")
+                } else {
+                    tr("关闭", "Close")
+                };
                 let editor = text_editor(&ed.content)
                     .id("sftp-editor")
                     .size(14)
@@ -535,7 +790,11 @@ impl Files {
                         _ => text_editor::Binding::from_key_press(key),
                     });
                 panel = panel
-                    .push(title_line("SquarePen", display(&ed.path)))
+                    .push(title_action(
+                        "SquarePen",
+                        display(&ed.path),
+                        segment.then(|| external_button(None, !ed.pending && !self.disconnected)),
+                    ))
                     .push(editor);
                 let label = if ed.pending {
                     tr("正在保存…", "Saving…")
@@ -544,15 +803,18 @@ impl Files {
                 } else {
                     "UTF-8"
                 };
+                let mut count = ed.content.line_count();
+                // The editor adds a cursor line after a final newline.
+                if count > 0
+                    && ed
+                        .content
+                        .line(count - 1)
+                        .is_some_and(|line| line.text.is_empty())
+                {
+                    count -= 1;
+                }
                 actions = actions
-                    .push(
-                        text(format!(
-                            "{} · {}",
-                            line_count(ed.content.line_count()),
-                            label
-                        ))
-                        .size(13),
-                    )
+                    .push(text(format!("{} · {}", line_count(count), label)).size(13))
                     .push(
                         button(tr("复制草稿", "Copy draft"))
                             .style(button::text)
@@ -574,7 +836,11 @@ impl Files {
                     );
                 }
                 submit = Some((
-                    tr("保存到服务器", "Save to server"),
+                    if segment {
+                        tr("保存本段", "Save visible lines")
+                    } else {
+                        tr("保存到服务器", "Save to server")
+                    },
                     (ed.changed && !ed.pending && !ed.blocked).then_some(Msg::Save),
                 ));
             }
@@ -582,8 +848,30 @@ impl Files {
                 width = 840.;
                 close_label = tr("关闭", "Close");
                 panel = panel
-                    .push(title_line("Eye", display(&p.path)))
+                    .push(title_action(
+                        "Eye",
+                        display(&p.path),
+                        Some(external_button(
+                            p.sync,
+                            !self.disconnected && (!p.pending || !p.rows.is_empty()),
+                        )),
+                    ))
                     .push(preview_content(p));
+                if p.confirm_close {
+                    panel = panel.push(
+                        text(tr(
+                            "关闭预览将停止全文同步，是否继续？",
+                            "Closing the preview stops file sync. Continue?",
+                        ))
+                        .size(14),
+                    );
+                    actions = actions
+                        .push(button(tr("继续同步", "Keep syncing")).on_press(Msg::KeepExternal));
+                    submit = Some((
+                        tr("停止同步并关闭", "Stop and close"),
+                        (!self.saving()).then_some(Msg::StopExternal),
+                    ));
+                }
             }
         }
         if !self.error.is_empty() {
@@ -593,11 +881,14 @@ impl Files {
                     .color(Color::from_rgb8(181, 42, 42)),
             );
         }
-        actions = actions.push(space().width(Fill)).push(
-            button(close_label)
-                .style(button::secondary)
-                .on_press(Msg::Cancel),
-        );
+        actions = actions.push(space().width(Fill));
+        if !matches!(dialog,Dialog::Preview(p) if p.confirm_close) {
+            actions = actions.push(
+                button(close_label)
+                    .style(crate::native::view::secondary_style)
+                    .on_press_maybe((!self.saving()).then_some(Msg::Cancel)),
+            );
+        }
         if let Some((label, msg)) = submit {
             actions = actions.push(button(label).on_press_maybe(msg));
         }

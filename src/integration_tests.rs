@@ -763,6 +763,7 @@ async fn sftp_preview_head_and_tail_page_within_the_original_file_size() {
         let page = h.preview(mode, token, start).await;
         let offset = if mode == "head" { last } else { first - 1 };
         assert_eq!(page["text"], log_lines(first, last));
+        assert_eq!(page["offset"], log_lines(1, first - 1).len());
         assert_eq!(page["next"], log_lines(1, offset).len());
         assert_eq!(page["more"], true);
         assert_eq!(page["reset"], false);
@@ -788,6 +789,231 @@ async fn sftp_preview_head_and_tail_page_within_the_original_file_size() {
     assert_eq!(begin["text"], log_lines(1, 7));
     assert_eq!(begin["next"], 0);
     assert_eq!(begin["more"], false);
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn sftp_preview_edits_only_the_visible_lines() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    let initial = h.fixture("edit-snapshot").await;
+    let mut expected = initial["text"].as_str().unwrap().to_owned();
+    assert!(expected.starts_with('\u{feff}') && expected.ends_with("行 24"));
+    for (token, mode, original, text, replacement) in [
+        (1, "head", "行 4\r\n", "行 7\n", "行 7\r\n"),
+        (
+            2,
+            "tail",
+            "行 16\r\n",
+            "两行\n新增内容\n",
+            "两行\r\n新增内容\r\n",
+        ),
+        (3, "tail", "两行\r\n新增内容\r\n", "短\n", "短\r\n"),
+        (
+            4,
+            "head",
+            "\u{feff}行 1\r\n",
+            "新标题\n",
+            "\u{feff}新标题\r\n",
+        ),
+    ] {
+        let page = h
+            .request(
+                json!({
+                    "op":"preview","path":EDIT_FILE,"mode":mode,"token":token,"start":true
+                }),
+                "preview",
+            )
+            .await;
+        let offset = expected.find(original).unwrap();
+        assert_eq!(page["editable"], true, "{page}");
+        let page_offset = page["offset"].as_u64().unwrap() as usize;
+        assert_eq!(
+            page["text"].as_str().unwrap().find(original),
+            Some(offset - page_offset)
+        );
+        let event = h
+            .request(
+                json!({
+                    "op":"saveSegment","path":EDIT_FILE,"token":token,
+                    "offset":offset,"original":original,"text":text
+                }),
+                "segmentSaved",
+            )
+            .await;
+        assert_eq!(event["path"], EDIT_FILE);
+        assert_eq!(event["token"], token);
+        expected.replace_range(offset..offset + original.len(), replacement);
+        let disk = h.fixture("edit-snapshot").await;
+        assert_eq!(
+            disk["text"], expected,
+            "edit {token} changed unrelated bytes"
+        );
+        assert_eq!(disk["mode"], 0o100640);
+        assert_eq!(disk["names"], json!([EDIT_FILE]));
+        if token == 1 {
+            assert_eq!(disk["writes"], json!([[offset, replacement.len()]]));
+        }
+    }
+}
+
+const EDIT_FILE: &str = "/tmp/edit/config.yaml";
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn sftp_preview_v3_publish_failure_restores_original_and_removes_staging() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    let original = h.fixture("edit-snapshot").await;
+    let page = h
+        .request(
+            json!({
+                "op":"preview","path":EDIT_FILE,"mode":"head","token":42,"start":true
+            }),
+            "preview",
+        )
+        .await;
+    assert_eq!(h.fixture("edit-reject").await["armed"], true);
+    let error = h
+        .request(
+            json!({
+                "op":"saveSegment","path":EDIT_FILE,"token":42,"offset":page["offset"],
+                "original":page["text"],"text":"replacement\n"
+            }),
+            "fileError",
+        )
+        .await;
+    assert_eq!(error["op"], "saveSegment");
+    assert_eq!(h.fixture("edit-armed").await["armed"], false, "{error}");
+    assert_eq!(h.fixture("edit-snapshot").await, original);
+}
+
+// The test-only editor adapter never starts a GUI. Verify the locally
+// generated path before simulating either an in-place or atomic editor save.
+async fn external_event(h: &mut Harness, status: &str) -> Value {
+    let reply = h.event("externalEdit").await;
+    assert_eq!(reply["path"], EDIT_FILE);
+    assert_eq!(reply["token"], 41);
+    assert_eq!(reply["status"], status, "{reply}");
+    reply
+}
+
+async fn start_local_editor(h: &mut Harness) -> PathBuf {
+    h.send(json!({"op":"externalEdit","path":EDIT_FILE,"token":41}));
+    external_event(h, "opening").await;
+    let ready = external_event(h, "watching").await;
+    let path = PathBuf::from(ready["localPath"].as_str().unwrap());
+    assert_eq!(path.file_name().unwrap(), "document.txt");
+    assert!(path.symlink_metadata().unwrap().is_file());
+    let dir = path.parent().unwrap();
+    assert!(dir.symlink_metadata().unwrap().is_dir());
+    assert_eq!(
+        dir.parent().unwrap(),
+        std::env::temp_dir().canonicalize().unwrap()
+    );
+    let name = dir
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("reef-edit-")
+        .unwrap();
+    assert_eq!(name.len(), 32);
+    assert!(name.bytes().all(|b| b.is_ascii_hexdigit()));
+    path
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn sftp_external_editor_syncs_multiple_saves_and_cleans_up() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    let initial = h.fixture("edit-snapshot").await;
+    let local = start_local_editor(&mut h).await;
+    assert_eq!(fs::read_to_string(&local).unwrap(), initial["text"]);
+    for (atomic, contents) in [
+        (false, "version: 2\n名称: 变更\n"),
+        (true, "version: 3\n名称: 替换\n"),
+    ] {
+        if atomic {
+            let next = local.with_extension("tmp");
+            fs::write(&next, contents).unwrap();
+            fs::rename(next, &local).unwrap();
+        } else {
+            fs::write(&local, contents).unwrap();
+        }
+        external_event(&mut h, "saving").await;
+        external_event(&mut h, "saved").await;
+        let disk = h.fixture("edit-snapshot").await;
+        assert_eq!(disk["text"], contents);
+        assert_eq!(disk["mode"], 0o100640);
+        assert_eq!(disk["names"], json!([EDIT_FILE]));
+    }
+    h.send(json!({"op":"externalStop","path":EDIT_FILE,"token":41}));
+    external_event(&mut h, "stopped").await;
+    assert!(!local.exists(), "clean temporary copy left behind");
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn sftp_external_editor_keeps_unsynced_draft_on_remote_conflict() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    let local = start_local_editor(&mut h).await;
+    let other = h.fixture("edit-concurrent").await;
+    fs::write(&local, "my draft\n").unwrap();
+    external_event(&mut h, "saving").await;
+    let error = external_event(&mut h, "error").await;
+    assert_eq!(error["localPath"], json!(local));
+    assert_eq!(fs::read_to_string(&local).unwrap(), "my draft\n");
+    fs::remove_file(&local).unwrap();
+    fs::remove_dir(local.parent().unwrap()).unwrap();
+    assert_eq!(h.fixture("edit-snapshot").await, other);
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn sftp_preview_rejects_unread_stale_and_concurrently_edited_lines() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    let initial = h.fixture("edit-snapshot").await;
+    let contents = initial["text"].as_str().unwrap();
+    for (token, original, stale) in [
+        (1, "行 17\r\n", false),
+        (2, "行 4\r\n", true),
+        (3, "行 4\r\n", false),
+    ] {
+        h.request(
+            json!({
+                "op":"preview","path":EDIT_FILE,"mode":"head","token":token,"start":true
+            }),
+            "preview",
+        )
+        .await;
+        let expected = if token == 3 {
+            h.fixture("edit-concurrent").await
+        } else {
+            initial.clone()
+        };
+        let requested = if stale { token - 1 } else { token };
+        let error = h
+            .request(
+                json!({
+                    "op":"saveSegment","path":EDIT_FILE,"token":requested,
+                    "offset":contents.find(original).unwrap(),"original":original,"text":"修改\n"
+                }),
+                "fileError",
+            )
+            .await;
+        assert_eq!(error["op"], "saveSegment");
+        assert_eq!(error["token"], requested);
+        assert_eq!(h.fixture("edit-snapshot").await, expected);
+    }
 }
 
 #[tokio::test]
@@ -860,7 +1086,7 @@ async fn sftp_preview_isolates_cursors_and_rejects_unreadable_input() {
     assert!(error["text"].as_str().unwrap().contains("截断"), "{error}");
     for (path, reason) in [
         ("/tmp/denied.txt", "权限"),
-        ("/home/dev/data.bin", "UTF-8"),
+        ("/home/dev/data.bin", "二进制"),
         ("/home/dev", "普通文件"),
         ("/tmp/mixed/pipe", "普通文件"),
         ("/tmp/editor-link", "普通文件"),
@@ -872,7 +1098,18 @@ async fn sftp_preview_isolates_cursors_and_rejects_unreadable_input() {
         assert_eq!(error["mode"], "head");
         assert_eq!(error["token"], 3);
         assert!(error["text"].as_str().unwrap().contains(reason), "{error}");
+        assert_eq!(error["binary"] == true, path == "/home/dev/data.bin");
     }
+    let colored = h
+        .request(
+            json!({
+                "op":"preview","path":"/tmp/colored.log","mode":"head","token":4,"start":true
+            }),
+            "preview",
+        )
+        .await;
+    assert_eq!(colored["text"], "\x1b[32m服务已启动\x1b[0m\n普通日志\n");
+    assert_eq!(colored["editable"], false);
     h.shell("whoami", "dev").await;
 }
 

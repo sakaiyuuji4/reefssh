@@ -721,6 +721,14 @@ impl RawSftpSession {
         into_status!(result)
     }
 
+    pub(crate) async fn posix_rename(&self, old: &str, new: &str) -> SftpResult<Status> {
+        let paths = crate::ser::to_bytes(&(old, new))?;
+        let result = self
+            .extended(extensions::POSIX_RENAME, paths.to_vec())
+            .await?;
+        into_status!(result)
+    }
+
     pub async fn fsync<H: Into<Vec<u8>>>(&self, handle: H) -> SftpResult<Status> {
         let result = self
             .extended(

@@ -119,7 +119,7 @@ pub(super) fn theme() -> Theme {
         },
     )
 }
-fn bold() -> Font {
+pub(super) fn bold() -> Font {
     Font {
         weight: font::Weight::Semibold,
         ..ui_font()
@@ -596,7 +596,17 @@ impl App {
                 ui = ui.push(layer);
             }
         } else if let Some(s) = self.current() {
-            if let Some(dialog) = s.files.overlay() {
+            if s.files.checking_preview() {
+                let cancel = button(text(tr("读取中 · 取消", "Reading · Cancel")).size(13))
+                    .padding([7, 12])
+                    .on_press(Msg::Files(id, files::Msg::Cancel));
+                ui = ui.push(
+                    container(cancel)
+                        .align_right(Fill)
+                        .align_top(Fill)
+                        .padding(Padding::new(16.).top(54)),
+                );
+            } else if let Some(dialog) = s.files.overlay() {
                 ui = ui.push(overlay(dialog.map(move |m| Msg::Files(id, m))));
             } else if let Some(dialog) = s.monitor.overlay() {
                 ui = ui.push(overlay(dialog.map(move |m| Msg::Monitor(id, m))));

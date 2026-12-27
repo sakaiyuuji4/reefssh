@@ -436,7 +436,8 @@ impl App {
                 s.phase == Phase::Ready
                     && self.bottom_visible()
                     && !s.monitor.overlay_open()
-                    && (s.pane.starts_with("extra-") || s.pane == "files" && s.files.following())
+                    && (s.files.following()
+                        || (!s.files.overlay_open() && s.pane.starts_with("extra-")))
             })
         {
             subs.push(
@@ -605,7 +606,21 @@ impl App {
             if !target.includes(id) {
                 continue;
             }
-            if s.files.dirty() {
+            if s.files.saving() {
+                return self.notify(tr(
+                    "文件正在保存，请稍后关闭",
+                    "File save in progress. Try again shortly.",
+                ));
+            }
+            if s.files.external_editing() {
+                reasons.push(
+                    tr(
+                        "关闭将停止本地编辑同步",
+                        "Closing will stop local editor sync",
+                    )
+                    .to_owned(),
+                );
+            } else if s.files.dirty() {
                 reasons.push(tr("文件有未保存的修改", "Unsaved file changes").to_owned());
             }
             if s.monitor.dirty() {
@@ -647,6 +662,16 @@ impl App {
         }
     }
     fn finish_close(&mut self, target: Close) {
+        if self
+            .sessions
+            .iter()
+            .any(|(&id, s)| target.includes(id) && s.files.saving())
+        {
+            return self.notify(tr(
+                "文件正在保存，请稍后关闭",
+                "File save in progress. Try again shortly.",
+            ));
+        }
         match target {
             Close::Tab(t) => self.close_tab(t),
             Close::Disconnect(id) => {
@@ -1005,6 +1030,15 @@ impl App {
                 )),
                 "showTransfers" if id == self.active => self.panel = Some(Panel::Transfers),
                 "showTransfers" => {}
+                "previewLog" if id == self.active && !self.low() => {
+                    if let Some(s) = self.sessions.get_mut(&id)
+                        && s.phase == Phase::Ready
+                    {
+                        let events = s.files.preview_log(val(&cmd, "path"));
+                        self.dispatch(id, events);
+                    }
+                }
+                "previewLog" => {}
                 "openPane" if id == 0 || id == self.active => self.pane(val(&cmd, "pane")),
                 "openPane" => {}
                 "mergeOptions" => self.merge_options(&cmd["options"], Some(id)),
@@ -1403,10 +1437,10 @@ impl App {
             && !s.monitor.overlay_open()
             && s.phase == Phase::Ready
         {
-            let cmds = if s.pane.starts_with("extra-") {
-                self.plugins.tick(id, &s.pane)
-            } else if s.pane == "files" {
+            let cmds = if s.files.overlay_open() {
                 s.files.tick()
+            } else if s.pane.starts_with("extra-") {
+                self.plugins.tick(id, &s.pane)
             } else {
                 vec![]
             };

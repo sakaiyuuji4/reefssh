@@ -17,6 +17,7 @@ use crate::{
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Features {
     pub hardlink: bool,
+    pub posix_rename: bool,
     pub fsync: bool,
     pub statvfs: bool,
     pub expand_path: bool,
@@ -55,6 +56,7 @@ impl SftpSession {
 
         let mut features = Features {
             hardlink: has_extension(extensions::HARDLINK, "1"),
+            posix_rename: has_extension(extensions::POSIX_RENAME, "1"),
             fsync: has_extension(extensions::FSYNC, "1"),
             statvfs: has_extension(extensions::STATVFS, "2"),
             expand_path: has_extension(extensions::EXPAND_PATH, "1"),
@@ -270,6 +272,16 @@ impl SftpSession {
         self.session.rename(oldpath, newpath).await.map(|_| ())
     }
 
+    /// Atomically rename `old` to `new`, replacing the destination if present.
+    /// Only `Ok(false)` means the extension was not negotiated and no request
+    /// was sent. An error can mean the server applied the rename but lost its reply.
+    pub async fn posix_rename(&self, old: &str, new: &str) -> SftpResult<bool> {
+        if !self.features.posix_rename {
+            return Ok(false);
+        }
+        self.session.posix_rename(old, new).await.map(|_| true)
+    }
+
     /// Creates a symlink of the specified target.
     pub async fn symlink<P, T>(&self, path: P, target: T) -> SftpResult<()>
     where
@@ -331,5 +343,84 @@ impl SftpSession {
             Some(file) => Ok(Some(file.filename.to_owned())),
             None => Err(Error::UnexpectedBehavior("no file".to_owned())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        protocol::{Packet, Version},
+        utils::read_packet,
+    };
+    use bytes::Bytes;
+    use tokio::io::{duplex, DuplexStream};
+
+    async fn negotiate(version: Option<&str>) -> (SftpSession, DuplexStream) {
+        let (client, mut server) = duplex(1024);
+        let mut reply = Version::new();
+        if let Some(value) = version {
+            reply
+                .extensions
+                .insert("posix-rename@openssh.com".into(), value.into());
+        }
+        let (session, ()) = tokio::join!(SftpSession::new(client), async {
+            let mut init = read_packet(&mut server, 1024).await.unwrap();
+            assert!(matches!(Packet::try_from(&mut init), Ok(Packet::Init(_))));
+            let bytes = Bytes::try_from(Packet::Version(reply)).unwrap();
+            server.write_all(&bytes).await.unwrap();
+        });
+        (session.unwrap(), server)
+    }
+
+    #[tokio::test]
+    async fn posix_rename_requires_version_one_and_sends_nothing_otherwise() {
+        for advertised in [None, Some("2")] {
+            let (session, mut server) = negotiate(advertised).await;
+            assert!(!session.posix_rename("/tmp", "/dst").await.unwrap());
+            session.close().await.unwrap();
+            assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn posix_rename_encodes_paths_and_propagates_server_errors() {
+        for code in [
+            StatusCode::Ok,
+            StatusCode::PermissionDenied,
+            StatusCode::OpUnsupported,
+        ] {
+            let (session, mut server) = negotiate(Some("1")).await;
+            let (result, ()) = tokio::join!(session.posix_rename("/临", "/a b"), async {
+                let mut frame = read_packet(&mut server, 1024).await.unwrap();
+                let Packet::Extended(request) = Packet::try_from(&mut frame).unwrap() else {
+                    panic!("expected an extended request");
+                };
+                assert_eq!(request.request, "posix-rename@openssh.com");
+                assert_eq!(request.data, b"\0\0\0\x04/\xe4\xb8\xb4\0\0\0\x04/a b");
+                let reply = Packet::status(request.id, code, "", "");
+                server
+                    .write_all(&Bytes::try_from(reply).unwrap())
+                    .await
+                    .unwrap();
+            });
+            if code == StatusCode::Ok {
+                assert!(result.unwrap());
+            } else {
+                assert!(matches!(result, Err(Error::Status(s)) if s.status_code == code));
+            }
+            session.close().await.unwrap();
+            assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn posix_rename_lost_acknowledgement_is_an_error() {
+        let (session, mut server) = negotiate(Some("1")).await;
+        let (result, ()) = tokio::join!(session.posix_rename("/tmp", "/dst"), async move {
+            read_packet(&mut server, 1024).await.unwrap();
+            drop(server);
+        });
+        assert!(result.is_err());
     }
 }

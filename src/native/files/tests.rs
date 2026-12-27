@@ -8,6 +8,217 @@ fn files() -> Files {
     f
 }
 
+fn open_preview(mode: &'static str, raw: &str, offset: u64, more: bool) -> (Files, u64) {
+    let mut f = files();
+    let token = f.start_preview("/srv/file.log".into(), mode)[0]["token"]
+        .as_u64()
+        .unwrap();
+    f.receive(
+        &json!({"type":"preview","path":"/srv/file.log","mode":mode,"token":token,
+        "offset":offset,"text":raw,"editable":true,"more":more}),
+    );
+    (f, token)
+}
+
+#[test]
+fn wheel_continues_at_the_boundary_only_and_waits_for_the_reply() {
+    let raw = "x\n".repeat(20);
+    let (mut f, token) = open_preview("head", &raw, 0, true);
+    assert!(f.update(Msg::PreviewWheel(-1.)).is_empty());
+    let out = f.update(Msg::PreviewScroll(63., 0.));
+    assert_eq!(out[0]["start"], false);
+    assert!(f.update(Msg::PreviewWheel(-1.)).is_empty());
+    f.receive(
+        &json!({"type":"preview","path":"/srv/file.log","mode":"head","token":token,
+        "text":raw,"offset":40,"editable":true,"more":true}),
+    );
+    assert!(f.update(Msg::PreviewWheel(-1.)).is_empty());
+    let (mut short, _) = open_preview("head", "short\n", 0, true);
+    assert!(short.update(Msg::PreviewWheel(1.)).is_empty());
+    assert_eq!(short.update(Msg::PreviewWheel(-1.))[0]["op"], "preview");
+    let (mut tail, _) = open_preview("tail", "last\n", 50, true);
+    assert!(tail.update(Msg::PreviewWheel(-1.)).is_empty());
+    assert_eq!(tail.update(Msg::PreviewWheel(1.))[0]["op"], "preview");
+    let (mut end, _) = open_preview("head", "done\n", 0, false);
+    assert!(end.update(Msg::PreviewWheel(-1.)).is_empty());
+}
+
+#[test]
+fn preview_native_wheel_requests_one_page_even_without_a_scrollbar() {
+    use iced::{
+        Event, Size,
+        advanced::{clipboard, renderer::Style},
+        mouse, window,
+    };
+    use iced_runtime::user_interface::{Cache, UserInterface};
+    let mut renderer = iced::Renderer::new(crate::native::ui_font(), iced::Pixels(14.));
+    let cursor = mouse::Cursor::Available(Point::new(140., 160.));
+    let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0., y: -1. },
+    });
+    for count in [3, 10] {
+        let raw = (1..=count)
+            .map(|i| format!("item {i}\n"))
+            .collect::<String>();
+        let (mut f, _) = open_preview("head", &raw, 0, true);
+        let mut ui = UserInterface::build(
+            f.overlay().unwrap(),
+            Size::new(900., 598.),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut messages = vec![];
+        let _ = ui.update(
+            &[
+                Event::Window(window::Event::RedrawRequested(Instant::now())),
+                wheel.clone(),
+                wheel.clone(),
+            ],
+            cursor,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        ui.draw(
+            &mut renderer,
+            &iced::Theme::Light,
+            &Style::default(),
+            cursor,
+        );
+        drop(ui);
+        let requests = messages
+            .into_iter()
+            .flat_map(|m| f.update(m))
+            .filter(|v| v["op"] == "preview")
+            .count();
+        assert_eq!(requests, 1, "wheel at {count} lines");
+    }
+}
+
+#[test]
+fn edit_selection_keeps_utf8_offsets_crlf_and_hidden_lines_out_of_the_patch() {
+    let prefix = "\u{feff}甲\r\n乙\r\n";
+    let middle = "可见\r\n".repeat(17);
+    let raw = format!("{prefix}{middle}不可见\n");
+    let (mut f, token) = open_preview("head", &raw, 0, false);
+    f.update(Msg::PreviewScroll(42., 33.));
+    assert_eq!(f.update(Msg::EditSegment)[0]["op"], "fileFocus");
+    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], middle);
+    f.update(Msg::Edit(text_editor::Action::Edit(
+        text_editor::Edit::Insert('新'),
+    )));
+    assert!(f.dirty());
+    assert!(f.update(Msg::Preview("tail")).is_empty());
+    assert_eq!(f.update(Msg::EditExternal)[0]["op"], "toast");
+    let out = f.update(Msg::Save);
+    assert_eq!(
+        out[0],
+        json!({"op":"saveSegment","path":"/srv/file.log","token":token,
+        "offset":prefix.len(),"original":middle,"text":format!("新{middle}")})
+    );
+    assert!(f.saving());
+    f.dismiss();
+    f.update(Msg::Discard);
+    assert!(f.saving());
+    f.receive(&json!({"type":"segmentSaved","token":token+1,"path":"/srv/file.log"}));
+    assert!(f.saving());
+    let next = f.receive(&json!({"type":"segmentSaved","path":"/srv/file.log","token":token}));
+    assert_eq!(next[0]["op"], "preview");
+    assert_eq!(next[0]["start"], true);
+    assert_ne!(next[0]["token"], token);
+    assert!(!f.dirty());
+}
+
+#[test]
+fn preview_draft_survives_conflicts_and_reverse_pages_keep_original_boundaries() {
+    let (mut f, token) = open_preview("tail", "后\r\n", 8, true);
+    assert_eq!(f.update(Msg::More)[0]["op"], "preview");
+    f.receive(
+        &json!({"type":"preview","path":"/srv/file.log","mode":"tail","token":token,
+        "offset":0,"text":"\u{feff}首\r\n","editable":true,"more":false}),
+    );
+    f.update(Msg::EditSegment);
+    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "首\r\n后\r\n");
+    f.update(Msg::Edit(text_editor::Action::Edit(
+        text_editor::Edit::Insert('新'),
+    )));
+    let out = f.update(Msg::Save);
+    assert_eq!(out[0]["offset"], 0);
+    assert_eq!(out[0]["original"], "\u{feff}首\r\n后\r\n");
+    assert_eq!(out[0]["text"], "新首\r\n后\r\n");
+    f.receive(
+        &json!({"type":"fileError","op":"saveSegment","path":"/srv/file.log","token":token,
+        "text":"version conflict","unconfirmed":true}),
+    );
+    assert!(f.dirty() && !f.saving());
+    assert!(f.update(Msg::Save).is_empty());
+    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], out[0]["text"]);
+    f.update(Msg::Cancel);
+    assert!(f.dirty());
+    f.update(Msg::Discard);
+    assert!(f.overlay_open() && !f.dirty());
+}
+
+#[test]
+fn external_sync_requires_confirmation_and_stays_open_while_saving() {
+    let (mut f, token) = open_preview("head", "abc", 0, false);
+    f.update(Msg::EditSegment);
+    assert_eq!(f.update(Msg::EditExternal)[0]["op"], "externalEdit");
+    assert!(f.dirty() && f.external_editing());
+    assert!(f.update(Msg::EditSegment).is_empty());
+    assert!(f.update(Msg::Preview("live")).is_empty());
+    let state = |name: &str| json!({"type":"externalEdit","token":token,"path":"/srv/file.log","status":name});
+    f.receive(&state("watching"));
+    f.update(Msg::Cancel);
+    assert!(matches!(&f.dialog, Some(Dialog::Preview(p)) if p.confirm_close));
+    f.update(Msg::KeepExternal);
+    f.receive(&state("saving"));
+    f.dismiss();
+    assert!(f.saving() && f.update(Msg::StopExternal).is_empty());
+    f.receive(&state("saved"));
+    f.dismiss();
+    assert_eq!(f.update(Msg::StopExternal)[0]["op"], "externalStop");
+    assert!(f.saving());
+    f.receive(&state("stopped"));
+    assert!(!f.overlay_open() && !f.dirty());
+}
+
+#[test]
+fn external_disconnect_reports_the_recovery_path_and_does_not_drop_pending_edits() {
+    let (mut f, token) = open_preview("live", "abc", 0, false);
+    f.update(Msg::EditExternal);
+    assert!(!f.following() && f.tick().is_empty());
+    f.receive(
+        &json!({"type":"externalEdit","path":"/srv/file.log","token":token,
+        "status":"watching","localPath":"/user/tmp/file.log"}),
+    );
+    f.receive(&json!({"type":"closed"}));
+    assert!(f.error.contains("/user/tmp/file.log"));
+    assert!(!f.external_editing());
+}
+
+#[test]
+fn log_preview_strips_ansi_but_preserves_raw_bytes_and_rejects_binary() {
+    let raw = "\x1b[1;34m中文\x1b[0m\tok\n";
+    let (mut f, _) = open_preview("head", raw, 0, false);
+    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "中文\tok");
+    assert!(matches!(&f.dialog, Some(Dialog::Preview(p)) if p.rows.front().unwrap() == raw));
+    assert!(f.update(Msg::EditSegment).is_empty());
+    f.dismiss();
+    let task = f.preview_log("/srv/file.log".into());
+    assert_eq!(task[0]["mode"], "live");
+    assert!(f.checking_preview() && f.overlay().is_none());
+    let mut err = json!({"type":"fileError","op":"preview","token":0,
+        "path":"/srv/file.log","binary":true,"text":"binary file"});
+    assert!(f.receive(&err).is_empty() && f.overlay_open());
+    err["token"] = task[0]["token"].clone();
+    assert_eq!(
+        f.receive(&err)[0],
+        json!({"op":"toast","text":"binary file"})
+    );
+    assert!(!f.overlay_open() && f.tick().is_empty());
+}
+
 #[test]
 fn changing_file_type_labels_preserves_selection_and_remote_paths() {
     use crate::i18n::Language;

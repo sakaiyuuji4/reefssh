@@ -3,6 +3,7 @@ use crate::{error::Error, ser};
 
 pub const LIMITS: &str = "limits@openssh.com";
 pub const HARDLINK: &str = "hardlink@openssh.com";
+pub const POSIX_RENAME: &str = "posix-rename@openssh.com";
 pub const FSYNC: &str = "fsync@openssh.com";
 pub const STATVFS: &str = "statvfs@openssh.com";
 pub const EXPAND_PATH: &str = "expand-path@openssh.com";

@@ -19,7 +19,7 @@ mod model;
 #[cfg(test)]
 mod tests;
 mod view;
-use dialogs::{Dialog, Editor, Preview};
+use dialogs::{Dialog, Editor, Preview, SyncState};
 use model::{Entry, Folder, Target, basename, display, join, within};
 
 const ROW: f32 = 27.0;
@@ -64,6 +64,11 @@ pub enum Msg {
     More,
     Follow,
     PreviewScroll(f32, f32),
+    PreviewWheel(f32),
+    EditSegment,
+    EditExternal,
+    StopExternal,
+    KeepExternal,
     Cancel,
 }
 
@@ -77,6 +82,7 @@ impl Msg {
                 | Self::AbortDrag
                 | Self::Mouse(_)
                 | Self::PreviewScroll(..)
+                | Self::PreviewWheel(..)
         )
     }
 }
@@ -161,7 +167,33 @@ impl Files {
     }
 
     pub fn dirty(&self) -> bool {
-        matches!(self.dialog.as_ref(), Some(Dialog::Editor(ed)) if ed.changed || ed.pending)
+        self.dialog
+            .as_ref()
+            .and_then(Dialog::editor)
+            .is_some_and(|ed| ed.changed || ed.pending)
+            || self.external_editing()
+    }
+
+    pub fn saving(&self) -> bool {
+        self.dialog
+            .as_ref()
+            .and_then(Dialog::editor)
+            .is_some_and(|ed| ed.pending)
+            || matches!(&self.dialog,Some(Dialog::Preview(p)) if matches!(p.sync,Some(SyncState::Saving | SyncState::Stopping)))
+    }
+
+    pub fn external_editing(&self) -> bool {
+        matches!(&self.dialog,Some(Dialog::Preview(p)) if p.sync.is_some())
+    }
+
+    pub fn preview_log(&mut self, path: String) -> Vec<Value> {
+        if self.overlay_open() || self.moving() || self.open_pending.is_some() {
+            return vec![toast(tr(
+                "请先关闭当前文件面板",
+                "Close the current file panel first.",
+            ))];
+        }
+        self.start_preview(path, "live")
     }
 
     pub fn moving(&self) -> bool {
@@ -173,7 +205,7 @@ impl Files {
     }
 
     pub fn following(&self) -> bool {
-        matches!(&self.dialog,Some(Dialog::Preview(p)) if p.mode=="live"&&!p.failed&&!p.paused)
+        matches!(&self.dialog,Some(Dialog::Preview(p)) if p.mode=="live"&&!p.failed&&!p.paused&&p.sync.is_none())
     }
 
     pub fn dismiss(&mut self) {
@@ -182,11 +214,21 @@ impl Files {
         self.rename = None;
         self.press = None;
         self.click = None;
-        if let Some(Dialog::Editor(ed)) = &mut self.dialog
+        if let Some(ed) = self.dialog.as_mut().and_then(Dialog::editor_mut)
             && (ed.pending || ed.changed)
         {
-            ed.discard = true;
+            ed.discard = !ed.pending;
             return;
+        }
+        if let Some(Dialog::Preview(p)) = &mut self.dialog {
+            if p.sync.is_some() {
+                p.confirm_close = !matches!(p.sync, Some(SyncState::Saving | SyncState::Stopping));
+                return;
+            }
+            if p.edit.take().is_some() {
+                self.error.clear();
+                return;
+            }
         }
         if self.moving() {
             if let Some(Dialog::Move(work)) = &mut self.dialog {
@@ -216,7 +258,14 @@ impl Files {
     }
 
     pub fn overlay(&self) -> Option<Element<'_, Msg>> {
+        if self.checking_preview() {
+            return None;
+        }
         self.modal()
+    }
+
+    pub fn checking_preview(&self) -> bool {
+        matches!(&self.dialog, Some(Dialog::Preview(p)) if !p.checked && p.pending)
     }
 
     pub fn update(&mut self, msg: Msg) -> Vec<Value> {

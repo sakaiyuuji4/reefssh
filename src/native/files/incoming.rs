@@ -137,7 +137,12 @@ impl Files {
                     .retain(|s| self.tree.iter().any(|f| &f.path == s));
                 let mutation = self.pending.take().is_some();
                 match &mut self.dialog {
-                    Some(Dialog::Editor(editor)) => {
+                    Some(
+                        Dialog::Editor(editor)
+                        | Dialog::Preview(Preview {
+                            edit: Some(editor), ..
+                        }),
+                    ) => {
                         self.error = if editor.pending {
                             tr("保存结果未知，请复制草稿，重连后核对远程文件。", "Save status unknown. Copy your draft, reconnect and check the remote file.")
                         } else {
@@ -150,7 +155,20 @@ impl Files {
                     Some(Dialog::Preview(p)) => {
                         p.failed = true;
                         p.pending = false;
-                        self.error = tr("连接已断开", "Disconnected").into();
+                        p.confirm_close = false;
+                        p.close_after_stop = false;
+                        self.error = if p.sync.take().is_some() {
+                            tr("连接已断开，全文同步已停止，请核对本地和远程文件。","Disconnected. Sync stopped. Compare your local file with the server.")
+                        } else {
+                            tr("连接已断开", "Disconnected")
+                        }.into();
+                        if !p.local_path.is_empty() {
+                            self.error.push_str(tr(
+                                " 若有未同步更改，请查看 ",
+                                " For unsynced changes, check ",
+                            ));
+                            self.error.push_str(&p.local_path);
+                        }
                     }
                     _ => self.dismiss(),
                 }
@@ -184,13 +202,13 @@ impl Files {
                 if !Editor::fits(field(m, "text"), 0) {
                     let mut out = self.start_preview(path.into(), "head");
                     out.push(toast(tr(
-                        "行数或单行长度过大，已切换为只读预览",
-                        "Too many lines or a line is too long. Opened a read-only preview.",
+                        "行数或单行长度过大，已切换为分段预览",
+                        "Too many lines or a line is too long. Opened a paged preview.",
                     )));
                     return out;
                 }
                 self.error.clear();
-                self.dialog = Some(Dialog::Editor(Editor::new(m)));
+                self.dialog = Some(Dialog::Editor(Box::new(Editor::new(m))));
                 return vec![json!({"op":"fileFocus","widget":"sftp-editor"})];
             }
             "preview" => {
@@ -198,6 +216,18 @@ impl Files {
                     return p.receive(m);
                 }
             }
+            "segmentSaved" => {
+                if let Some(Dialog::Preview(p)) = &self.dialog
+                    && p.path == path
+                    && m["token"] == p.token
+                    && p.edit.as_ref().is_some_and(|ed| ed.pending)
+                {
+                    let mut out = self.start_preview(path.to_owned(), p.mode);
+                    out.extend(self.reload(&[parent(path)]));
+                    return out;
+                }
+            }
+            "externalEdit" => return self.sync_update(m),
             "permissions" => {
                 if let Some(Dialog::Mode(perms)) = &mut self.dialog
                     && perms.path == path
@@ -225,6 +255,23 @@ impl Files {
             "fileError" => {
                 let reason = field(m, "text");
                 match op {
+                    "externalEdit" | "externalStop" => return self.sync_update(m),
+                    "saveSegment" => {
+                        if let Some(Dialog::Preview(p)) = &mut self.dialog
+                            && p.path == path
+                            && m["token"] == p.token
+                            && let Some(ed) = &mut p.edit
+                            && ed.pending
+                        {
+                            ed.pending = false;
+                            ed.blocked = m["unconfirmed"] == true;
+                            if ed.blocked {
+                                p.failed = true;
+                            }
+                            self.error = reason.into();
+                        }
+                        return vec![];
+                    }
                     "mkdir" | "createFile" | "rename" | "move" | "chmod" => {
                         return self.mutation(m);
                     }
@@ -257,9 +304,14 @@ impl Files {
                         if let Some(Dialog::Preview(p)) = &mut self.dialog
                             && p.pending
                             && m["token"] == p.token
+                            && (path.is_empty() || path == p.path)
                         {
                             p.failed = true;
                             p.pending = false;
+                            if m["binary"] == true && p.sync.is_none() && p.edit.is_none() {
+                                self.dismiss();
+                                return vec![toast(reason)];
+                            }
                             self.error = reason.into();
                         }
                         return vec![];
@@ -280,6 +332,62 @@ impl Files {
                 return vec![toast(reason)];
             }
             _ => {}
+        }
+        vec![]
+    }
+
+    fn sync_update(&mut self, m: &Value) -> Vec<Value> {
+        let Some(Dialog::Preview(p)) = &mut self.dialog else {
+            return vec![];
+        };
+        if p.sync.is_none() || m["token"] != p.token || field(m, "path") != p.path {
+            return vec![];
+        }
+        let status = if m["type"] == "fileError" {
+            "error"
+        } else {
+            field(m, "status")
+        };
+        if status == "error" || status == "stopped" {
+            // Failed to deliver a stop request. Keep the session visible so
+            // the user can retry instead of leaving a hidden watcher alive.
+            if m["type"] == "fileError" && m["op"] == "externalStop" {
+                p.sync = Some(SyncState::Watching);
+                p.close_after_stop = false;
+                self.error = field(m, "text").to_owned();
+                return vec![];
+            }
+            p.sync = None;
+            p.local_path.clear();
+            p.confirm_close = false;
+            let close = std::mem::take(&mut p.close_after_stop);
+            let message = field(m, "text");
+            if status == "error" || !message.is_empty() {
+                p.failed = true;
+                self.error = message.to_owned();
+                return vec![];
+            }
+            let path = p.path.clone();
+            let mode = p.mode;
+            let mut out = self.reload(&[parent(&path)]);
+            if close {
+                self.dismiss();
+            } else {
+                out.extend(self.start_preview(path, mode));
+            }
+            return out;
+        }
+        if let Some(path) = m["localPath"].as_str() {
+            p.local_path = path.to_owned();
+        }
+        if p.sync != Some(SyncState::Stopping) {
+            p.sync = Some(match status {
+                "opening" => SyncState::Opening,
+                "watching" => SyncState::Watching,
+                "saving" => SyncState::Saving,
+                "saved" => SyncState::Saved,
+                _ => return vec![],
+            });
         }
         vec![]
     }

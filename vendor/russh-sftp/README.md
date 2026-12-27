@@ -21,8 +21,14 @@ benchmarks and test targets are omitted.
 - The client enforces its configured packet length before allocating a
   reply buffer. File reads respect the local limit and the server's limit.
 - Timestamp handling uses `std::time` and `time` in place of `chrono`.
+- `SftpSession::posix_rename` atomically replaces an existing destination
+  on servers advertising `posix-rename@openssh.com` version 1. The original
+  `rename` method still uses the SFTP v3 request for non-overwriting moves.
 
 ## Regression checks
+
+Run `cargo test --locked -p russh-sftp --lib posix_rename` from the ReefSSH
+root for in-memory extension negotiation and error handling tests.
 
 From the ReefSSH root, run `cargo test --locked`. Follow the
 [loopback setup](../../tests/README.md), then run

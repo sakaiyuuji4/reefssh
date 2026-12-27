@@ -55,6 +55,14 @@ put('/tmp/mixed/..\\outside.txt', 'one component');
 put('/tmp/mixed/link', '../secret').mode = 0o120777;
 put('/tmp/mixed/pipe', '').mode = 0o10644;
 put('/tmp/upload');
+put('/tmp/colored.log', '\x1b[32m服务已启动\x1b[0m\n普通日志\n');
+put('/tmp/edit');
+const editPath = '/tmp/edit/config.yaml';
+const editWrites = [];
+let rejectEditPublish = false;
+// Keep the BOM, CRLF, multibyte offsets and unterminated last line visible to
+// the test independently of any normalization performed by the text editor.
+put(editPath, '\uFEFF' + Array.from({ length: 24 }, (_, i) => '行 ' + (i + 1)).join('\r\n')).mode = 0o100640;
 put('/tmp/move');
 put('/tmp/move/other-volume');
 put('/tmp/move/alias', '/home/dev/scripts').mode = 0o120777;
@@ -270,6 +278,7 @@ function sftpServer(s) {
     if (item.name.startsWith('/tmp/upload/') && off >= 256 * 1024 && !(item.flags & F.APPEND))
       return s.status(id, S.CONNECTION_LOST, 'Connection lost: upload interrupted');
     if (off + b.length > f.data.length && !resize(f, off + b.length)) return fail(id);
+    if (item.name === editPath) editWrites.push([off, b.length]);
     b.copy(f.data, off);
     f.mtime = now();
     if (f === lostWrite && !f.dropped) {
@@ -303,6 +312,12 @@ function sftpServer(s) {
     if (!files.has(a) || !files.get(parent)?.dir) return missing(id);
     if (a === '/' || files.has(b) || b.startsWith(a + '/')) return fail(id);
     if (readOnly(a) || readOnly(b)) return denied(id);
+    // Fail only the v3 publish step after the original has moved to a
+    // backup. Its rollback rename must still be possible.
+    if (rejectEditPublish && b === editPath && a.endsWith('.part')) {
+      rejectEditPublish = false;
+      return fail(id);
+    }
     if (parent === '/tmp/move/other-volume') return s.status(id, S.FAILURE, 'Invalid cross-device link');
     // SFTP v3 RENAME preserves the source object and any directory descendants.
     for (const [name, file] of [...files]) {
@@ -548,6 +563,15 @@ control.on('line', (line) => {
   if (line === 'rotate') rotate();
   if (line === 'requests') console.log(JSON.stringify(requests));
   if (line === 'preview-reads') console.log(JSON.stringify({ bytes: previewBytes }));
+  if (line === 'edit-reject') rejectEditPublish = true;
+  if (line === 'edit-reject' || line === 'edit-armed') console.log(JSON.stringify({ armed: rejectEditPublish }));
+  if (line === 'edit-snapshot' || line === 'edit-concurrent') {
+    const file = files.get(editPath);
+    // Same size and mtime: metadata alone cannot detect this conflict.
+    if (line === 'edit-concurrent') file.data = Buffer.from(file.data.toString().replace('行 4\r\n', '行 9\r\n'));
+    const names = [...files.keys()].filter((name) => name.startsWith('/tmp/edit/'));
+    console.log(JSON.stringify({ text: file.data.toString(), mode: attrs(file).mode, names, writes: editWrites }));
+  }
   if (['append', 'truncate-preview', 'rotate-preview'].includes(line)) updateLog(line);
 });
 control.on('close', () => process.exit(0));

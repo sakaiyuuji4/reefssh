@@ -74,6 +74,7 @@ impl MonitorOptions {
 pub struct Connection {
     input: mpsc::Sender<Value>,
     file: mpsc::Sender<Value>,
+    external: mpsc::Sender<Value>,
     transfers: mpsc::Sender<Value>,
     tools: mpsc::Sender<Value>,
     foreground: mpsc::Sender<u64>,
@@ -152,6 +153,7 @@ struct Worker {
     prompt: Option<SecretPrompt>,
     input: mpsc::Receiver<Value>,
     file: mpsc::Receiver<Value>,
+    external: mpsc::Receiver<Value>,
     transfers: mpsc::Receiver<Value>,
     tools: mpsc::Receiver<Value>,
     foreground: mpsc::Receiver<u64>,
@@ -172,6 +174,7 @@ impl Connection {
     ) -> Self {
         let (tx, rx) = mpsc::channel(512);
         let (ftx, frx) = mpsc::channel(16);
+        let (external, edit_rx) = mpsc::channel(4);
         let (transfers, transfer_rx) = mpsc::channel(32);
         let (tools, requests) = mpsc::channel(2);
         let (foreground, checks) = mpsc::channel(1);
@@ -202,6 +205,7 @@ impl Connection {
             prompt: prompt.clone(),
             input: rx,
             file: frx,
+            external: edit_rx,
             transfers: transfer_rx,
             tools: requests,
             foreground: checks,
@@ -222,6 +226,7 @@ impl Connection {
         Self {
             input: tx,
             file: ftx,
+            external,
             transfers,
             tools,
             foreground,
@@ -337,7 +342,7 @@ impl Connection {
                 })?
             }
             "list" | "tree" | "open" | "mkdir" | "move" | "rename" | "createFile"
-            | "permissions" | "chmod" | "preview"
+            | "permissions" | "chmod" | "preview" | "externalEdit"
                 if self.settings.borrow().low_load =>
             {
                 bail!(tr(
@@ -346,10 +351,18 @@ impl Connection {
                 ))
             }
             "list" | "tree" | "open" | "save" | "mkdir" | "move" | "rename" | "createFile"
-            | "permissions" | "chmod" | "preview" => self.file.try_send(cmd).map_err(|_| {
+            | "permissions" | "chmod" | "preview" | "saveSegment" => {
+                self.file.try_send(cmd).map_err(|_| {
+                    anyhow::anyhow!(tr(
+                        "SFTP 不可用或队列已满",
+                        "SFTP unavailable or request queue full"
+                    ))
+                })?
+            }
+            "externalEdit" | "externalStop" => self.external.try_send(cmd).map_err(|_| {
                 anyhow::anyhow!(tr(
-                    "SFTP 不可用或队列已满",
-                    "SFTP unavailable or request queue full"
+                    "本地编辑同步不可用或队列已满",
+                    "Editor sync unavailable or queue full"
                 ))
             })?,
             _ => bail!(tr("未知操作", "Unknown action")),
@@ -393,6 +406,7 @@ impl Worker {
             prompt,
             mut input,
             file,
+            external,
             transfers,
             mut tools,
             mut foreground,
@@ -719,6 +733,10 @@ impl Worker {
             _=components_loop=>Ok(()),
             _=transfer::serve(session.clone(), transfers, emit.clone(), task_dir)=>Ok(()),
             _=file_loop=>Ok(()),
+            _=crate::external_edit::run(external, emit.clone(), || async {
+                timeout(WAIT, open_sftp(&session)).await
+                    .context(tr("SFTP 启动超时", "SFTP startup timed out"))?
+            })=>Ok(()),
             _=monitor(&session,settings,frame_ack,emit.clone())=>Ok(()),
         }
     }

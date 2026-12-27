@@ -3,6 +3,7 @@
 mod components;
 mod connection;
 mod credentials;
+mod external_edit;
 mod files;
 mod hub;
 mod i18n;

@@ -9,6 +9,70 @@ const PAGE_BYTES: usize = 256 * 1024;
 const PAGE_LINES: usize = 4096;
 
 #[derive(Debug)]
+pub(crate) struct BinaryFile;
+
+impl std::fmt::Display for BinaryFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr(
+            "二进制文件无法预览",
+            "Binary files cannot be previewed.",
+        ))
+    }
+}
+
+impl std::error::Error for BinaryFile {}
+
+// Look at bytes before decoding. NUL and non-text C0 bytes are strong
+// evidence even if other bytes are invalid UTF-8. Logs may include ANSI
+// colors, OSC terminators, progress updates and backspaces.
+pub(crate) fn check_bytes(bytes: &[u8]) -> Result<()> {
+    ensure!(
+        !bytes
+            .iter()
+            .any(|&b| matches!(b, 0..=6 | 14..=26 | 28..=29 | 31 | 127)),
+        BinaryFile
+    );
+    Ok(())
+}
+
+pub(crate) fn has_controls(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t' | '\u{c}'))
+}
+
+fn unsupported_encoding() -> &'static str {
+    tr(
+        "不支持该文件的编码，请使用 UTF-8 文本",
+        "Unsupported file encoding. Use UTF-8 text.",
+    )
+}
+
+fn wide_text(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\xff\xfe")
+        || bytes.starts_with(b"\xfe\xff")
+        || bytes.starts_with(b"\0\0\xfe\xff")
+}
+
+fn decode(bytes: &[u8], live: bool) -> Result<&str> {
+    let text = std::str::from_utf8(bytes).context(unsupported_encoding())?;
+    for (index, c) in text.char_indices().filter(|(_, c)| c.is_control()) {
+        match c {
+            '\u{7}'..='\r' | '\u{9b}'..='\u{9d}' | '\u{1e}' => {}
+            '\u{1b}' => {
+                // A live write may have stopped just after ESC.
+                const PREFIXES: &[u8] = br"[]\PX^_()78=>cDEM";
+                match bytes.get(index + 1) {
+                    Some(next) => ensure!(PREFIXES.contains(next), BinaryFile),
+                    None => ensure!(live, BinaryFile),
+                }
+            }
+            _ => return Err(BinaryFile.into()),
+        }
+    }
+    Ok(text)
+}
+
+#[derive(Debug)]
 pub(crate) struct Page {
     pub text: String,
     pub next: u64,
@@ -151,10 +215,28 @@ async fn read<R: AsyncRead + AsyncSeek + Unpin>(
                 )
             );
         }
-        reader.read_exact(&mut buffer[new]).await.context(tr(
-            "读取预览失败，文件可能已变短，请刷新",
-            "Could not read the preview. The file may have shrunk. Refresh and try again.",
-        ))?;
+        reader
+            .read_exact(&mut buffer[new.clone()])
+            .await
+            .context(tr(
+                "读取预览失败，文件可能已变短，请刷新",
+                "Could not read the preview. The file may have shrunk. Refresh and try again.",
+            ))?;
+        // Check each new chunk once, before scanning for line breaks. A
+        // large binary blob often contains no LF anywhere near its start.
+        if start == 0 {
+            ensure!(!wide_text(&buffer[window.clone()]), unsupported_encoding());
+        }
+        if let Err(binary) = check_bytes(&buffer[new]) {
+            // Only a suspect tail needs a separate header read for a UTF-16/32 BOM.
+            if reverse && start > 0 && loaded == 0 {
+                let mut prefix = [0; 4];
+                reader.seek(SeekFrom::Start(0)).await?;
+                reader.read_exact(&mut prefix).await?;
+                ensure!(!wide_text(&prefix), unsupported_encoding());
+            }
+            return Err(binary);
+        }
         loaded = size;
         let edge = size as u64 == remaining;
         let mut bytes = &buffer[window];
@@ -175,19 +257,7 @@ async fn read<R: AsyncRead + AsyncSeek + Unpin>(
         } else {
             !edge || range.end < bytes.len()
         };
-        let text = std::str::from_utf8(&bytes[range]).context(tr(
-            "文件不是有效的 UTF-8 文本，请下载后查看",
-            "The file is not valid UTF-8. Download it to view it.",
-        ))?;
-        ensure!(
-            !text
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t' | '\u{c}')),
-            tr(
-                "二进制文件无法按行预览，请下载后查看",
-                "Download binary files to view them."
-            )
-        );
+        let text = decode(&bytes[range], live)?;
         return Ok((
             Page {
                 text: text.to_owned(),
@@ -317,6 +387,56 @@ mod tests {
             assert_eq!(append.text, "🐚中文\n");
             assert_eq!(done, text.len() as u64);
             assert!(page(&mut reader, 0, end, false, 10).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn ansi_logs_keep_raw_positions_and_non_utf8_text_is_not_mislabeled() {
+        let line = "\x1b[35m服务已就绪\x1b[0m\r\n\x1b]0;记录\x07ok\n";
+        let end = line.len() as u64;
+        let mut reader = Cursor::new(line.as_bytes());
+        let (tail, next) = live_page(&mut reader, end, end, true, 20).await.unwrap();
+        assert_eq!(tail.text, line);
+        assert!(has_controls(&tail.text));
+        assert_eq!(next, end);
+        let mut log = Cursor::new(b"\xd6\xd0\xce\xc4\n");
+        let error = page(&mut log, 0, 5, false, 10).await.unwrap_err();
+        assert!(!error.is::<BinaryFile>());
+        assert!(error.to_string().contains("UTF-8"));
+        let mut binary = Cursor::new(vec![0; PAGE_BYTES + 100]);
+        let error = page(&mut binary, 0, (PAGE_BYTES + 100) as u64, false, 10)
+            .await
+            .unwrap_err();
+        assert!(error.is::<BinaryFile>());
+        assert_eq!(binary.position(), FIRST_READ as u64);
+    }
+
+    #[tokio::test]
+    async fn record_delimited_logs_and_wide_text_are_not_binary() {
+        let text = "\x1e{\"ok\":true}\n";
+        let n = text.len() as u64;
+        let mut reader = Cursor::new(text.as_bytes());
+        assert_eq!(
+            live_page(&mut reader, n, n, true, 20).await.unwrap().0.text,
+            text
+        );
+        for prefix in [&b"\xff\xfe"[..], b"\xfe\xff", b"\0\0\xfe\xff"] {
+            let mut data = prefix.to_vec();
+            data.extend(b"a\0\n\0".repeat(FIRST_READ / 2));
+            let end = data.len() as u64;
+            for (reverse, live) in [(false, false), (true, false), (true, true)] {
+                let err = read(
+                    &mut Cursor::new(&data),
+                    if reverse { end } else { 0 },
+                    end,
+                    reverse,
+                    10,
+                    live,
+                )
+                .await
+                .unwrap_err();
+                assert!(!err.is::<BinaryFile>() && err.to_string().contains("UTF-8"));
+            }
         }
     }
 

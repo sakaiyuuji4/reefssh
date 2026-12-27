@@ -143,13 +143,18 @@ impl Hub {
     pub fn handle_value(&mut self, mut cmd: Value) {
         let id = cmd["id"].as_u64().unwrap_or(0);
         let op = cmd["op"].as_str().unwrap_or_default().to_owned();
-        let preview_token = (op == "preview").then(|| cmd["token"].as_u64());
-        let path = matches!(op.as_str(), "permissions" | "chmod" | "tree" | "move")
-            .then(|| cmd["path"].clone());
+        let preview_token = matches!(
+            op.as_str(),
+            "preview" | "saveSegment" | "externalEdit" | "externalStop"
+        )
+        .then(|| cmd["token"].as_u64());
+        let path = (preview_token.is_some()
+            || matches!(op.as_str(), "permissions" | "chmod" | "tree" | "move"))
+        .then(|| cmd["path"].clone());
         if let Err(e) = self.route(&op, id, &mut cmd) {
             if let Some(token) = preview_token {
                 (self.emit)(
-                    json!({"type":"fileError","id":id,"op":op,"token":token,"text":format!("{e:#}")}),
+                    json!({"type":"fileError","id":id,"op":op,"path":path,"token":token,"text":format!("{e:#}")}),
                 );
                 return;
             }

@@ -22,6 +22,9 @@ use tokio::{
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 const BOM: &str = "\u{feff}";
 
+mod segment;
+pub(crate) use segment::replace_remote;
+
 fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str> {
     v[name]
         .as_str()
@@ -146,6 +149,7 @@ fn as_text(bytes: &[u8]) -> Result<&str> {
             "This file exceeds 2 MiB. Download it to continue."
         )
     );
+    crate::preview::check_bytes(bytes)?;
     let text = std::str::from_utf8(bytes).map_err(|_| {
         anyhow::anyhow!(tr(
             "文件不是 UTF-8 文本，请使用下载功能",
@@ -153,12 +157,10 @@ fn as_text(bytes: &[u8]) -> Result<&str> {
         ))
     })?;
     ensure!(
-        !text
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t' | '\u{c}')),
+        !crate::preview::has_controls(text),
         tr(
-            "二进制文件请使用下载功能",
-            "Download binary files to open them."
+            "文件含控制字符，请使用预览",
+            "This file contains control characters. Use Preview."
         )
     );
     Ok(text)
@@ -1482,6 +1484,7 @@ struct Preview {
     more: bool,
     stamp: (Option<u32>, Option<u32>, Option<u32>),
     anchor: zeroize::Zeroizing<Vec<u8>>,
+    lines: segment::Lines,
 }
 
 impl Preview {
@@ -1495,12 +1498,19 @@ impl Preview {
             more: false,
             stamp: (None, None, None),
             anchor: Default::default(),
+            lines: Default::default(),
         }
     }
 
     fn response(&self, text: &str, reset: bool) -> Value {
+        let offset = if self.mode == "tail" {
+            self.next
+        } else {
+            self.next.saturating_sub(text.len() as u64)
+        };
         json!({
             "type":"preview", "path":self.path, "mode":self.mode, "token":self.token,
+            "offset":offset, "editable":self.mode != "live" && self.lines.editable,
             "text":text, "next":self.next, "more":self.more, "reset":reset
         })
     }
@@ -1536,6 +1546,8 @@ impl Preview {
             if start {
                 self.end = size;
                 self.next = if reverse { size } else { 0 };
+                self.stamp = (attrs.mtime, attrs.uid, attrs.gid);
+                self.lines = segment::Lines::new();
             }
             ensure!(
                 size >= self.end,
@@ -1545,6 +1557,11 @@ impl Preview {
                 )
             );
             let page = crate::preview::page(file, self.next, self.end, reverse, 10).await?;
+            self.lines.editable = self.lines.editable
+                && self.unchanged(attrs)
+                && !crate::preview::has_controls(&page.text);
+            let offset = if reverse { page.next } else { self.next };
+            self.lines.record(offset, &page.text, reverse);
             self.next = page.next;
             self.more = page.more;
             return Ok((page.text, false));
@@ -1700,6 +1717,11 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
             ensure!(path.starts_with('/'), tr("文件路径必须是绝对路径", "Enter an absolute file path."));
             match op {
                 "preview" => emit(preview(sftp, &mut preview_cursor, path, &cmd).await?),
+                "saveSegment" => {
+                    segment::save(sftp, preview_cursor.as_ref(), path, &cmd).await?;
+                    preview_cursor = None;
+                    emit(json!({"type":"segmentSaved","path":path,"token":cmd["token"]}));
+                }
                 "open" => {
                     let attrs = sftp.metadata(path).await?;
                     if attrs.file_type().is_dir() {
@@ -1763,7 +1785,13 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
                 || err
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
-            let text = if denied && matches!(op, "list" | "open" | "tree" | "preview") {
+            let text = if denied && op == "saveSegment" && !unconfirmed {
+                tr(
+                    "权限不足，请检查文件与所在目录的读写权限",
+                    "Permission denied. Check the file and folder permissions.",
+                )
+                .to_owned()
+            } else if denied && matches!(op, "list" | "open" | "tree" | "preview") {
                 tr("权限不足，无法访问该文件或目录，请检查当前登录账号的读取和目录访问权限", "Permission denied. Check your account's read and directory access permissions.").to_owned()
             } else {
                 format!("{err:#}")
@@ -1772,9 +1800,12 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
                 "type":"fileError", "op":op, "path":cmd["path"],
                 "unconfirmed":unconfirmed, "text":text
             });
+            if err.is::<crate::preview::BinaryFile>() {
+                message["binary"] = json!(true);
+            }
             if op == "move" {
                 message["target"] = cmd["target"].clone();
-            } else if op == "preview" {
+            } else if matches!(op, "preview" | "saveSegment") {
                 message["mode"] = cmd["mode"].clone();
                 message["token"] = cmd["token"].clone();
             }

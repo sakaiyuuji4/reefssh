@@ -248,6 +248,8 @@ impl Files {
         self.token = self.token.wrapping_add(1);
         self.error.clear();
         let mut p = Preview::new(path, self.token, mode);
+        p.checked =
+            matches!(&self.dialog, Some(Dialog::Preview(old)) if old.checked && old.path == p.path);
         let mut out = p.request(true);
         out.push(scroll(PREVIEW, 0.));
         self.dialog = Some(Dialog::Preview(p));
@@ -255,6 +257,27 @@ impl Files {
     }
 
     pub(super) fn handle(&mut self, msg: Msg) -> Vec<Value> {
+        if matches!(&self.dialog, Some(Dialog::Preview(_)))
+            && !matches!(
+                &msg,
+                Msg::Preview(_)
+                    | Msg::PreviewScroll(..)
+                    | Msg::PreviewWheel(_)
+                    | Msg::More
+                    | Msg::Follow
+                    | Msg::EditSegment
+                    | Msg::EditExternal
+                    | Msg::StopExternal
+                    | Msg::KeepExternal
+                    | Msg::Cancel
+                    | Msg::Edit(_)
+                    | Msg::Save
+                    | Msg::CopyDraft
+                    | Msg::Discard
+            )
+        {
+            return vec![];
+        }
         match msg {
             Msg::EditPath => {
                 if !self.editing_path {
@@ -379,7 +402,7 @@ impl Files {
                 }
             }
             Msg::Edit(action) => {
-                if let Some(Dialog::Editor(ed)) = &mut self.dialog {
+                if let Some(ed) = self.dialog.as_mut().and_then(Dialog::editor_mut) {
                     if action.is_edit() {
                         if ed.pending || ed.blocked {
                             return vec![];
@@ -401,7 +424,7 @@ impl Files {
                 }
             }
             Msg::Save => {
-                if let Some(Dialog::Editor(ed)) = &mut self.dialog
+                if let Some(ed) = self.dialog.as_mut().and_then(Dialog::editor_mut)
                     && !self.disconnected
                 {
                     self.error.clear();
@@ -410,11 +433,13 @@ impl Files {
             }
             Msg::CopyDraft => {
                 let draft = match &self.dialog {
-                    Some(Dialog::Editor(ed)) => ed.content.text(),
+                    Some(Dialog::Editor(ed) | Dialog::Preview(Preview { edit: Some(ed), .. })) => {
+                        ed.content.text()
+                    }
                     Some(Dialog::Preview(p)) => p
                         .rows
                         .iter()
-                        .map(String::as_str)
+                        .map(|line| dialogs::displayed_line(line))
                         .collect::<Vec<_>>()
                         .join("\n"),
                     _ => return vec![],
@@ -422,18 +447,81 @@ impl Files {
                 return vec![json!({"op":"copy","text":draft})];
             }
             Msg::Discard => {
-                if matches!(&self.dialog,Some(Dialog::Editor(ed)) if ed.discard) {
-                    self.dialog = None;
+                if self
+                    .dialog
+                    .as_ref()
+                    .and_then(Dialog::editor)
+                    .is_some_and(|ed| ed.discard && !ed.pending)
+                {
                     self.error.clear();
+                    if let Some(Dialog::Preview(p)) = &mut self.dialog {
+                        p.edit = None;
+                        return vec![scroll(PREVIEW, p.offset)];
+                    }
+                    self.dialog = None;
                 }
             }
             Msg::Preview(mode) => {
-                if let Some(Dialog::Preview(p)) = &self.dialog {
+                if let Some(Dialog::Preview(p)) = &self.dialog
+                    && p.edit.is_none()
+                    && p.sync.is_none()
+                {
                     return self.start_preview(p.path.clone(), mode);
                 }
             }
-            Msg::More => {
+            Msg::EditSegment => {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog
+                    && !self.disconnected
+                {
+                    return p.edit_visible();
+                }
+            }
+            Msg::EditExternal => {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog
+                    && !self.disconnected
+                    && p.sync.is_none()
+                    && (!p.pending || !p.rows.is_empty())
+                {
+                    if p.edit.as_ref().is_some_and(|ed| ed.changed || ed.pending) {
+                        return vec![toast(tr(
+                            "请先保存或放弃本段修改",
+                            "Save or discard your edits first.",
+                        ))];
+                    }
+                    self.error.clear();
+                    let restore = p.edit.take().is_some();
+                    p.local_path.clear();
+                    p.sync = Some(SyncState::Opening);
+                    let mut out = vec![json!({"op":"externalEdit","token":p.token,"path":p.path})];
+                    if restore {
+                        out.push(scroll(PREVIEW, p.offset));
+                    }
+                    return out;
+                }
+            }
+            Msg::StopExternal => {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog
+                    && matches!(
+                        p.sync,
+                        Some(SyncState::Opening | SyncState::Watching | SyncState::Saved)
+                    )
+                {
+                    p.close_after_stop = p.confirm_close;
+                    p.confirm_close = false;
+                    p.sync = Some(SyncState::Stopping);
+                    return vec![json!({"op":"externalStop","token":p.token,"path":p.path})];
+                }
+            }
+            Msg::KeepExternal => {
                 if let Some(Dialog::Preview(p)) = &mut self.dialog {
+                    p.confirm_close = false;
+                }
+            }
+            Msg::More => {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog
+                    && p.edit.is_none()
+                    && p.sync.is_none()
+                {
                     if p.mode == "live" {
                         p.paused = !p.paused;
                     }
@@ -447,7 +535,9 @@ impl Files {
                 }
             }
             Msg::PreviewScroll(y, rest) => {
-                if let Some(Dialog::Preview(p)) = &mut self.dialog {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog
+                    && p.edit.is_none()
+                {
                     let old = p.offset;
                     p.offset = y;
                     p.follow = rest <= 1.;
@@ -458,7 +548,23 @@ impl Files {
                     }
                 }
             }
-            Msg::Cancel => self.dismiss(),
+            Msg::PreviewWheel(delta) => {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog
+                    && !self.modifiers.shift()
+                {
+                    return p.wheel(delta);
+                }
+            }
+            Msg::Cancel => {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog
+                    && p.edit.as_ref().is_some_and(|ed| !ed.changed && !ed.pending)
+                {
+                    p.edit = None;
+                    self.error.clear();
+                    return vec![scroll(PREVIEW, p.offset)];
+                }
+                self.dismiss();
+            }
         }
         vec![]
     }
@@ -487,20 +593,20 @@ impl Files {
                 || self.context.is_some()
                 || self.press.is_some()
             {
-                self.dismiss();
-            } else {
-                return self.handle(Msg::Reset);
+                return self.handle(Msg::Cancel);
             }
-            return vec![];
+            return self.handle(Msg::Reset);
         }
         if let Some(d) = &self.dialog {
-            if let Dialog::Editor(_) = d
+            if d.editor().is_some()
                 && modifiers.command()
-                && matches!(key.as_ref(), Key::Character("s"))
+                && matches!(key.as_ref(), Key::Character("s" | "S"))
             {
                 return self.handle(Msg::Save);
             }
             if let Dialog::Preview(p) = d
+                && p.edit.is_none()
+                && p.sync.is_none()
                 && matches!(
                     (p.mode, key.as_ref()),
                     ("tail", Key::Named(Named::PageUp | Named::ArrowUp))
