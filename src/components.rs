@@ -1,5 +1,5 @@
-//! Local, explicitly trusted plugin directories. The webview can request
-//! only operations declared by a previously approved manifest.
+//! Explicitly trusted native plugins. Only validated declarative views reach
+//! the UI. Remote code is retained in the registry and sent only over SSH.
 use crate::connection::{Emit, Storage};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -33,9 +33,144 @@ struct Manifest {
 }
 struct Plugin {
     meta: Manifest,
-    style: String,
-    view: String,
+    view: View,
     remote: String,
+}
+
+// API 2 is a data-only protocol. There is no local interpreter, dynamic
+// library loading, command interpolation, or callback into the host.
+#[derive(Deserialize, Serialize, Default)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct View {
+    pub rows: String,
+    pub selector: String,
+    pub choices: String,
+    pub summary: Vec<Column>,
+    pub columns: Vec<Column>,
+    pub filters: Vec<Filter>,
+    pub reader: String,
+    pub commands: Vec<Command>,
+    pub sample_key: String,
+    pub preserve: Vec<String>,
+    pub retain: String,
+}
+
+#[derive(Deserialize, Serialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Column {
+    pub key: String,
+    pub title: String,
+    pub width: u16,
+    pub format: String,
+    pub values: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize, Serialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Filter {
+    pub title: String,
+    pub key: String,
+    pub values: Vec<String>,
+    pub inverse: bool,
+    pub positive: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Field {
+    pub key: String,
+    pub title: String,
+    pub hint: String,
+    pub default: String,
+    pub choices: Vec<String>,
+    pub number: bool,
+    pub protect: bool,
+}
+
+#[derive(Deserialize, Serialize, Default)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Command {
+    pub action: String,
+    pub title: String,
+    pub result: String,
+    pub row: bool,
+    pub right_click: bool,
+    pub when: Option<Filter>,
+    pub bind: BTreeMap<String, String>,
+    pub fields: Vec<Field>,
+    pub confirm: String,
+    pub preview: String,
+}
+
+fn property(key: &str) -> bool {
+    (1..=32).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+// A read-only result column may display an item's id. Only the host
+// can assign the session id or other routing fields in outbound requests.
+fn argument(key: &str) -> bool {
+    property(key)
+        && !matches!(
+            key,
+            "op" | "tool" | "action" | "id" | "token" | "remoteSource" | "sshPort"
+        )
+}
+
+fn validate_view(view: &View, meta: &Manifest) -> Result<()> {
+    let allowed = |action: &str| meta.actions.iter().any(|s| s == action);
+    ensure!(
+        allowed("list")
+            && view.commands.len() <= 32
+            && view.filters.len() <= 20
+            && view.summary.len() <= 8
+            && view.columns.len() <= 32
+            && (!view.columns.is_empty() || !view.reader.is_empty())
+            && view.columns.iter().all(|c| (36..=650).contains(&c.width))
+            && view
+                .columns
+                .iter()
+                .chain(&view.summary)
+                .all(|c| property(&c.key) && !c.title.is_empty())
+            && (view.selector.is_empty() || (argument(&view.selector) && !view.choices.is_empty())),
+        "插件视图格式无效"
+    );
+    for action in &view.commands {
+        let mut keys = HashSet::new();
+        ensure!(
+            allowed(&action.action)
+                && !action.title.is_empty()
+                && action.action != "list"
+                && (action.preview.is_empty()
+                    || (allowed(&action.preview)
+                        && action.preview != action.action
+                        && !action.confirm.is_empty()))
+                && matches!(
+                    action.result.as_str(),
+                    "table" | "sample" | "text" | "notice" | "refresh"
+                )
+                && (!matches!(action.result.as_str(), "table" | "refresh")
+                    || !action.confirm.is_empty())
+                && (!action.right_click || (action.row && action.result == "text"))
+                && (action.result != "sample"
+                    || (action.fields.is_empty()
+                        && !action.row
+                        && !view.rows.is_empty()
+                        && !view.sample_key.is_empty()))
+                && action.fields.len() <= 12
+                && action
+                    .fields
+                    .iter()
+                    .all(|f| !f.title.is_empty() && f.choices.len() <= 50)
+                && action
+                    .fields
+                    .iter()
+                    .map(|f| &f.key)
+                    .chain(action.bind.keys())
+                    .all(|key| argument(key) && key != &view.selector && keys.insert(key)),
+            "插件操作定义无效或未授权"
+        );
+    }
+    Ok(())
 }
 #[derive(Default)]
 struct Catalog {
@@ -97,7 +232,7 @@ fn scan(path: &Path) -> Result<Catalog> {
         let meta: Manifest = serde_json::from_str(&read(&dir, "plugin.json", &mut hash)?)
             .context("无法读取 plugin.json")?;
         ensure!(
-            meta.api == 1
+            meta.api == 2
                 && identifier(&meta.id)
                 && identifier(&meta.tab)
                 && tabs.insert(meta.tab.clone())
@@ -110,22 +245,15 @@ fn scan(path: &Path) -> Result<Catalog> {
                 && meta.actions.iter().all(|s| identifier(s)),
             "插件清单不规范、版本不支持或标签重复"
         );
-        let view = read(&dir, "view.js", &mut hash)?;
-        let style = read(&dir, "view.css", &mut hash)?;
+        let definition = read(&dir, "view.json", &mut hash)?;
+        let view: View = serde_json::from_str(&definition).context("无法读取原生插件 view.json")?;
+        validate_view(&view, &meta).with_context(|| format!("插件 {} 视图无效", meta.name))?;
         let remote = read(&dir, "remote.py", &mut hash)?;
-        bytes += view.len() + style.len() + remote.len();
+        bytes += definition.len() + remote.len();
         ensure!(bytes <= 8 * 1024 * 1024, "插件目录超过 8 MiB");
         ensure!(
             plugins
-                .insert(
-                    meta.id.clone(),
-                    Plugin {
-                        meta,
-                        view,
-                        style,
-                        remote
-                    }
-                )
+                .insert(meta.id.clone(), Plugin { meta, view, remote })
                 .is_none(),
             "插件 ID 重复"
         );
@@ -155,8 +283,7 @@ impl Registry {
     }
     fn activate(&self, catalog: Catalog, emit: &Emit, interactive: bool) {
         let mut current = self.0.lock().unwrap();
-        // Do not combine the previous JS runtime with a different set of
-        // remote scripts. An already loaded runtime is replaced on restart.
+        // Pending requests must never run against a replacement snapshot.
         let changed = current.source.is_some() || current.restart_required;
         *current = catalog;
         if changed {
@@ -164,9 +291,7 @@ impl Registry {
             current.plugins.clear();
         }
         for plugin in current.plugins.values() {
-            emit(
-                json!({"type":"localPlugin","meta":plugin.meta,"view":plugin.view,"style":plugin.style}),
-            );
+            emit(json!({"type":"localPlugin","meta":plugin.meta,"view":plugin.view}));
         }
         emit(
             json!({"type":"pluginDirectory","path":current.source.as_ref().map(|s|&s.path),"interactive":interactive,"changed":changed}),
@@ -194,7 +319,7 @@ impl Registry {
                 .collect::<Vec<_>>()
                 .join("、");
             let message = format!(
-                "目录：{}\n插件：{}\nSHA-256：{}\n\n插件代码可以访问终端、连接信息和远端服务器，拥有和应用界面相同的权限。仅加载你已核实的本地源码。目录内容改变后需要重新确认。",
+                "目录：{}\n插件：{}\nSHA-256：{}\n\n打开插件会以当前 SSH 账号在服务器上执行目录中的 Python 脚本。请先核对来源，内容改变后需要重新确认。",
                 path.display(),
                 names,
                 catalog.source.as_ref().unwrap().sha256
@@ -236,16 +361,6 @@ impl Registry {
     }
 }
 
-// This trusted event only originates in Registry::activate. Remote messages
-// are always data, and never passed to this function as code.
-pub fn install_script(data: &Value) -> Result<String> {
-    let meta = serde_json::to_string(&data["meta"])?;
-    let css = serde_json::to_string(&data["style"])?;
-    let body = data["view"].as_str().context("无效的界面脚本")?;
-    Ok(format!(
-        "window.installLocalPlugin({meta},{css},function(registerPlugin,pluginId){{\n{body}\n}});"
-    ))
-}
 pub fn command(cmd: &Value) -> Result<(String, &str)> {
     let tool = cmd["tool"].as_str().context("缺少插件 ID")?;
     let action = cmd["action"].as_str().context("缺少插件操作")?;
@@ -298,9 +413,8 @@ mod tests {
         fs::create_dir(&dir)?;
         let plugin = dir.join("unit");
         fs::create_dir(&plugin)?;
-        fs::write(plugin.join("plugin.json"),br#"{"api":1,"id":"unit","tab":"unit","name":"Unit","icon":"Box","title":"Unit","description":"Local","actions":["list"]}"#)?;
-        fs::write(plugin.join("view.js"), "registerPlugin({});")?;
-        fs::write(plugin.join("view.css"), "")?;
+        fs::write(plugin.join("plugin.json"),br#"{"api":2,"id":"unit","tab":"unit","name":"Unit","icon":"Box","title":"Unit","description":"Local","actions":["list"]}"#)?;
+        fs::write(plugin.join("view.json"), r#"{"reader":"content"}"#)?;
         fs::write(plugin.join("remote.py"), "print('original')")?;
         let initial = scan(&dir)?;
         let mut db = crate::store::Store::load(dir.join("connections.json"))?;
@@ -318,6 +432,9 @@ mod tests {
         assert!(!shell.contains("override"));
         request["action"] = json!("delete");
         assert!(loader.authorize(&mut request).is_err());
+        fs::write(plugin.join("view.json"), r#"{"reader":"name"}"#)?;
+        assert!(Registry::default().restore(&db, &emit).is_err());
+        fs::write(plugin.join("view.json"), r#"{"reader":"content"}"#)?;
         fs::write(plugin.join("remote.py"), "changed")?;
         assert!(Registry::default().restore(&db, &emit).is_err());
         loader.activate(Catalog::default(), &emit, true);
@@ -325,7 +442,46 @@ mod tests {
         assert!(loader.authorize(&mut request).is_err());
         drop(db);
         fs::remove_dir_all(dir)?;
+        // Optional integration run against a user-supplied checkout. Reading
+        // the manifests and serializing the view never starts a remote script.
+        if let Some(root) = std::env::var_os("REEFSSH_TEST_PLUGIN_DIRECTORY") {
+            let catalog = scan(Path::new(&root))?;
+            assert!(!catalog.plugins.is_empty());
+            for item in catalog.plugins.values() {
+                let view = serde_json::from_value(serde_json::to_value(&item.view)?)?;
+                validate_view(&view, &item.meta)?;
+            }
+        }
         Ok(())
+    }
+    #[test]
+    fn views_cannot_invoke_host_commands_or_override_identity() {
+        let meta: Manifest = serde_json::from_value(json!({
+            "api":2,"id":"unit","tab":"unit","name":"Unit","icon":"Box",
+            "title":"Unit","description":"Local","actions":["list","modify"]
+        }))
+        .unwrap();
+        let table: View = serde_json::from_value(json!({
+            "columns":[{"title":"ID","key":"id","width":100}],
+            "commands":[{"action":"modify","title":"Edit","result":"table","row":true,
+                         "confirm":"Proceed?","bind":{"target":"id"}}]
+        }))
+        .unwrap();
+        assert!(validate_view(&table, &meta).is_ok());
+        for command in [
+            json!({"action":"modify","result":"text","bind":{"id":"target"}}),
+            json!({"action":"modify","result":"text","fields":[{"key":"id","title":"ID"}]}),
+            json!({"action":"copy","result":"text"}),
+            json!({"action":"modify","result":"table"}),
+            json!({"action":"modify","result":"text","bind":{"tool":"name"}}),
+            json!({"action":"modify","result":"text","bind":{"op":"name"}}),
+        ] {
+            let mut view: View =
+                serde_json::from_value(json!({"reader":"content","commands":[command]})).unwrap();
+            view.commands[0].title = "test".into();
+            assert!(validate_view(&view, &meta).is_err());
+        }
+        assert!(serde_json::from_value::<View>(json!({"reader":"x","script":"bad"})).is_err());
     }
     #[test]
     fn undeclared_actions_and_untrusted_scripts_are_denied() {

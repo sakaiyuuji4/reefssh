@@ -126,14 +126,18 @@ impl Hub {
     pub fn flush_history(&self) -> Result<()> {
         flush_pending(&self.storage, &self.pending)
     }
+    #[cfg(test)]
     pub fn handle(&mut self, raw: &str) {
         if raw.len() > 14 * 1024 * 1024 {
             (self.emit)(json!({"type":"notice","text":"消息超过 14 MiB，已取消操作"}));
             return;
         }
-        let Ok(mut cmd) = serde_json::from_str::<Value>(raw) else {
+        let Ok(cmd) = serde_json::from_str::<Value>(raw) else {
             return;
         };
+        self.handle_value(cmd);
+    }
+    pub fn handle_value(&mut self, mut cmd: Value) {
         let id = cmd["id"].as_u64().unwrap_or(0);
         let op = cmd["op"].as_str().unwrap_or_default().to_owned();
         let preview_token = (op == "preview").then(|| cmd["token"].as_u64());
@@ -154,12 +158,13 @@ impl Hub {
             }
             if matches!(op.as_str(), "processNote" | "saveGroups") {
                 let key = cmd["key"].as_str().unwrap_or_default();
-                let kind = if op == "saveGroups" {
-                    "groupsError"
+                let reply = if op == "saveGroups" {
+                    json!({"type":"groupsError","id":id,"request":cmd["request"].as_u64(),
+                        "key":key,"text":format!("{e:#}")})
                 } else {
-                    "noteError"
+                    json!({"type":"noteError","key":key,"text":format!("{e:#}")})
                 };
-                (self.emit)(json!({"type":kind,"key":key,"text":format!("{e:#}")}));
+                (self.emit)(reply);
                 return;
             }
             let kind = match op.as_str() {
@@ -226,6 +231,8 @@ impl Hub {
             "saveGroups" => {
                 let raw = cmd["groups"].take();
                 let key = cmd["key"].as_str().context("缺少连接标识")?;
+                let request = cmd["request"].as_u64().context("缺少保存请求编号")?;
+                let base = cmd["base"].as_array().context("缺少原始命令组列表")?;
                 ensure!(
                     raw.as_array()
                         .is_some_and(|items| items.iter().all(Value::is_object)),
@@ -235,8 +242,27 @@ impl Hub {
                     .map_err(|_| anyhow::anyhow!("请检查名称、工作目录和命令格式"))?;
                 let reply = {
                     let mut db = self.storage.lock().unwrap();
-                    let saved = db.set_groups(key, groups)?;
-                    json!({"type":"groups","key":key,"groups":saved})
+                    // Check the ordered snapshot under the write lock. Index-based
+                    // edits and deletions become unsafe if another tab saved first.
+                    let current = db
+                        .data
+                        .groups
+                        .get(key)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    let matching = base.len() == current.len()
+                        && base.iter().zip(current).all(|(prev, group)| {
+                            prev["name"] == group.name.as_str()
+                                && prev["dir"] == group.dir.as_str()
+                                && prev["commands"] == group.commands.as_str()
+                        });
+                    if matching {
+                        let saved = db.set_groups(key, groups)?;
+                        json!({"type":"groups","id":id,"request":request,"key":key,"groups":saved})
+                    } else {
+                        json!({"type":"groupsError","id":id,"request":request,"key":key,
+                            "groups":current,"text":"命令组已在其他标签修改，本次未保存，请核对后重试"})
+                    }
                 };
                 emit(reply);
             }
@@ -674,26 +700,37 @@ mod tests {
         let init = json!({"op":"init"});
         assert_eq!(send(init.clone())["groups"], json!({}));
         let key = "dev@[2001:db8::1]:2222";
-        let save = |key: &str, groups: Value| json!({"op":"saveGroups","key":key,"groups":groups});
+        let save = |key: &str, base: &Value, groups: Value| json!({"op":"saveGroups","key":key,"base":base,"groups":groups,"request":12,"id":3});
         let input = json!([{"name":"  巡检  ","dir":"/srv/我的 项目","commands":"pwd\n\tls -l\n"}]);
         let stored = json!([{"name":"巡检","dir":"/srv/我的 项目","commands":"pwd\n\tls -l\n"}]);
         assert_eq!(
-            send(save(key, input)),
-            json!({"type":"groups","key":key,"groups":stored})
+            send(save(key, &json!([]), input)),
+            json!({"type":"groups","key":key,"groups":stored,"request":12,"id":3})
         );
         let demo = json!({"name":"演示","commands":"uptime"});
-        let reply = send(save("ops@[host]:22", Value::Array(vec![demo.clone(); 100])));
+        let reply = send(save(
+            "ops@[host]:22",
+            &json!([]),
+            Value::Array(vec![demo.clone(); 100]),
+        ));
         assert_eq!(reply["groups"].as_array().unwrap().len(), 100);
         assert_eq!(reply["groups"][0]["dir"], "");
         for request in [
-            save(key, Value::Array(vec![demo.clone(); 101])),
-            save(key, json!([demo, {"name":"损坏的分组","commands":" "} ])),
-            save(key, json!([{"name":"缺少命令"}])),
-            save("wrong", json!([])),
+            save(key, &stored, Value::Array(vec![demo.clone(); 101])),
+            save(
+                key,
+                &stored,
+                json!([demo, {"name":"损坏的分组","commands":" "} ]),
+            ),
+            save(key, &stored, json!([{"name":"缺少命令"}])),
+            save("wrong", &json!([]), json!([])),
+            json!({"op":"saveGroups","id":3,"request":12,"key":key,"groups":[]}),
         ] {
             let reply = send(request.clone());
             assert_eq!(reply["type"], "groupsError");
             assert_eq!(reply["key"], request["key"]);
+            assert_eq!(reply["request"], request["request"]);
+            assert_eq!(reply["id"], request["id"]);
             assert!(reply["text"].as_str().is_some_and(|s| !s.is_empty()));
         }
         drop(send);
@@ -701,7 +738,10 @@ mod tests {
         let state = restarted(init.clone());
         assert_eq!(state["groups"][key], stored);
         assert_eq!(state["commands"], json!({}));
-        assert_eq!(restarted(save(key, json!([])))["groups"], json!([]));
+        assert_eq!(
+            restarted(save(key, &stored, json!([])))["groups"],
+            json!([])
+        );
         drop(restarted);
         let groups = scratch.client()(init);
         assert!(groups["groups"].get(key).is_none());
@@ -709,6 +749,35 @@ mod tests {
             groups["groups"]["ops@[host]:22"].as_array().unwrap().len(),
             100
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_group_saves_compare_the_snapshot_before_replacing() {
+        let scratch = Scratch::new("conflicting-groups");
+        let mut send = scratch.client();
+        let key = "dev@[host]:22";
+        let save = |id: u64, request: u64, base: &Value, groups: &Value| {
+            json!({"op":"saveGroups","id":id,"request":request,"key":key,
+                "base":base,"groups":groups})
+        };
+        let v1 = json!([{"name":"部署","dir":"/srv/staging","commands":"pwd"}]);
+        let v2 = json!([{"name":"部署","dir":"/srv/prod","commands":"pwd"}]);
+        let v3 = json!([{"name":"部署","dir":"/srv/prod","commands":"ls"}]);
+        let empty = json!([]);
+        assert_eq!(send(save(1, 10, &empty, &v1))["type"], "groups");
+        assert_eq!(send(save(1, 11, &v1, &v2))["type"], "groups");
+        let before = fs::read(&scratch.0).unwrap();
+        for (request, base, replacement) in [(12, &empty, &v3), (13, &v1, &empty), (14, &v3, &v1)] {
+            let reply = send(save(2, request, base, replacement));
+            assert_eq!(reply["type"], "groupsError");
+            assert_eq!(reply["id"], 2);
+            assert_eq!(reply["request"], request);
+            assert_eq!(reply["groups"], v2);
+            assert_eq!(fs::read(&scratch.0).unwrap(), before);
+        }
+        assert_eq!(send(save(2, 15, &v2, &v3))["type"], "groups");
+        drop(send);
+        assert_eq!(scratch.client()(json!({"op":"init"}))["groups"][key], v3);
     }
 
     #[tokio::test]

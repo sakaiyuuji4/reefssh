@@ -9,9 +9,11 @@
 
 ReefSSH is a **Windows and macOS SSH client for Linux servers**. Use a terminal and SFTP in one window. Inspect CPU and memory use per process, disk space, and traffic on each network interface. The desktop interface is currently in Simplified Chinese.
 
-The Rust backend handles SSH, host verification, file transfers, and Linux metrics. The UI runs locally in WebView2 on Windows or WKWebView on macOS, with xterm.js for the terminal. Monitoring uses standard Linux tools and needs no server agent.
+**Native development build.** The current source uses [Iced](https://github.com/iced-rs/iced) for the interface and [Alacritty](https://github.com/alacritty/alacritty) for terminal emulation. The Rust client handles SSH, host verification, file transfers and Linux metrics without a browser runtime. Monitoring needs no server agent.
 
-![Terminal, system monitor, and SFTP file browser](docs/files.png)
+![Native ReefSSH terminal, monitor and SFTP browser rendered with sample data](docs/native.png)
+
+The native build above is available [from source](#build-from-source). The published v0.3.0 installers use xterm.js with WebView2 on Windows and WKWebView on macOS. The download instructions and [original interface](docs/files.png) describe that release. Native controls and shortcuts may differ.
 
 ## Download and launch
 
@@ -44,7 +46,7 @@ Click **更多** beside the process list to open the task manager. Select a proc
 - Filter by name, PID, user, state, note, or loaded command line. Save a local note of up to 50 characters with Enter or Ctrl+S. The note follows that process across reconnects until the process restarts.
 - Select an interface for a live graph, compare rates and totals across interfaces, or click a disk mount to open it in the file browser.
 - **Low-load mode (低负载)** applies to all sessions. It keeps the terminal and current transfers available, defers new file browser sessions, and replaces regular monitoring with one short load-average check per connection every 30 seconds. Toggle it off to restore the panels.
-- **Terminal scrollback** retains up to 3,000 lines per tab by default. In Settings, change **终端回滚（行）** to 100–10,000 for new connections. Set it to 7,000 for the previous capacity. Existing tabs keep their buffers.
+- **Terminal scrollback** in v0.3.0 keeps up to 7,000 lines per tab.
 
 ![Process details and local notes](docs/tasks.png)
 
@@ -82,12 +84,16 @@ The [commands pane](docs/groups.png) separates command-bar history from saved gr
 
 ReefSSH ships with the terminal, monitoring, file browser, and commands. The five plugins below are maintained in a separate source repository. Obtain the plugin folders separately and keep them on your computer.
 
+**Native development builds** use plugin API 2. Each folder contains `plugin.json` with `"api": 2`, a declarative `view.json`, and `remote.py`. The native renderer does not execute JavaScript views. Use a plugin version that matches your client.
+
+**For v0.3.0**
+
 1. Connect to a server and turn off **低负载**. Choose **＋ → 选择插件目录** in the lower pane.
 2. Select one plugin folder containing `plugin.json`, `view.js`, `view.css`, and `remote.py`, or select its parent to load up to 32 plugins together. For example, `D:\plugin\docker` loads Docker alone, while `D:\plugin` loads all plugins directly under it.
 3. Verify the source, path, plugin names, and SHA-256 digest. Confirm trust and click **添加** for the desired tab. Removing a tab leaves the service running.
 4. After editing plugin files, select the directory again and confirm trust. Restart ReefSSH when replacing the active directory or choosing **断开目录** to disconnect it.
 
-**Plugins have full access to the app’s UI, terminal contents, connection details, and remote sessions.** The digest detects changes but cannot authenticate the author. Only use reviewed code in a directory writable by trusted users. The plugins below run Python 3 over SSH under your login account. They require the corresponding tools in the non-interactive shell.
+**In v0.3.0, plugin scripts have full access to the app’s UI, terminal contents, connection details, and remote sessions.** In both editions, the plugins below run Python 3 over SSH under your login account. They require the corresponding tools in the non-interactive shell. The digest detects changes but cannot authenticate the author. Only use reviewed code in a directory writable by trusted users.
 
 | Plugin | Use |
 | --- | --- |
@@ -133,7 +139,7 @@ Keep the entire data folder private. A single instance holds the configuration l
 
 ## Build from source
 
-Use stable Rust with Cargo. Assets in `ui/` are embedded at build time. No frontend development server is required.
+Use stable Rust with Cargo. The native client builds from `src/native/` with Iced’s tiny-skia renderer. It does not require a browser runtime or a frontend development server. The development default for new terminals is 3,000 scrollback lines.
 
 ### Windows x64
 
@@ -144,7 +150,7 @@ In PowerShell, use the MSVC toolchain with the C++ build tools, or the GNU toolc
 .\dist\ReefSSH-Windows-x64-Setup.exe
 ```
 
-For a development run, open `.\dist\ReefSSH.exe` and keep the generated `WebView2Loader.dll` beside it when present. Distribute only the installer.
+For a development run, open `.\dist\ReefSSH.exe`. Distribute only the installer.
 
 ### macOS universal
 
@@ -158,7 +164,7 @@ open dist/ReefSSH-macOS-universal.dmg
 
 ### Tests and packaging
 
-Run `cargo test --release --locked` for unit tests. With Windows GNU, first add the build’s `dist` directory to this shell’s `PATH` for the WebView2 loader. The [test guide in Chinese](tests/README.md) covers SSH/SFTP loopback, stalled transfers, opaque binary handles, terminal input under load, plugin authorization, Windows UI tests, and the monitor benchmark. Screenshots use isolated local fixtures.
+Run `cargo test --release --locked` for unit tests. The [test guide in Chinese](tests/README.md) covers SSH/SFTP loopback, stalled transfers, opaque binary handles, terminal input under load, plugin authorization, manual desktop checks, and the monitor benchmark.
 
 Start the [packaging workflow](.github/workflows/package.yml) manually from **Actions → Package ReefSSH → Run workflow**. Branch and tag pushes skip packaging. It tests on Windows x64 and Apple silicon by default. Select `intel` to test on an Intel Mac. Both Mac runners build and verify the same universal package.
 
@@ -166,4 +172,4 @@ Start the [packaging workflow](.github/workflows/package.yml) manually from **Ac
 
 ## License
 
-[MIT](LICENSE). See [third-party notices](THIRD-PARTY-NOTICES.txt) and [vendored licenses](ui/vendor) for bundled components.
+[MIT](LICENSE). See [third-party notices](THIRD-PARTY-NOTICES.txt) for the native build. For v0.3.0, use the notices included with that installer.

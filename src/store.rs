@@ -85,7 +85,7 @@ pub struct CommandGroup {
 }
 
 impl CommandGroup {
-    fn normalize(&mut self) -> Result<()> {
+    pub(crate) fn normalize(&mut self) -> Result<()> {
         self.name = self.name.trim().to_owned();
         let single_line = |c: char| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}');
         ensure!(

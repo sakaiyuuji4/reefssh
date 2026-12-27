@@ -1,4 +1,3 @@
-param([switch] $WithLoader)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -20,13 +19,11 @@ $setup = "$tmp\ReefSSH-Windows-x64-Setup.exe"
 & $compiler @options /target:winexe /define:UNINSTALLER "/out:$tmp\Uninstall.exe" @code
 if ($LASTEXITCODE) { throw 'Uninstaller compilation failed.' }
 $files = @('ReefSSH.exe','LICENSE','THIRD-PARTY-NOTICES.txt')
-if ($WithLoader) { $files += 'WebView2Loader.dll' }
 $resources = @("/resource:$tmp\Uninstall.exe,Uninstall.exe")
 foreach ($file in $files) { $resources += "/resource:$dist\$file,$file" }
 & $compiler @options /target:winexe "/out:$setup" @resources @code
 if ($LASTEXITCODE) { throw 'Installer compilation failed.' }
-$testDefines = if ($WithLoader) { '/define:SELFTEST,WITH_LOADER' } else { '/define:SELFTEST' }
-& $compiler @options /target:exe $testDefines /main:ReefSetup.Verify "/out:$tmp\Verify.exe" @resources @code "$PSScriptRoot\Verify.cs"
+& $compiler @options /target:exe /define:SELFTEST /main:ReefSetup.Verify "/out:$tmp\Verify.exe" @resources @code "$PSScriptRoot\Verify.cs"
 if ($LASTEXITCODE) { throw 'Installer verification program compilation failed.' }
 & "$tmp\Verify.exe" $setup $dist $scratch
 if ($LASTEXITCODE) { throw 'Installation payload or self-test failed.' }

@@ -75,7 +75,7 @@ pub struct Connection {
     file: mpsc::Sender<Value>,
     transfers: mpsc::Sender<Value>,
     tools: mpsc::Sender<Value>,
-    foreground: mpsc::Sender<()>,
+    foreground: mpsc::Sender<u64>,
     trust: Option<oneshot::Sender<bool>>,
     prompt: Option<SecretPrompt>,
     credit: Arc<Semaphore>,
@@ -150,7 +150,7 @@ struct Worker {
     file: mpsc::Receiver<Value>,
     transfers: mpsc::Receiver<Value>,
     tools: mpsc::Receiver<Value>,
-    foreground: mpsc::Receiver<()>,
+    foreground: mpsc::Receiver<u64>,
     credit: Arc<Semaphore>,
     frame_ack: watch::Receiver<u64>,
     settings: watch::Receiver<MonitorOptions>,
@@ -247,8 +247,8 @@ impl Connection {
     pub fn dispatch(&mut self, mut cmd: Value) -> Result<()> {
         match cmd["op"].as_str().unwrap_or_default() {
             "checkForeground" => {
-                // Duplicate close clicks share a single outstanding probe.
-                if let Err(mpsc::error::TrySendError::Closed(_)) = self.foreground.try_send(()) {
+                let probe = cmd["probe"].as_u64().unwrap_or_default();
+                if let Err(mpsc::error::TrySendError::Closed(_)) = self.foreground.try_send(probe) {
                     bail!("终端已关闭");
                 }
             }
@@ -616,13 +616,12 @@ impl Worker {
             std::future::pending::<()>().await
         };
         let foreground_loop = async {
-            while foreground.recv().await.is_some() {
+            while let Some(probe) = foreground.recv().await {
                 let running = timeout(Duration::from_millis(900), check_foreground(&session))
                     .await
                     .ok()
                     .flatten();
-                let _ = foreground.try_recv();
-                emit(json!({"type":"foreground","running":running}));
+                emit(json!({"type":"foreground","running":running,"probe":probe}));
             }
         };
         let components_settings = settings.clone();
@@ -989,7 +988,7 @@ async fn monitor(
         };
         sampler = updated;
         // Stale frames never consume an ACK number. Only one emitted frame
-        // per session may wait for the WebView, independent of xterm credits.
+        // per session may wait for the UI, independent of terminal credits.
         let Some(delay) = delay else { continue };
         if managed {
             frame += 1;

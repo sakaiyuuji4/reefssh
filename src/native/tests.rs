@@ -1,0 +1,265 @@
+use super::*;
+use iced::{
+    Event, Point,
+    advanced::{
+        clipboard,
+        renderer::{self, Headless},
+    },
+};
+use iced_runtime::user_interface::{Cache, UserInterface};
+
+fn client() -> (App, mpsc::Receiver<Value>) {
+    let (tx, rx) = mpsc::channel();
+    let mut app = App::new(tx);
+    app.receive(json!({"type":"init","profiles":[{"host":"build.example.org","port":22,"name":"开发环境","user":"ops"}]}));
+    (app, rx)
+}
+fn step(app: &mut App, msg: Msg) {
+    let _ = app.update(msg);
+}
+fn connect(app: &mut App) -> u64 {
+    step(app, Msg::Quick(0));
+    let id = app.active;
+    app.receive(json!({"id":id,"type":"ready"}));
+    app.sampling();
+    id
+}
+#[test]
+fn disconnected_dispatcher_still_allows_exit() {
+    let (mut app, rx) = client();
+    drop(rx);
+    step(&mut app, Msg::Quit);
+    assert!(matches!(app.prompt, Some(Prompt::Flush(_))));
+    step(&mut app, Msg::Submit);
+    assert!(app.prompt.is_none());
+}
+
+#[tokio::test]
+async fn dispatcher_boots_with_no_sample_profiles_and_flushes_on_exit() {
+    let dir = std::env::temp_dir().join(format!(
+        "reefssh-init-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let mut db = crate::store::Store::load(dir.join("connections.json")).unwrap();
+    db.data.download_dir = Some(dir.join("downloads"));
+    let (tx, mut rx) = backend(Arc::new(Mutex::new(db)), Handle::current()).unwrap();
+    let mut app = App::new(tx);
+    app.send(0, json!({"op":"init"}));
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let init = rx.recv().await.unwrap();
+        assert_eq!(init["type"], "init");
+        app.receive(init);
+        assert!(app.profiles.is_empty() && app.sessions.is_empty());
+        step(&mut app, Msg::Quit);
+        assert_eq!(rx.recv().await.unwrap()["type"], "shutdownReady");
+        assert!(rx.recv().await.is_none());
+    })
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn current_tab_and_prompt_identity_are_preserved() {
+    let (mut app, rx) = client();
+    let first = connect(&mut app);
+    assert_eq!(app.pages.len(), 1);
+    step(&mut app, Msg::Plus);
+    let other = connect(&mut app);
+    assert_eq!(app.pages, [first, other]);
+    assert_eq!(app.sessions[&first].sampling.0, "background");
+    assert_eq!(app.sessions[&other].sampling.0, "summary");
+    app.receive(json!({"type":"hostKey","id":first,"fingerprint":"SHA256:example"}));
+    assert_eq!(app.active, first);
+    app.receive(json!({"type":"needSecret","id":other}));
+    assert!(matches!(app.prompt,Some(Prompt::Trust(i,_)) if i==first));
+    step(&mut app, Msg::Submit);
+    assert_eq!(app.active, other);
+    step(&mut app, Msg::Field(Field::Secret, "private".to_owned()));
+    step(&mut app, Msg::Submit);
+    let sent: Vec<_> = rx.try_iter().collect();
+    assert!(
+        sent.iter()
+            .any(|m| m["op"] == "trust" && m["id"] == first && m["accept"] == true)
+    );
+    assert!(
+        sent.iter().any(|m| m["op"] == "provideSecret"
+            && m["id"] == other
+            && m["rememberPassword"] == false)
+    );
+    assert!(app.login.secret.is_empty());
+    step(&mut app, Msg::Close(other));
+    assert_eq!(app.active, first);
+    step(&mut app, Msg::Close(first));
+    assert!(app.sessions.is_empty() && app.pages.len() == 1);
+}
+#[test]
+fn terminal_clipboard_and_fullscreen_guards() {
+    let (mut a, rx) = client();
+    let id = connect(&mut a);
+    a.receive(json!({"type":"paste","id":id,"text":"one\ntwo"}));
+    assert!(matches!(a.prompt, Some(Prompt::Paste(..))));
+    step(&mut a, Msg::Cancel);
+    a.receive(json!({"type":"output","id":id,"text":"\u{1b}[?1049h","ack":true}));
+    assert!(a.current().unwrap().term.alternate());
+    a.execute(id, "pwd", true);
+    a.execute(id, "pwd", false);
+    step(&mut a, Msg::Close(id));
+    assert!(matches!(a.prompt, Some(Prompt::Disconnect(..))));
+    assert!(
+        rx.try_iter()
+            .all(|m| m["op"] != "input" && m["op"] != "command" && m["op"] != "close")
+    );
+}
+#[test]
+fn passwords_and_invalid_lines_never_reach_command_bar() {
+    let (mut app, rx) = client();
+    let id = connect(&mut app);
+    let line = "pwd\u{2028}date";
+    step(&mut app, Msg::Line(line.into()));
+    step(&mut app, Msg::Execute);
+    assert_eq!(app.sessions[&id].line, line);
+    step(&mut app, Msg::New);
+    step(&mut app, Msg::Field(Field::Secret, "private".to_owned()));
+    app.receive(json!({"type":"paste","id":id,"text":"private"}));
+    step(&mut app, Msg::Line("private".into()));
+    step(&mut app, Msg::Execute);
+    assert_eq!(app.sessions[&id].line, line);
+    step(&mut app, Msg::Cancel);
+    assert!(app.login.secret.is_empty());
+    assert!(
+        rx.try_iter()
+            .all(|m| m["op"] != "command" && m["op"] != "input")
+    );
+}
+#[test]
+fn delayed_foreground_replies_cannot_close_a_new_command() {
+    let (mut app, rx) = client();
+    let id = connect(&mut app);
+    app.execute(id, "sleep 5", true);
+    step(&mut app, Msg::Close(id));
+    let first = rx
+        .try_iter()
+        .find(|m| m["op"] == "checkForeground")
+        .unwrap()["probe"]
+        .clone();
+    app.dispatch(id, vec![json!({"op":"input","data":"x"})]);
+    assert!(app.checking.is_none());
+    step(&mut app, Msg::Close(id));
+    let second = rx
+        .try_iter()
+        .find(|m| m["op"] == "checkForeground")
+        .unwrap()["probe"]
+        .clone();
+    assert_ne!(first, second);
+    app.receive(json!({"type":"foreground","id":id,"probe":first,"running":false}));
+    assert!(app.sessions.contains_key(&id) && app.checking.is_some());
+    app.receive(json!({"type":"foreground","id":id,"probe":second,"running":true}));
+    assert!(matches!(app.prompt, Some(Prompt::Disconnect(..))));
+}
+#[test]
+fn stale_background_frames_are_acknowledged() {
+    let (mut a, rx) = client();
+    let id = connect(&mut a);
+    step(&mut a, Msg::Plus);
+    a.receive(json!({"type":"metrics","id":id,"monitor":"full","frame":7}));
+    a.receive(json!({"type":"output","base64":"Cg==","id":id,"ack":true}));
+    assert_eq!(
+        rx.try_iter()
+            .filter(|v| v["op"] == "ack" && v["id"] == id)
+            .count(),
+        2
+    );
+    assert!(a.current().is_none());
+}
+
+fn draw(app: &mut App, r: &mut iced::Renderer, cache: &mut Cache, tag: &str) {
+    let size = app.size;
+    let mut interface =
+        UserInterface::build(app.view(), size, std::mem::replace(cache, Cache::new()), r);
+    let mut out = vec![];
+    let cursor = mouse::Cursor::Unavailable;
+    let _ = interface.update(
+        &[Event::Window(
+            window::Event::RedrawRequested(Instant::now()),
+        )],
+        cursor,
+        r,
+        &mut clipboard::Null,
+        &mut out,
+    );
+    interface.draw(r, &app.theme, &renderer::Style::default(), cursor);
+    *cache = interface.into_cache();
+    for msg in out {
+        step(app, msg)
+    }
+    if let Some(path) = std::env::var_os("REEFSSH_RENDER_DIR") {
+        let rgba = r.screenshot(
+            Size::new(size.width as u32, size.height as u32),
+            1.,
+            iced::Color::WHITE,
+        );
+        let file = std::path::PathBuf::from(path).join(format!("{tag}.rgba"));
+        assert_eq!(rgba.len(), 4 * size.width as usize * size.height as usize);
+        std::fs::write(file, &rgba).unwrap();
+        eprintln!("RENDERED {tag}");
+        std::thread::sleep(Duration::from_millis(550));
+        drop(rgba);
+    }
+}
+#[test]
+fn native_layout_without_window() {
+    let (mut a, _rx) = client();
+    a.size = Size::new(1440., 908.);
+    let mut r = iced::Renderer::new(ui_font(), iced::Pixels(14.));
+    let mut cache = Cache::new();
+    let profiles = std::mem::take(&mut a.profiles);
+    draw(&mut a, &mut r, &mut cache, "home");
+    a.profiles = profiles;
+    draw(&mut a, &mut r, &mut cache, "servers");
+    step(&mut a, Msg::New);
+    draw(&mut a, &mut r, &mut cache, "login");
+    step(&mut a, Msg::Cancel);
+    let id = connect(&mut a);
+    draw(&mut a, &mut r, &mut cache, "single");
+    a.receive(json!({"type":"output","id":id,"text":"\u{1b}[1;32mops@build\u{1b}[0m:\u{1b}[1;34m~/services\u{1b}[0m$ ls -l\r\ntotal 16\r\ndrwxr-xr-x  3 ops ops 4096 Jan 20 12:12 logs\r\ndrwxr-xr-x  3 ops ops 4096 Jan 21 09:45 public\r\n-rw-r--r--  1 ops ops  128 Jan 21 09:45 README.md\r\n\u{1b}[1;32mops@build\u{1b}[0m:\u{1b}[1;34m~/services\u{1b}[0m$ "}));
+    a.receive(json!({"type":"files","id":id,"path":"/home/ops/services","entries":[{"name":"logs","dir":true,"uid":1000,"gid":1000,"mode":"drwxr-xr-x","mtime":1777113000},{"name":"public","dir":true,"mode":"drwxr-xr-x","mtime":1777113000},{"name":"README.md","size":128,"mode":"-rw-r--r--","mtime":1777113000}]}));
+    for i in 0..12 {
+        a.receive(json!({"type":"metrics","id":id,"data":{"uptime":183600,"load":[0.14,0.09,0.17],"cpu":18.4,"cores":4,
+            "memory":{"used":2941100032u64,"total":8589934592u64},"swap":{"used":0,"total":2147483648u64},
+            "nets":[{"name":"eth0","rx":4000+(i*719)%1500,"tx":3100+(i*314)%1100}],"latency":21,
+            "disks":[{"path":"/","used":4294967296u64,"total":17394100212u64}],
+            "processes":[{"pid":692,"command":"nginx","cpu":4.1,"rss":32000000,"user":"www","state":"S"},{"pid":756,"command":"sshd","cpu":1.1,"rss":15200000,"user":"ops","state":"R"}],"processCount":2}}));
+    }
+    draw(&mut a, &mut r, &mut cache, "workspace");
+    step(&mut a, Msg::Panel(Panel::Transfers));
+    draw(&mut a, &mut r, &mut cache, "transfers");
+    step(&mut a, Msg::HidePanel);
+    for (p, tag) in [(Panel::Servers, "picker"), (Panel::Plugins, "plugins")] {
+        step(&mut a, Msg::Panel(p));
+        draw(&mut a, &mut r, &mut cache, tag);
+        step(&mut a, Msg::HidePanel);
+    }
+    step(&mut a, Msg::Prefs);
+    draw(&mut a, &mut r, &mut cache, "settings");
+    step(&mut a, Msg::Cancel);
+    a.size = Size::new(900., 598.);
+    for pane in ["processes", "network", "commands", "files"] {
+        step(&mut a, Msg::Pane(pane.into()));
+        draw(&mut a, &mut r, &mut cache, pane);
+    }
+    let mut ui = UserInterface::build(a.view(), a.size, cache, &mut r);
+    let mut out = vec![];
+    let _ = ui.update(
+        &[
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(Point::new(4., 4.)),
+        &mut r,
+        &mut clipboard::Null,
+        &mut out,
+    );
+}

@@ -53,7 +53,6 @@ jobs:
         shell: pwsh
         run: |
           .\build-windows.ps1
-          $env:PATH = "$PWD\dist;$env:PATH"
           cargo test --release --locked -- --include-ignored
           if ($LASTEXITCODE) { throw 'Tests failed' }
       - name: Hash Windows installer
@@ -182,6 +181,7 @@ jobs:
 
           - Windows x64 请运行 $windows_name。安装包未做代码签名，系统可能提示发布者未知。
           - macOS 13 或更新版本请打开 $macos_name，支持 Apple Silicon 和 Intel。应用仅做临时签名，未经 Apple Developer ID 签名或公证。
+          - 升级时请退出 ReefSSH，使用旧版卸载工具并保留应用数据，再安装新版。
           - 插件独立分发。两个安装包都只包含主程序及其运行所需文件，插件需在应用内另行添加。
 
           ## SHA-256

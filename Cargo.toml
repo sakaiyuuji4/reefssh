@@ -21,8 +21,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
-tao = "0.38"
-wry = "0.58.2"
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "canvas", "advanced", "tokio", "crisp"] }
+alacritty_terminal = "0.26"
 rfd = "0.15"
 arboard = { version = "3", default-features = false }
 zeroize = "1"
@@ -32,6 +32,7 @@ ring = "0.17.14"
 
 [dev-dependencies]
 ring = "0.17.14"
+iced_runtime = "0.14"
 
 [profile.dev]
 debug = 0

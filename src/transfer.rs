@@ -217,7 +217,7 @@ impl View {
             .last
             .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_millis(150));
         // Tiny files can finish in bursts. Preserve the final name and size
-        // for completion, pause and error events without flooding the webview.
+        // for completion, pause and error events without flooding the UI.
         if !recent || done == total {
             name.clone_into(&mut self.name);
             self.done = done;

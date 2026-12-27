@@ -9,9 +9,11 @@
 
 ReefSSH 是面向 **Windows 和 macOS** 的中文 SSH 客户端。连接 Linux 服务器后，可以在同一个窗口里使用终端、编辑远程文件、传输文件夹、查看进程和网速，按需添加 PM2、Docker、Nginx、Caddy 和 firewalld 外部插件。
 
-Rust 负责 SSH、SFTP、主机指纹校验和指标采集。界面使用 Windows 的 WebView2 或 macOS 的 WKWebView，终端使用 xterm.js。界面资源随程序打包，监控无需在服务器安装代理。
+**原生开发版**使用 [Iced](https://github.com/iced-rs/iced) 绘制界面，使用 [Alacritty](https://github.com/alacritty/alacritty) 处理终端。Rust 客户端负责 SSH、SFTP、主机指纹校验和指标采集，无需浏览器运行时，也无需在服务器安装监控代理。
 
-![ReefSSH 终端、系统监控与远程文件管理](docs/files.png)
+![原生版终端、系统监控与文件管理，使用示例数据离屏绘制](docs/native.png)
+
+上图为[从源码构建](#从源码构建)的原生开发版。**已发布的 v0.3.0** 仍使用 xterm.js 终端，Windows 版使用 WebView2，macOS 版使用 WKWebView。下方下载说明和[旧版截图](docs/files.png)对应 v0.3.0，原生版的控件和快捷键可能有所不同。
 
 ## 下载和启动
 
@@ -58,7 +60,7 @@ Rust 负责 SSH、SFTP、主机指纹校验和指标采集。界面使用 Window
 
 如果当前只需要终端和文件传输，点击顶部「低负载」即可同时切换所有连接。此时每个连接每 30 秒最多读取一次 `/proc/loadavg`，显示 1、5、15 分钟平均负载和 SSH 延迟。常规进程、磁盘和网络采样暂停，正在进行的传输继续。低负载模式下新建的连接会等到退出该模式后才自动加载文件列表。
 
-每个终端默认保留 3,000 行可回看的输出。在「设置 → 终端回滚（行）」中可调整为 100 至 10,000 行，填 7,000 可恢复原来的容量。修改只对新连接生效。
+v0.3.0 每个终端最多保留 7,000 行可回看的输出。
 
 **5 Mbps 出口示例**　假设有 260 个进程、22 个网卡接口和 20 个挂载点，侧栏每两秒刷新一次，预计占出口约 1.5%，未计协议开销。Windows Release 本地实测中，客户端处理一条 32 字节的低负载模拟回复约需 1 至 2 微秒。服务器的 CPU 开销和网站响应时间需在实际环境中测量。详见[服务器负载报告与复现方法](docs/server-load.zh-CN.md)。低负载模式不会调整传输优先级，下载请单独限速。
 
@@ -104,12 +106,16 @@ Rust 负责 SSH、SFTP、主机指纹校验和指标采集。界面使用 Window
 
 终端、监控、文件和命令是基础功能。下列五个插件由独立仓库维护，需另行取得源码并保存在本机。
 
+**原生开发版**使用第 2 版插件接口。每个插件目录包含声明 `"api": 2` 的 `plugin.json`、描述界面的 `view.json` 和服务器脚本 `remote.py`。原生界面不执行旧版 JavaScript 视图。请选择与客户端版本匹配的插件。
+
+**v0.3.0 使用步骤**
+
 1. 连接服务器，退出「低负载」，点下方面板右上角的 **＋ → 选择插件目录**。
 2. 选择单个含 `plugin.json`、`view.js`、`view.css`、`remote.py` 的插件目录，或选上一级目录一次加载最多 32 个插件。例如选 `D:\plugin\docker` 只加载 Docker，选 `D:\plugin` 则加载其直接子目录中的所有插件。
 3. 核对来源、路径、插件名和 SHA-256 摘要，确认信任后点目标插件旁的「添加」。移除标签不会影响服务器上的服务。
 4. 修改插件文件后，需重新选择目录并确认信任。替换已加载的目录或点击「断开目录」后，重启 ReefSSH 生效。
 
-**插件拥有与应用界面相同的完整权限，可访问终端内容、连接信息和远端会话。** 摘要用于识别文件变化，无法验证作者身份。请只加载核对过的代码，并确保只有可信用户能修改目录。下列插件通过 SSH 以登录账号运行服务器上的 Python 3 脚本，所需命令应能在非交互式 Shell 中找到。
+**v0.3.0 的插件脚本拥有与应用界面相同的完整权限，可访问终端内容、连接信息和远端会话。** 两个版本的下列插件都会通过 SSH 以登录账号运行服务器上的 Python 3 脚本，所需命令应能在非交互式 Shell 中找到。摘要用于识别文件变化，无法验证作者身份。请只加载核对过的代码，并确保只有可信用户能修改目录。
 
 | 插件 | 功能和前提 |
 | --- | --- |
@@ -152,7 +158,7 @@ Mac 上的 Ctrl 指 Control 键，Alt 对应 Option 键。若快捷键被系统�
 
 ## 从源码构建
 
-使用稳定版 Rust 和 Cargo，在待构建版本的项目根目录运行下列命令。`ui/` 下的本地界面资源随程序打包，无需单独启动前端服务。
+使用稳定版 Rust 和 Cargo，在项目根目录运行下列命令。原生界面位于 `src/native/`，使用 Iced 的 tiny-skia 渲染器，无需浏览器运行时或前端开发服务器。原生开发版新开终端默认保留 3,000 行可回看的输出。
 
 ### Windows x64
 
@@ -163,7 +169,7 @@ Mac 上的 Ctrl 指 Control 键，Alt 对应 Option 键。若快捷键被系统�
 .\dist\ReefSSH-Windows-x64-Setup.exe
 ```
 
-开发调试时也可直接运行 `.\dist\ReefSSH.exe`。如果脚本生成了 `WebView2Loader.dll`，请保留在同一目录。分发时只需提供安装器。
+开发调试时也可直接运行 `.\dist\ReefSSH.exe`。分发时只需提供安装器。
 
 ### macOS 通用应用
 
@@ -177,7 +183,7 @@ open dist/ReefSSH-macOS-universal.dmg
 
 ### 测试与自动打包
 
-运行 `cargo test --release --locked` 执行单元测试。使用 Windows GNU 工具链时，先将生成的 `dist` 目录加入当前终端的 `PATH`，以便加载 WebView2。SSH/SFTP 回环、传输中断、二进制句柄、终端积压、插件授权、Windows 桌面联调及性能基准见[测试说明](tests/README.md)。文中截图来自隔离的本机测试环境。
+运行 `cargo test --release --locked` 执行单元测试。SSH/SFTP 回环、传输中断、二进制句柄、终端积压、插件授权、桌面手动检查及性能基准见[测试说明](tests/README.md)。
 
 [打包工作流](.github/workflows/package.yml)仅在手动运行时触发。进入 GitHub 的「Actions → Package ReefSSH → Run workflow」即可启动。推送分支或标签不会自动打包。默认在 Windows x64 和 Apple 芯片的 Mac 上测试，勾选 `intel` 可改用 Intel Mac。两种 Mac 都会构建并校验双架构通用安装包。
 
@@ -185,4 +191,4 @@ open dist/ReefSSH-macOS-universal.dmg
 
 ## 许可证
 
-项目代码使用 [MIT 许可证](LICENSE)。第三方组件保留各自的许可证，详见[第三方声明](THIRD-PARTY-NOTICES.txt)与 [ui/vendor](ui/vendor)。
+项目代码使用 [MIT 许可证](LICENSE)。原生版依赖见[第三方声明](THIRD-PARTY-NOTICES.txt)，v0.3.0 的第三方声明随该版本安装包提供。

@@ -12,24 +12,22 @@ try {
     if ($triple -eq 'x86_64-pc-windows-gnu') {
         $env:RUSTFLAGS = '-C link-self-contained=yes'
     }
-    cargo build --release --locked
+    cargo build --release --locked --bin ReefSSH
     if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 
-    $output = New-Item -Path (Join-Path $PSScriptRoot 'dist') -ItemType Directory -Force
-    if ($triple -eq 'x86_64-pc-windows-gnu') {
-        $metadata = cargo metadata --format-version 1 --locked --filter-platform $triple | ConvertFrom-Json
-        if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
-        $loader = $metadata.packages | Where-Object { $_.name -eq 'webview2-com-sys' } | Select-Object -First 1
-        $source = Join-Path (Split-Path -Parent $loader.manifest_path) 'x64\WebView2Loader.dll'
-        $existing = Join-Path $output.FullName 'WebView2Loader.dll'
-        if (!(Test-Path -LiteralPath $existing) -or (Get-FileHash $source).Hash -ne (Get-FileHash $existing).Hash) {
-            Copy-Item -LiteralPath $source -Destination $output.FullName -Force
-        }
+    # Inspect selected runtime dependencies, not every platform and optional crate in Cargo.lock.
+    $packages = cargo tree --offline --locked --target $triple --edges normal --prefix none --format '{p}'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not verify the Windows dependency tree.' }
+    if (($packages -match '^(wry|webview2-com(-sys)?) ') -or
+        !($packages -match '^iced ') -or !($packages -match '^alacritty_terminal ')) {
+        throw 'Expected the native Iced and Alacritty client without a browser runtime.'
     }
+
+    $output = New-Item -Path (Join-Path $PSScriptRoot 'dist') -ItemType Directory -Force
     Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release\ReefSSH.exe') -Destination $output.FullName -Force
     Copy-Item -LiteralPath 'LICENSE','THIRD-PARTY-NOTICES.txt' -Destination $output.FullName -Force
     Write-Output "Built $($output.FullName)\ReefSSH.exe"
-    & "$PSScriptRoot\packaging\windows\package.ps1" -WithLoader:($triple -eq 'x86_64-pc-windows-gnu')
+    & "$PSScriptRoot\packaging\windows\package.ps1"
 } finally {
     $env:CARGO_TARGET_DIR = $originalTarget
     $env:RUSTFLAGS = $originalFlags

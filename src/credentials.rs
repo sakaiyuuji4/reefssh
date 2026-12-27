@@ -28,7 +28,7 @@ mod platform {
 }
 
 impl Settings {
-    // Never expose even the encrypted envelopes to the WebView.
+    // Never expose even the encrypted envelopes to the UI.
     pub fn saved_passwords(&self) -> Vec<&str> {
         self.encrypted_passwords
             .keys()

@@ -1,0 +1,139 @@
+use super::*;
+
+const HOST: &str = "dev@[example.com]:22";
+
+fn sample() -> Value {
+    json!({
+        "type":"metrics", "data":{
+            "cores":4, "boot":120, "load":[0.02,0.31,0.18], "uptime":999.0,
+            "memory":{"used":1024,"total":2048}, "disks":[{"path":"/","used":1,"total":10,"free":9}],
+            "nets":[{"name":"lo","tx":1},{"name":"eth0","rx":1200,"txTotal":4000}],
+            "summary":false, "detailed":true, "processCount":3,
+            "top":[{"pid":2,"command":"node","start":31}],
+            "processes":[
+                {"pid":1,"start":30,"command":"init","user":"root","state":"S","cpu":1.0,"nice":6},
+                {"pid":2,"start":31,"command":"node","user":"dev","state":"R","cpu":15.0,"nice":-10,
+                    "cmdline":"node app.js","threads":4},
+                {"pid":3,"start":32,"command":"bash","user":"guest","state":"S","cpu":0.2,"nice":null}
+            ]
+        }
+    })
+}
+
+#[test]
+fn manager_sort_filter_and_command_collection_are_scoped_to_view() {
+    let mut m = Monitor::default();
+    m.configure(HOST, &json!({}), &json!({}));
+    m.receive(&sample());
+    assert_eq!(m.normal.order, [1, 0, 2]);
+    assert_eq!(m.live.processes[1].cmdline, None);
+    assert_eq!(m.iface, "eth0");
+    assert_eq!(m.live.nets[1].tx_total, 4000);
+    m.update(Msg::Manage);
+    assert!(m.detailed());
+    m.receive(&sample());
+    assert_eq!(m.current().unwrap().cmdline.as_deref(), Some("node app.js"));
+    m.update(Msg::Filter("APP.js".into()));
+    assert_eq!(m.manager.order, [1]);
+    m.update(Msg::Filter(String::new()));
+    m.update(Msg::State("休眠"));
+    assert_eq!(m.manager.order, [0, 2]);
+    m.update(Msg::State("全部状态"));
+    m.update(Msg::Sort("nice"));
+    assert_eq!(m.manager.order, [0, 1, 2]);
+    m.update(Msg::Sort("nice"));
+    assert_eq!(m.manager.order, [1, 0, 2]);
+    m.dismiss();
+    assert!(!m.detailed());
+    assert!(!m.live.detailed);
+    assert_eq!(m.live.processes[1].cmdline, None);
+    m.compact();
+    assert!(m.live.summary);
+    assert_eq!(m.live.processes.len(), 1);
+    assert!(m.normal.order.is_empty());
+}
+
+#[test]
+fn chooser_preserves_at_least_one_column_and_keeps_separate_preferences() {
+    let mut m = Monitor::default();
+    m.configure(
+        HOST,
+        &json!({"processColumns":["bad","pid","pid"]}),
+        &json!({}),
+    );
+    assert_eq!(m.normal.columns, ["pid"]);
+    m.update(Msg::Columns(Some("pid")));
+    assert!(m.overlay_open());
+    m.update(Msg::Hide("pid"));
+    assert!(!m.overlay_open());
+    assert_eq!(m.normal.columns, ["pid"]);
+    let result = m.update(Msg::Toggle("cmdline"));
+    assert_eq!(result[0]["op"], "mergeOptions");
+    assert_eq!(
+        result[0]["options"]["processColumns"],
+        json!(["pid", "cmdline"])
+    );
+    assert!(m.detailed());
+    m.update(Msg::Manage);
+    let result = m.update(Msg::Hide("cmdline"));
+    assert!(result[0]["options"]["managerColumns"].is_array());
+    assert!(!m.manager.columns.contains(&"cmdline"));
+    m.dismiss();
+    assert!(m.normal.columns.contains(&"cmdline"));
+    m.update(Msg::Reset);
+    assert!(!m.detailed());
+}
+
+#[test]
+fn note_bound_to_start_time_survives_pid_reuse_and_failed_save() {
+    let mut m = Monitor::default();
+    m.configure(HOST, &json!({}), &json!({}));
+    m.update(Msg::Manage);
+    m.receive(&sample());
+    m.update(Msg::Edit(format!("\u{0}\n{}", "工".repeat(70))));
+    let mut next = sample();
+    next["data"]["processes"][1]["start"] = json!(42);
+    m.receive(&next);
+    assert!(m.current().is_none());
+    let note = m.update(Msg::Save);
+    let key = json!([HOST, 120, 2, 31]).to_string();
+    assert_eq!(note[0]["key"], key);
+    assert_eq!(note[0]["note"], "工".repeat(50));
+    assert!(m.update(Msg::Save).is_empty());
+    m.receive(&json!({"type":"noteError","key":key,"text":"IO"}));
+    assert_eq!(m.update(Msg::Save), note);
+    m.receive(&json!({"type":"processNote","key":key,"note":"工".repeat(50)}));
+    m.update(Msg::State("有备注"));
+    assert!(m.manager.order.is_empty());
+    m.receive(&sample());
+    assert_eq!(m.manager.order, [1]);
+    assert!(m.drafts.is_empty());
+}
+
+#[test]
+fn paused_snapshot_stays_stable_and_low_load_releases_history() {
+    let mut m = Monitor::default();
+    m.configure(HOST, &json!({}), &json!({}));
+    m.receive(&sample());
+    m.update(Msg::Pause);
+    m.compact();
+    assert_eq!(m.frame().processes.len(), 3);
+    let mut next = sample();
+    next["data"]["summary"] = json!(true);
+    next["data"]["cpu"] = json!(40);
+    next["data"]["nets"][1]["name"] = json!("en0");
+    for _ in 0..70 {
+        m.receive(&next);
+    }
+    assert_eq!(m.frame().cpu, 0.);
+    assert_eq!(m.live.cpu, 40.);
+    assert_eq!(m.charts.latency.len(), 60);
+    assert!(!m.charts.traffic.contains_key("eth0"));
+    assert_eq!(m.charts.traffic["en0"].len(), 60);
+    m.update(Msg::Pause);
+    assert_eq!(m.frame().cpu, 40.);
+    m.configure(HOST, &json!({"lowLoad":true}), &json!({}));
+    m.receive(&sample());
+    assert!(m.live.processes.is_empty());
+    assert!(m.charts.traffic.is_empty());
+}

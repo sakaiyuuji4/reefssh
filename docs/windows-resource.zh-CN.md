@@ -1,4 +1,6 @@
-# ReefSSH Windows 发布候选版资源复测
+# ReefSSH Windows 旧版资源复测
+
+本文记录使用 WebView2 时的历史数据。原生版使用 Iced 和 Alacritty，需在相同窗口大小和负载下重新测量。
 
 受测文件为 `dist/ReefSSH.exe` 的隔离副本，SHA-256 为 `1642c30be0025ed2ceb2ca16036b392841714ac27f94fb223187486a07a379b4`。
 

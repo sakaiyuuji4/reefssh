@@ -178,7 +178,7 @@ async fn read_text(file: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-// Apply directory budgets as READDIR replies arrive. A slow webview never
+// Apply directory budgets as READDIR replies arrive. A slow UI never
 // receives a single unbounded script, even if the server has a huge /tmp.
 const BROWSE_ENTRIES: usize = 50_000;
 const BROWSE_BYTES: usize = 16 * 1024 * 1024;

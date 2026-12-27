@@ -1,0 +1,274 @@
+use super::*;
+
+fn remap(path: &mut String, from: &str, to: &str) {
+    if !from.is_empty() && within(path, from) {
+        path.replace_range(..from.len(), to)
+    }
+}
+
+impl Files {
+    fn reload(&mut self, dirs: &[&str]) -> Vec<Value> {
+        if self.disconnected {
+            return vec![];
+        }
+        let mut out = vec![];
+        for (i, path) in dirs.iter().enumerate() {
+            if path.is_empty() || dirs[..i].contains(path) {
+                continue;
+            }
+            if self.path == *path {
+                out.push(json!({"op":"list","path":path}));
+            } else if self.tree.iter().any(|n| n.path == *path) {
+                out.push(json!({"op":"tree","path":path}));
+            }
+        }
+        out
+    }
+
+    fn mutation(&mut self, m: &Value) -> Vec<Value> {
+        let Some((op, expected)) = &self.pending else {
+            return vec![];
+        };
+        let kind = field(m, "type");
+        let path = field(m, "path");
+        let actual = match kind {
+            "created" | "fileError" => field(m, "op"),
+            "renamed" => "rename",
+            "moved" => "move",
+            "chmod" => "chmod",
+            _ => return vec![],
+        };
+        if *op != actual || (!path.is_empty() && expected != path) {
+            return vec![];
+        }
+        let (op, expected) = self.pending.take().unwrap();
+        let path = expected.as_str();
+        if kind == "fileError" {
+            let reason = field(m, "text");
+            let uncertain = m["unconfirmed"] == true;
+            if op == "move" {
+                let Some(Dialog::Move(work)) = self.dialog.take() else {
+                    return vec![toast(reason)];
+                };
+                let mut out = self.reload(&[parent(path), &work.target]);
+                out.push(toast(format!(
+                    "已移动 {}/{} 项 · {}",
+                    work.done,
+                    work.paths.len(),
+                    reason
+                )));
+                return out;
+            }
+            if uncertain {
+                self.dismiss();
+                let mut out = self.reload(&[parent(path)]);
+                out.push(toast(reason));
+                return out;
+            }
+            if self.dialog.is_some() {
+                self.error = reason.into();
+                return vec![];
+            }
+            return vec![toast(reason)];
+        }
+        if kind == "moved" || kind == "renamed" {
+            let destination = field(m, "destination");
+            if !destination.starts_with('/') {
+                self.dismiss();
+                return vec![toast("无法核对目标路径，请刷新")];
+            }
+            if self.path == parent(path)
+                && self.selected.remove(basename(path))
+                && kind == "renamed"
+            {
+                self.current = basename(destination).into();
+                self.anchor = self.current.clone();
+                self.selected.insert(self.current.clone());
+            }
+            self.tree
+                .retain(|node| !within(&node.path, path) && !within(&node.path, destination));
+            self.expanded
+                .retain(|p| !within(p, path) && !within(p, destination));
+            let moved_current = within(&self.path, path);
+            for item in &mut self.history {
+                remap(item, path, destination)
+            }
+            if moved_current {
+                remap(&mut self.path, path, destination);
+                self.address = self.path.clone();
+            }
+            if kind == "moved"
+                && let Some(Dialog::Move(work)) = &mut self.dialog
+            {
+                work.done += 1;
+                if !work.stop && work.done < work.paths.len() {
+                    let next = &work.paths[work.done];
+                    self.pending = Some(("move", next.clone()));
+                    return vec![json!({"op":"move","path":next,"target":work.target})];
+                }
+            }
+            self.dismiss();
+            let current = if moved_current {
+                self.path.clone()
+            } else {
+                String::new()
+            };
+            return self.reload(&[parent(path), parent(destination), &current]);
+        }
+        self.dismiss();
+        self.reload(&[parent(path)])
+    }
+
+    pub(super) fn incoming(&mut self, m: &Value) -> Vec<Value> {
+        let path = field(m, "path");
+        let op = field(m, "op");
+        match field(m, "type") {
+            "closed" => {
+                self.disconnected = true;
+                self.context = None;
+                self.rename = None;
+                self.press = None;
+                self.open_pending = None;
+                self.batch = None;
+                self.expanded
+                    .retain(|s| self.tree.iter().any(|f| &f.path == s));
+                let mutation = self.pending.take().is_some();
+                match &mut self.dialog {
+                    Some(Dialog::Editor(editor)) => {
+                        self.error = if editor.pending {
+                            "保存结果未知，请复制草稿，重连后核对远程文件。"
+                        } else {
+                            "连接已断开，请复制草稿。"
+                        }
+                        .into();
+                        editor.pending = false;
+                        editor.blocked = true;
+                    }
+                    Some(Dialog::Preview(p)) => {
+                        p.failed = true;
+                        p.pending = false;
+                        self.error = "连接已断开".into();
+                    }
+                    _ => self.dismiss(),
+                }
+                if mutation {
+                    return vec![toast("文件操作结果未确认，请重连后检查")];
+                }
+            }
+            "files" | "fileBatch" => return self.listing(m),
+            "tree" => {
+                let names = m["names"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(String::from));
+                self.cache(path, names, m["partial"] == true);
+            }
+            "editor" => {
+                if self.open_pending.as_deref() != Some(path) {
+                    return vec![];
+                }
+                self.open_pending = None;
+                if self.dialog.is_some() || self.moving() {
+                    return vec![toast("请关闭当前面板后再打开文件")];
+                }
+                if !Editor::fits(field(m, "text"), 0) {
+                    let mut out = self.start_preview(path.into(), "head");
+                    out.push(toast("行数或单行长度过大，已切换为只读预览"));
+                    return out;
+                }
+                self.error.clear();
+                self.dialog = Some(Dialog::Editor(Editor::new(m)));
+                return vec![json!({"op":"fileFocus","widget":"sftp-editor"})];
+            }
+            "preview" => {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog {
+                    return p.receive(m);
+                }
+            }
+            "permissions" => {
+                if let Some(Dialog::Mode(perms)) = &mut self.dialog
+                    && perms.path == path
+                    && perms.attrs.is_null()
+                    && let Some(mode) = m["mode"].as_u64()
+                {
+                    perms.mode = format!("{mode:03o}");
+                    perms.attrs = m.clone();
+                }
+            }
+            "created" | "moved" | "renamed" | "chmod" => return self.mutation(m),
+            "saved" => {
+                if let Some(Dialog::Editor(ed)) = &mut self.dialog
+                    && path == ed.path
+                    && ed.pending
+                {
+                    ed.pending = false;
+                    ed.discard = false;
+                    ed.changed = false;
+                    ed.token = field(m, "token").into();
+                    self.error.clear();
+                    return self.reload(&[parent(path)]);
+                }
+            }
+            "fileError" => {
+                let reason = field(m, "text");
+                match op {
+                    "mkdir" | "createFile" | "rename" | "move" | "chmod" => {
+                        return self.mutation(m);
+                    }
+                    "list" | "open" | "init" => {
+                        if op == "open" && self.open_pending.as_deref() == Some(path) {
+                            self.open_pending = None
+                        }
+                        if self.batch.take().is_some() {
+                            self.partial = true
+                        }
+                        self.pending_pos = None;
+                        if self.path.is_empty() {
+                            self.listing_error = reason.into();
+                        }
+                        self.address = self.path.clone();
+                    }
+                    "tree" => {
+                        self.tree.retain(|node| node.path != path);
+                        self.expanded.remove(path);
+                    }
+                    "permissions" => {
+                        if let Some(Dialog::Mode(perms)) = &self.dialog
+                            && perms.path == path
+                        {
+                            self.error = reason.into();
+                            return vec![];
+                        }
+                    }
+                    "preview" => {
+                        if let Some(Dialog::Preview(p)) = &mut self.dialog
+                            && p.pending
+                            && m["token"] == p.token
+                        {
+                            p.failed = true;
+                            p.pending = false;
+                            self.error = reason.into();
+                        }
+                        return vec![];
+                    }
+                    "save" => {
+                        if let Some(Dialog::Editor(ed)) = &mut self.dialog
+                            && ed.pending
+                            && (path.is_empty() || ed.path == path)
+                        {
+                            ed.pending = false;
+                            ed.blocked = m["unconfirmed"] == true;
+                            self.error = reason.into();
+                            return vec![];
+                        }
+                    }
+                    _ => {}
+                }
+                return vec![toast(reason)];
+            }
+            _ => {}
+        }
+        vec![]
+    }
+}

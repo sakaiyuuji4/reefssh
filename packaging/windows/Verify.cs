@@ -20,9 +20,6 @@ namespace ReefSetup
                 Check((File.GetAttributes(root) & FileAttributes.ReparsePoint) == 0, "Test directory must not be a link.");
 
                 var files = new List<string> { "ReefSSH.exe", "LICENSE", "THIRD-PARTY-NOTICES.txt", "Uninstall.exe" };
-#if WITH_LOADER
-                files.Add("WebView2Loader.dll");
-#endif
                 Assembly setup = Assembly.Load(File.ReadAllBytes(args[0]));
                 Assembly harness = Assembly.GetExecutingAssembly();
                 CheckNames(setup.GetManifestResourceNames(), files, "installer resources");

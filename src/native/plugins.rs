@@ -1,0 +1,680 @@
+//! Data-only renderer for independently installed API 2 plugins.
+use crate::components::{Command, Filter, View};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+
+mod display;
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+pub struct Plugins {
+    directory: String,
+    catalog: BTreeMap<String, Panel>,
+    enabled: Vec<String>,
+    hosts: HashMap<u64, (String, u16)>,
+    sessions: HashMap<u64, HashMap<String, Board>>,
+    restart: bool,
+}
+
+struct Panel {
+    tool: String,
+    name: String,
+    title: String,
+    view: View,
+}
+
+#[derive(Default)]
+struct Board {
+    rows: Vec<Value>,
+    header: Value,
+    attempted: bool,
+    pending: Option<String>,
+    requested_scope: Option<String>,
+    preferred_name: Option<Value>,
+    sampling: Option<usize>,
+    error: String,
+    notice: String,
+    query: String,
+    filter: String,
+    sort: String,
+    descending: bool,
+    page: usize,
+    selected: usize,
+    editor: Option<Editor>,
+    generation: u64,
+}
+
+struct Editor {
+    index: usize,
+    values: Vec<String>,
+    params: Value,
+    preview: Option<Value>,
+    output: Option<String>,
+    reviewing: bool,
+    wrap: bool,
+    page: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    Choose,
+    Disconnect,
+    Enable(String),
+    Remove(String),
+    Select(String),
+    Local(u64, String, Event),
+}
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    Refresh,
+    Scope(String),
+    Query(String),
+    Filter(String),
+    Sort(String),
+    Page(usize),
+    Select(usize),
+    Copy,
+    Run(usize, Option<usize>, u64),
+    Field(usize, String),
+    Submit,
+    Confirm,
+    Stop,
+    Cancel,
+    Wrap,
+    TextPage(usize),
+}
+
+const PAGE: usize = 64;
+
+fn toast(text: &str) -> Value {
+    json!({"op":"toast","text":text})
+}
+
+fn scalar(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().map(scalar).collect::<Vec<_>>().join("  "),
+        _ => v.to_string(),
+    }
+}
+
+fn matches(f: &Filter, row: &Value) -> bool {
+    let hit = if f.positive.is_empty() {
+        f.values.contains(&scalar(&row[&f.key]))
+    } else {
+        f.positive
+            .iter()
+            .any(|k| row[k].as_f64().is_some_and(|n| n > 0.0))
+    };
+    hit != f.inverse
+}
+
+fn available(c: &Command, row: &Value) -> bool {
+    c.when.as_ref().is_none_or(|test| matches(test, row))
+        && c.bind.values().all(|k| !row[k].is_null())
+}
+
+fn open(pane: &str) -> Value {
+    json!({"op":"openPane","pane":pane})
+}
+
+impl Plugins {
+    pub fn identify(&mut self, id: u64, host: &str, port: u16) {
+        self.hosts.insert(id, (host.to_owned(), port));
+    }
+
+    pub fn tabs(&self) -> Vec<(String, String)> {
+        self.enabled
+            .iter()
+            .filter_map(|k| self.catalog.get(k).map(|p| (k.clone(), p.name.clone())))
+            .collect()
+    }
+
+    pub fn close(&mut self, id: u64) {
+        self.sessions.remove(&id);
+        self.hosts.remove(&id);
+    }
+
+    pub fn dirty(&self, id: u64) -> bool {
+        self.sessions.get(&id).is_some_and(|boards| {
+            boards
+                .iter()
+                .any(|(key, b)| self.catalog.get(key).is_some_and(|p| b.dirty(p)))
+        })
+    }
+
+    fn save_tabs(&self) -> Value {
+        json!({"op":"mergeOptions","options":{"components":self.enabled}})
+    }
+
+    pub fn update(&mut self, id: u64, msg: Msg) -> Vec<Value> {
+        match msg {
+            Msg::Choose | Msg::Disconnect if self.sessions.keys().any(|&sid| self.dirty(sid)) => {
+                vec![toast("先完成或取消插件中的编辑")]
+            }
+            Msg::Choose => vec![json!({"op":"choosePlugins"})],
+            Msg::Disconnect => vec![json!({"op":"removePlugins"})],
+            Msg::Enable(key) if self.catalog.contains_key(&key) => {
+                if !self.enabled.contains(&key) {
+                    if self.enabled.len() >= 24 {
+                        return vec![toast("最多添加 24 个插件标签")];
+                    }
+                    self.enabled.push(key.clone());
+                }
+                vec![self.save_tabs(), open(&key)]
+            }
+            Msg::Remove(key) => {
+                if self.catalog.get(&key).is_some_and(|p| {
+                    self.sessions
+                        .values()
+                        .any(|boards| boards.get(&key).is_some_and(|b| b.dirty(p)))
+                }) {
+                    return vec![toast("先完成或取消组件中的编辑")];
+                }
+                self.enabled.retain(|k| k != &key);
+                for group in self.sessions.values_mut() {
+                    // Keep pending requests associated with the original snapshot.
+                    if let Some(b) = group.get_mut(&key) {
+                        b.editor = None;
+                        b.sampling = None;
+                    }
+                }
+                vec![self.save_tabs(), open("files")]
+            }
+            Msg::Select(key) if self.enabled.contains(&key) => vec![open(&key)],
+            Msg::Local(origin, key, event) if origin == id && self.enabled.contains(&key) => {
+                let Some(p) = self.catalog.get(&key) else {
+                    return vec![];
+                };
+                let port = self.hosts.get(&id).map_or(22, |(_, port)| *port);
+                let board = self.sessions.entry(id).or_default().entry(key).or_default();
+                board.update(p, event, port).into_iter().collect()
+            }
+            _ => vec![],
+        }
+    }
+
+    pub fn receive(&mut self, id: u64, m: &Value) -> Vec<Value> {
+        match m["type"].as_str().unwrap_or_default() {
+            "localPlugin" if id == 0 => {
+                let meta = &m["meta"];
+                let Ok(view) = serde_json::from_value::<View>(m["view"].clone()) else {
+                    return vec![toast("无法加载插件视图")];
+                };
+                self.catalog.insert(
+                    format!("extra-{}", scalar(&meta["tab"])),
+                    Panel {
+                        tool: scalar(&meta["id"]),
+                        name: scalar(&meta["name"]),
+                        title: scalar(&meta["title"]),
+                        view,
+                    },
+                );
+            }
+            "pluginDirectory" if id == 0 => {
+                self.directory = scalar(&m["path"]);
+                if m["changed"] == true {
+                    self.restart = true;
+                    self.enabled.clear();
+                    self.catalog.clear();
+                    self.sessions.clear();
+                    return vec![
+                        self.save_tabs(),
+                        open("files"),
+                        toast("插件目录已更改，请重启应用"),
+                    ];
+                }
+            }
+            "init" if id == 0 => {
+                self.enabled.clear();
+                for key in m["options"]["components"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .take(24)
+                {
+                    if self.catalog.contains_key(key) && !self.enabled.iter().any(|k| k == key) {
+                        self.enabled.push(key.into());
+                    }
+                }
+            }
+            "component" => {
+                if let Some((key, p)) = self.catalog.iter().find(|(_, p)| m["tool"] == p.tool)
+                    && let Some(b) = self
+                        .sessions
+                        .get_mut(&id)
+                        .and_then(|boards| boards.get_mut(key))
+                {
+                    b.receive(p, m);
+                }
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
+    pub fn tick(&mut self, id: u64, pane: &str) -> Vec<Value> {
+        for (sid, boards) in &mut self.sessions {
+            for (key, b) in boards {
+                if *sid != id || key != pane {
+                    b.sampling = None;
+                    if let Some(panel) = self.catalog.get(key)
+                        && b.editor
+                            .as_ref()
+                            .is_some_and(|e| panel.view.commands[e.index].result == "text")
+                    {
+                        b.editor = None;
+                    }
+                }
+            }
+        }
+        if id == 0 || !self.enabled.iter().any(|k| k == pane) {
+            return vec![];
+        }
+        let Some(p) = self.catalog.get(pane) else {
+            return vec![];
+        };
+        let board = self
+            .sessions
+            .entry(id)
+            .or_default()
+            .entry(pane.to_owned())
+            .or_default();
+        if board.pending.is_some() {
+            return vec![];
+        }
+        if !board.attempted {
+            let notice = std::mem::take(&mut board.notice);
+            let request = board.list(p, None);
+            board.notice = notice;
+            return vec![request];
+        }
+        if let Some(index) = board.sampling
+            && let Some(c) = p.view.commands.get(index)
+        {
+            return vec![board.request(p, &c.action, json!({}))];
+        }
+        vec![]
+    }
+}
+
+impl Board {
+    fn dirty(&self, p: &Panel) -> bool {
+        self.editor.as_ref().is_some_and(|ed| {
+            let c = &p.view.commands[ed.index];
+            c.result != "text"
+                && (ed.preview.is_some()
+                    || self.pending.as_deref() == Some(c.action.as_str())
+                    || c.fields
+                        .iter()
+                        .zip(&ed.values)
+                        .any(|(field, value)| field.default != *value))
+        })
+    }
+
+    fn request(&mut self, p: &Panel, action: &str, mut args: Value) -> Value {
+        self.pending = Some(action.to_owned());
+        self.error.clear();
+        self.notice.clear();
+        let key = &p.view.selector;
+        if !key.is_empty() && args[key].is_null() {
+            args[key] = self.header[key].clone();
+        }
+        self.requested_scope = args[key].as_str().map(str::to_owned);
+        args["op"] = json!("component");
+        args["tool"] = json!(p.tool);
+        args["action"] = json!(action);
+        args
+    }
+
+    fn list(&mut self, p: &Panel, scope: Option<String>) -> Value {
+        self.attempted = true;
+        let mut args = json!({});
+        if let Some(scope) = scope {
+            args[&p.view.selector] = json!(scope);
+        }
+        self.request(p, "list", args)
+    }
+
+    fn update(&mut self, p: &Panel, event: Event, port: u16) -> Option<Value> {
+        let v = &p.view;
+        let idle = self.pending.is_none() && self.sampling.is_none();
+        match event {
+            Event::Query(s) => {
+                self.query = s;
+                self.page = 0;
+            }
+            Event::Filter(s) => {
+                self.filter = s;
+                self.page = 0;
+            }
+            Event::Page(i) => self.page = i,
+            Event::Sort(key) => {
+                self.descending = self.sort == key && !self.descending;
+                self.sort = key;
+                self.page = 0;
+            }
+            Event::Refresh if idle && self.editor.is_none() => return Some(self.list(p, None)),
+            Event::Scope(s) if idle && !v.selector.is_empty() => {
+                if self.header[&v.choices]
+                    .as_array()
+                    .is_some_and(|choices| choices.iter().any(|q| q == &s))
+                {
+                    return Some(self.list(p, Some(s)));
+                }
+            }
+            Event::Select(i) => {
+                self.selected = i;
+                self.page = 0;
+            }
+            Event::Cancel => {
+                if !self.dirty(p) || self.pending.is_none() {
+                    self.editor = None;
+                    self.error.clear();
+                }
+            }
+            Event::Stop => self.sampling = None,
+            Event::Copy => {
+                let text = if let Some(editor) = &self.editor {
+                    editor.output.as_ref()?
+                } else {
+                    self.rows.get(self.selected)?[&v.reader].as_str()?
+                };
+                return Some(json!({"op":"copy","text":text}));
+            }
+            Event::Wrap => {
+                let editor = self.editor.as_mut()?;
+                editor.wrap = !editor.wrap;
+            }
+            Event::TextPage(i) => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.page = i;
+                } else {
+                    self.page = i;
+                }
+            }
+            Event::Run(index, row, revision)
+                if idle
+                    && self.editor.is_none()
+                    && self.error.is_empty()
+                    && revision == self.generation =>
+            {
+                let c = v.commands.get(index)?;
+                if !self.attempted || c.row != row.is_some() {
+                    return None;
+                }
+                if c.result == "sample" {
+                    self.sampling = Some(index);
+                    return Some(self.request(p, &c.action, json!({})));
+                }
+                let mut params = json!({});
+                if let Some(i) = row {
+                    let r = self.rows.get(i)?;
+                    if !available(c, r) {
+                        return None;
+                    }
+                    for (target, source) in &c.bind {
+                        params[target] = r[source].clone();
+                    }
+                }
+                if !v.selector.is_empty() {
+                    params[&v.selector] = self.header[&v.selector].clone();
+                }
+                if c.confirm.is_empty() && c.fields.is_empty() && c.result != "text" {
+                    return Some(self.request(p, &c.action, params));
+                }
+                let editor = Editor {
+                    index,
+                    values: c.fields.iter().map(|f| f.default.clone()).collect(),
+                    params,
+                    preview: None,
+                    output: None,
+                    reviewing: c.fields.is_empty(),
+                    wrap: true,
+                    page: 0,
+                };
+                self.editor = Some(editor);
+                if c.result == "text" {
+                    return self.submit(p, port, false);
+                }
+            }
+            Event::Field(i, value) if idle && value.len() <= 1024 => {
+                let editor = self.editor.as_mut()?;
+                *editor.values.get_mut(i)? = value;
+                editor.preview = None;
+                editor.reviewing = false;
+                editor.output = None;
+                self.error.clear();
+                if v.commands[editor.index].result == "text" {
+                    return self.submit(p, port, false);
+                }
+            }
+            Event::Submit if idle => return self.submit(p, port, false),
+            Event::Confirm if idle => return self.submit(p, port, true),
+            _ => {}
+        }
+        None
+    }
+
+    fn submit(&mut self, p: &Panel, port: u16, confirm: bool) -> Option<Value> {
+        let editor = self.editor.as_mut()?;
+        let c = p.view.commands.get(editor.index)?;
+        let mut args = editor.params.clone();
+        for (f, value) in c.fields.iter().zip(&editor.values) {
+            let value = value.trim();
+            if value.is_empty() || (!f.choices.is_empty() && !f.choices.iter().any(|s| s == value))
+            {
+                self.error = format!("请填写{}", f.title);
+                return None;
+            }
+            args[&f.key] = if f.number {
+                let Ok(n) = value.parse::<u16>() else {
+                    self.error = format!("{}应为 1 至 65535 的整数", f.title);
+                    return None;
+                };
+                if n == 0 {
+                    self.error = format!("{}不能为零", f.title);
+                    return None;
+                }
+                if f.protect && (n == 22 || n == port) {
+                    self.error = "不能修改 SSH 管理端口".into();
+                    return None;
+                }
+                json!(n)
+            } else {
+                json!(value)
+            };
+        }
+        self.error.clear();
+        if !c.confirm.is_empty() {
+            if !confirm {
+                if !c.preview.is_empty() {
+                    return Some(self.request(p, &c.preview, args));
+                }
+                editor.reviewing = true;
+                return None;
+            }
+            if !editor.reviewing {
+                return None;
+            }
+            if !c.preview.is_empty() {
+                args["token"] = editor.preview.as_ref()?["token"].clone();
+                self.preferred_name = editor.preview.as_ref().map(|info| info["name"].clone());
+                editor.preview = None;
+                editor.reviewing = false;
+            }
+        }
+        if c.result == "text" {
+            editor.output = None;
+        }
+        Some(self.request(p, &c.action, args))
+    }
+
+    fn receive(&mut self, p: &Panel, m: &Value) {
+        let Some(action) = m["action"].as_str() else {
+            return;
+        };
+        if self.pending.as_deref() != Some(action) {
+            return;
+        }
+        self.pending = None;
+        if m["ok"] != true {
+            self.preferred_name = None;
+            self.error = m["text"]
+                .as_str()
+                .unwrap_or("读取失败，请核对权限")
+                .to_owned();
+            self.sampling = None;
+            return;
+        }
+        let Some(items) = m["items"].as_array() else {
+            self.error = "响应格式无效".into();
+            self.sampling = None;
+            return;
+        };
+        let first = items.first().unwrap_or(&Value::Null);
+        let v = &p.view;
+        if action != "list" {
+            let Some(c) = v
+                .commands
+                .iter()
+                .find(|c| c.action == action || c.preview == action)
+            else {
+                return;
+            };
+            if c.preview == action {
+                if let Some(editor) = &mut self.editor {
+                    if ["name", "content", "token"]
+                        .iter()
+                        .all(|k| first[*k].as_str().is_some_and(|s| !s.is_empty()))
+                    {
+                        editor.preview = Some(first.clone());
+                        editor.reviewing = true;
+                    } else {
+                        self.error = "预览无效，请重试".into();
+                    }
+                }
+                return;
+            }
+            match c.result.as_str() {
+                "text" => {
+                    if let Some(editor) = &mut self.editor {
+                        if let Some(message) = first["message"].as_str() {
+                            editor.output = Some(message.to_owned());
+                            editor.page =
+                                message.lines().count().saturating_sub(1) / display::TEXT_PAGE;
+                        } else {
+                            self.error = "响应中缺少文本".into();
+                        }
+                    }
+                    return;
+                }
+                "sample" => {
+                    if self.sampling.is_some() {
+                        if let Some(rows) = first[&v.rows].as_array() {
+                            self.merge(v, rows);
+                            if !first["note"].is_null() {
+                                self.header["note"] = first["note"].clone();
+                            }
+                        } else {
+                            self.error = "采样格式无效".into();
+                            self.sampling = None;
+                        }
+                    }
+                    return;
+                }
+                "refresh" | "notice" => {
+                    self.notice = scalar(&first["message"]);
+                    if c.result == "refresh" {
+                        self.attempted = false;
+                        self.rows.clear();
+                    }
+                    self.editor = None;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.editor = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.page = 0;
+        let prior = self
+            .preferred_name
+            .take()
+            .or_else(|| self.rows.get(self.selected).map(|r| r["name"].clone()));
+        if v.rows.is_empty() {
+            self.rows = items.clone();
+        } else if let Some(rows) = first[&v.rows].as_array() {
+            if !v.selector.is_empty()
+                && (first[&v.selector].as_str().is_none()
+                    || self
+                        .requested_scope
+                        .as_ref()
+                        .is_some_and(|expected| first[&v.selector] != *expected))
+            {
+                self.error = "返回的区域与请求不符，请刷新".into();
+                return;
+            }
+            self.rows = rows.clone();
+            self.header = Value::Object(
+                first
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(k, _)| *k != &v.rows)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            );
+            self.notice = scalar(&first["message"]);
+        } else {
+            self.error = "列表格式无效".into();
+            return;
+        }
+        self.selected = self
+            .rows
+            .iter()
+            .position(|r| prior.as_ref() == Some(&r["name"]))
+            .or_else(|| self.rows.iter().position(|r| r["main"] == true))
+            .unwrap_or_default();
+    }
+
+    // Periodic responses contain only volatile fields. Keep the approved
+    // metadata and static rows from the last user-initiated refresh.
+    fn merge(&mut self, v: &View, rows: &[Value]) {
+        let mut stored = HashMap::new();
+        for r in self.rows.drain(..) {
+            stored.insert(scalar(&r[&v.sample_key]), r);
+        }
+        for r in rows {
+            let Some(id) = r[&v.sample_key].as_str() else {
+                continue;
+            };
+            let mut updated = r.clone();
+            if let Some(old) = stored.remove(id) {
+                for field in &v.preserve {
+                    updated[field] = old[field].clone();
+                }
+            }
+            self.rows.push(updated);
+        }
+        let mut retained = vec![];
+        for (id, old) in stored {
+            if v.retain.is_empty() || scalar(&old[&v.retain]) != id {
+                continue;
+            }
+            let mut row = json!({});
+            for key in &v.preserve {
+                row[key] = old[key].clone();
+            }
+            row[&v.sample_key] = json!(id);
+            retained.push(row);
+        }
+        retained.sort_by(|a, b| a[&v.sample_key].as_str().cmp(&b[&v.sample_key].as_str()));
+        self.rows.extend(retained);
+        self.generation = self.generation.wrapping_add(1);
+    }
+}

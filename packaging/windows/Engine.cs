@@ -19,7 +19,7 @@ namespace ReefSetup
         private const string Marker = "ReefSSH.install";
         private const string App = "ReefSSH.exe";
         private const string Tool = "Uninstall.exe";
-        private static readonly string[] Payload = { App, "WebView2Loader.dll", "LICENSE", "THIRD-PARTY-NOTICES.txt", Tool };
+        private static readonly string[] Payload = { App, "LICENSE", "THIRD-PARTY-NOTICES.txt", Tool };
         internal static string InstalledPath { get; private set; }
         internal static bool InstalledForAll { get; private set; }
 
@@ -84,7 +84,6 @@ namespace ReefSetup
                 throw new IOException("请选择空的 ReefSSH 文件夹。");
             foreach (string name in Payload) {
                 using (Stream file = Assembly.GetExecutingAssembly().GetManifestResourceStream(name)) {
-                    if (file == null && name == "WebView2Loader.dll") continue;
                     if (file == null) throw new IOException("缺少文件 " + name);
                     using (Stream output = new FileStream(Path.Combine(directory, name), FileMode.CreateNew, FileAccess.Write))
                         file.CopyTo(output);

@@ -35,6 +35,15 @@ done
 
 cargo build --release --locked --bin ReefSSH \
   --target aarch64-apple-darwin --target x86_64-apple-darwin
+for target in aarch64-apple-darwin x86_64-apple-darwin; do
+  cargo tree --offline --locked --target "$target" --edges normal --prefix none --format '{p}' > "$stage/dependencies"
+  if grep -Eq '^(wry|objc2-web-kit) ' "$stage/dependencies" ||
+     ! grep -q '^iced ' "$stage/dependencies" ||
+     ! grep -q '^alacritty_terminal ' "$stage/dependencies"; then
+    echo "Expected the native Iced and Alacritty client without a browser runtime ($target)." >&2
+    exit 1
+  fi
+done
 xcrun lipo -create \
   "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/ReefSSH" \
   "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/ReefSSH" \

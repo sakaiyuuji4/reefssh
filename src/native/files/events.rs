@@ -1,0 +1,541 @@
+use super::dialogs::{Move, Permissions};
+use super::*;
+
+impl Files {
+    fn navigate(&mut self, path: &str, pos: Option<usize>) -> Vec<Value> {
+        if self.disconnected {
+            return vec![toast("连接已断开")];
+        }
+        if !matches!(path, "." | "..") && !path.starts_with('/') {
+            return vec![toast("请输入绝对路径")];
+        }
+        self.context = None;
+        self.rename = None;
+        self.pending_pos = pos;
+        vec![json!({"op":"list","path":path})]
+    }
+
+    fn open(&mut self, item: Target) -> Vec<Value> {
+        if self.disconnected {
+            return vec![toast("连接已断开")];
+        }
+        if item.dir {
+            return self.navigate(&item.path, None);
+        }
+        self.open_pending = Some(item.path.clone());
+        vec![json!({"op":"open","path":item.path})]
+    }
+
+    fn drag_target(&mut self, source: Target, target: Target) -> Vec<Value> {
+        if !target.dir {
+            return vec![toast("请拖到文件夹上")];
+        }
+        if self.disconnected || self.moving() {
+            return vec![toast("当前无法移动")];
+        }
+        let paths = if source.tree || !self.selected.contains(basename(&source.path)) {
+            vec![source.path]
+        } else if let Some(paths) = self.selected_paths() {
+            paths
+        } else {
+            return vec![toast("路径过长，请分批操作")];
+        };
+        if paths.is_empty() {
+            return vec![];
+        }
+        if paths.iter().any(|p| p == "/" || within(&target.path, p)) {
+            return vec![toast("不能移动根目录，也不能移到自身或子目录")];
+        }
+        if paths.iter().any(|p| parent(p) == target.path) {
+            return vec![toast("已在此目录中")];
+        }
+        self.dialog = Some(Dialog::Move(Move {
+            paths,
+            target: target.path,
+            done: 0,
+            stop: false,
+        }));
+        vec![]
+    }
+
+    fn release(&mut self, item: Target) -> Vec<Value> {
+        let Some(src) = self.press.take() else {
+            return vec![];
+        };
+        if src.path != item.path {
+            self.click = None;
+            return self.drag_target(src, item);
+        }
+        if src.tree {
+            return self.navigate(&item.path, None);
+        }
+        if parent(&item.path) != self.path {
+            return vec![];
+        }
+        let name = basename(&item.path);
+        if self.modifiers.command() || self.modifiers.shift() {
+            self.click = None;
+            self.select(name, self.modifiers.command(), self.modifiers.shift());
+            return vec![];
+        }
+        let last = self
+            .click
+            .take()
+            .and_then(|(p, t)| (p == item.path).then(|| t.elapsed()));
+        self.select(name, false, false);
+        if let Some(elapsed) = last {
+            if elapsed < Duration::from_millis(465) {
+                return self.open(item);
+            }
+            if elapsed >= Duration::from_millis(550) && elapsed < Duration::from_secs(3) {
+                return self.start_name("rename", item);
+            }
+        }
+        self.click = Some((item.path, Instant::now()));
+        vec![]
+    }
+
+    fn start_name(&mut self, op: &'static str, item: Target) -> Vec<Value> {
+        if self.pending.is_some() {
+            return vec![toast("请等待上次操作完成")];
+        }
+        if self.disconnected {
+            return vec![toast("连接已断开")];
+        }
+        let path = item.path;
+        let mut name = String::new();
+        if op == "rename" {
+            if path == "/" {
+                return vec![toast("不能重命名根目录")];
+            }
+            name = basename(&path).into();
+            if !item.tree && !name.chars().any(char::is_control) {
+                self.rename = Some((path, name));
+                return vec![focus(NAME)];
+            }
+        }
+        let path = if op != "rename" && !item.dir {
+            parent(&path).to_owned()
+        } else {
+            path
+        };
+        self.dialog = Some(Dialog::Name { op, path, name });
+        vec![focus(NAME)]
+    }
+
+    fn submit_name(&mut self) -> Vec<Value> {
+        if self.moving() || self.disconnected {
+            return vec![];
+        }
+        let (op, path, name) = if let Some((path, name)) = &self.rename {
+            ("rename", path, name)
+        } else if let Some(Dialog::Name { op, path, name }) = &self.dialog {
+            (*op, path, name)
+        } else {
+            return vec![];
+        };
+        if name.trim().is_empty()
+            || matches!(name.as_str(), "." | "..")
+            || name.contains('/')
+            || name.chars().any(char::is_control)
+        {
+            return vec![toast("请输入有效名称，不能含斜杠或控制字符")];
+        }
+        if op == "rename" && basename(path) == name {
+            self.dismiss();
+            return vec![];
+        }
+        let dst = if op == "rename" {
+            path.clone()
+        } else {
+            join(path, name)
+        };
+        self.pending = Some((op, dst.clone()));
+        let cmd = if op == "rename" {
+            json!({"op":op,"path":dst,"name":name})
+        } else {
+            json!({"op":op,"path":dst,"manualRefresh":true})
+        };
+        self.error.clear();
+        self.rename = None;
+        vec![cmd]
+    }
+
+    fn action(&mut self, op: &'static str) -> Vec<Value> {
+        if self.path.is_empty() {
+            return vec![toast("等待文件服务")];
+        }
+        let item = self
+            .context
+            .take()
+            .or_else(|| self.chosen())
+            .unwrap_or_else(|| Target::folder(self.path.clone()));
+        self.click = None;
+        if self.disconnected && !matches!(op, "copy" | "openDownloads") {
+            return vec![toast("连接已断开")];
+        }
+        match op {
+            "open" => self.open(item),
+            "preview" if !item.dir && !item.link => self.start_preview(item.path, "head"),
+            "mkdir" | "rename" | "createFile" => self.start_name(op, item),
+            "permissions" if item.path != "/" => {
+                if self.moving() {
+                    return vec![];
+                }
+                self.dialog = Some(Dialog::Mode(Permissions {
+                    path: item.path.clone(),
+                    mode: String::new(),
+                    attrs: Value::Null,
+                }));
+                vec![json!({"op":op,"path":item.path})]
+            }
+            "upload" | "uploadFolder" => {
+                vec![json!({"op":"upload","path":self.path,"folders":op=="uploadFolder"})]
+            }
+            "openDownloads" => vec![json!({"op":"openDownloads"})],
+            "refresh" if item.tree && item.path != self.path => {
+                vec![json!({"op":"tree","path":item.path})]
+            }
+            "refresh" => self.navigate(&self.path.clone(), None),
+            "copy" | "download" => {
+                let paths = if item.tree {
+                    vec![item.path]
+                } else if let Some(paths) = self.selected_paths() {
+                    paths
+                } else {
+                    return vec![toast("路径过长，请分批操作")];
+                };
+                if paths.is_empty() {
+                    return vec![];
+                }
+                if op == "copy" {
+                    vec![json!({"op":"copy","text":paths.join("\n")})]
+                } else if paths[0] == "/" {
+                    vec![toast("请选择要下载的文件或文件夹")]
+                } else {
+                    vec![json!({"op":"download","path":paths[0],"paths":paths})]
+                }
+            }
+            _ => vec![],
+        }
+    }
+
+    pub(super) fn start_preview(&mut self, path: String, mode: &'static str) -> Vec<Value> {
+        if self.disconnected {
+            return vec![toast("连接已断开")];
+        }
+        self.token = self.token.wrapping_add(1);
+        self.error.clear();
+        let mut p = Preview::new(path, self.token, mode);
+        let mut out = p.request(true);
+        out.push(scroll(PREVIEW, 0.));
+        self.dialog = Some(Dialog::Preview(p));
+        out
+    }
+
+    pub(super) fn handle(&mut self, msg: Msg) -> Vec<Value> {
+        match msg {
+            Msg::Go => {
+                let address = self.address.clone();
+                return self.navigate(if address.is_empty() { "." } else { &address }, None);
+            }
+            Msg::Address(address) => self.address = address,
+            Msg::Navigate(path) => return self.navigate(&path, None),
+            Msg::History(direction) => {
+                let index = self.pos.saturating_add_signed(direction as isize);
+                if let Some(path) = self.history.get(index).cloned() {
+                    return self.navigate(&path, Some(index));
+                }
+            }
+            Msg::Filter(_) | Msg::Sort(_) => {
+                if let Msg::Filter(s) = msg {
+                    self.filter = s;
+                } else if let Msg::Sort(key) = msg {
+                    self.desc = if key == self.sort {
+                        !self.desc
+                    } else {
+                        matches!(key, 1 | 3)
+                    };
+                    self.sort = key;
+                }
+                self.change_order();
+                self.offset = 0.;
+                self.dismiss();
+                return vec![scroll(LIST, 0.)];
+            }
+            Msg::Scroll(y, h) => {
+                self.offset = y;
+                self.height = h;
+            }
+            Msg::TreeScroll(y) => self.tree_offset = y,
+            Msg::Toggle(path) => {
+                self.tree_index.take();
+                if !self.expanded.remove(&path) {
+                    self.expanded.insert(path);
+                }
+            }
+            Msg::Press(item) => {
+                self.context = None;
+                self.rename = None;
+                self.hover = None;
+                self.press = Some(item);
+            }
+            Msg::Release(item) => return self.release(item),
+            Msg::AbortDrag => self.press = None,
+            Msg::Hover(target) => self.hover = target,
+            Msg::Mouse(p) => self.pointer = p,
+            Msg::BlankContext => {
+                self.dismiss();
+                self.context = Some(Target::folder(self.path.clone()));
+                self.blank_context = true;
+            }
+            Msg::Context(item) => {
+                if !item.tree && !self.selected.contains(basename(&item.path)) {
+                    self.select(basename(&item.path), false, false)
+                }
+                self.dismiss();
+                self.context = Some(item);
+            }
+            Msg::Reset => {
+                self.selected.clear();
+                self.anchor.clear();
+                self.current.clear();
+                self.dismiss();
+            }
+            Msg::Create(op) => {
+                self.dismiss();
+                return self.start_name(op, Target::folder(self.path.clone()));
+            }
+            Msg::Action(op) => return self.action(op),
+            Msg::EditName(value) => {
+                if let Some((_, name)) = &mut self.rename {
+                    *name = value;
+                } else if let Some(Dialog::Name { name, .. }) = &mut self.dialog {
+                    *name = value;
+                }
+            }
+            Msg::ApplyName => return self.submit_name(),
+            Msg::ConfirmMove => {
+                if !self.moving()
+                    && !self.disconnected
+                    && let Some(Dialog::Move(work)) = &self.dialog
+                {
+                    let path = work.paths[work.done].clone();
+                    self.pending = Some(("move", path.clone()));
+                    return vec![json!({"op":"move","path":path,"target":work.target})];
+                }
+            }
+            Msg::Mode(value) => {
+                if let Some(Dialog::Mode(perms)) = &mut self.dialog
+                    && value.len() <= 4
+                {
+                    perms.mode = value;
+                }
+            }
+            Msg::ModeBit(bit) => {
+                if let Some(Dialog::Mode(perms)) = &mut self.dialog
+                    && let Some(prev) = perms.parsed()
+                {
+                    perms.mode = format!("{:03o}", prev ^ bit);
+                }
+            }
+            Msg::ApplyMode => {
+                if !self.moving()
+                    && !self.disconnected
+                    && let Some(Dialog::Mode(perms)) = &self.dialog
+                    && let Some(cmd) = perms.request()
+                {
+                    self.pending = Some(("chmod", perms.path.clone()));
+                    return vec![cmd];
+                }
+            }
+            Msg::Edit(action) => {
+                if let Some(Dialog::Editor(ed)) = &mut self.dialog {
+                    if action.is_edit() {
+                        if ed.pending || ed.blocked {
+                            return vec![];
+                        }
+                        if let text_editor::Action::Edit(text_editor::Edit::Paste(content)) =
+                            &action
+                            && !Editor::fits(content, ed.content.line_count())
+                        {
+                            return vec![toast("粘贴内容过大")];
+                        }
+                        ed.changed = true;
+                        ed.discard = false;
+                        self.error.clear();
+                    }
+                    ed.content.perform(action);
+                }
+            }
+            Msg::Save => {
+                if let Some(Dialog::Editor(ed)) = &mut self.dialog
+                    && !self.disconnected
+                {
+                    self.error.clear();
+                    return ed.request();
+                }
+            }
+            Msg::CopyDraft => {
+                let draft = match &self.dialog {
+                    Some(Dialog::Editor(ed)) => ed.content.text(),
+                    Some(Dialog::Preview(p)) => p
+                        .rows
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => return vec![],
+                };
+                return vec![json!({"op":"copy","text":draft})];
+            }
+            Msg::Discard => {
+                if matches!(&self.dialog,Some(Dialog::Editor(ed)) if ed.discard) {
+                    self.dialog = None;
+                    self.error.clear();
+                }
+            }
+            Msg::Preview(mode) => {
+                if let Some(Dialog::Preview(p)) = &self.dialog {
+                    return self.start_preview(p.path.clone(), mode);
+                }
+            }
+            Msg::More => {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog {
+                    if p.mode == "live" {
+                        p.paused = !p.paused;
+                    }
+                    return p.request(false);
+                }
+            }
+            Msg::Follow => {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog {
+                    p.follow = true;
+                    return vec![scroll(PREVIEW, p.rows.len() as f32 * 21.)];
+                }
+            }
+            Msg::PreviewScroll(y, rest) => {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog {
+                    let old = p.offset;
+                    p.offset = y;
+                    p.follow = rest <= 1.;
+                    if (p.mode == "tail" && y <= 1. && y < old)
+                        || (p.mode == "head" && rest <= 1. && y > old)
+                    {
+                        return p.request(false);
+                    }
+                }
+            }
+            Msg::Cancel => self.dismiss(),
+        }
+        vec![]
+    }
+
+    pub(super) fn handle_key(&mut self, key: keyboard::Event) -> Vec<Value> {
+        if let keyboard::Event::ModifiersChanged(m) = key {
+            self.modifiers = m;
+            return vec![];
+        }
+        let keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+            ..
+        } = key
+        else {
+            return vec![];
+        };
+        self.modifiers = modifiers;
+        if key == Key::Named(Named::Escape) {
+            if self.dialog.is_some()
+                || self.rename.is_some()
+                || self.context.is_some()
+                || self.press.is_some()
+            {
+                self.dismiss();
+            } else {
+                return self.handle(Msg::Reset);
+            }
+            return vec![];
+        }
+        if let Some(d) = &self.dialog {
+            if let Dialog::Editor(_) = d
+                && modifiers.command()
+                && matches!(key.as_ref(), Key::Character("s"))
+            {
+                return self.handle(Msg::Save);
+            }
+            if let Dialog::Preview(p) = d
+                && matches!(
+                    (p.mode, key.as_ref()),
+                    ("tail", Key::Named(Named::PageUp | Named::ArrowUp))
+                        | ("head", Key::Named(Named::PageDown | Named::ArrowDown))
+                )
+            {
+                return self.handle(Msg::More);
+            }
+            return vec![];
+        }
+        if self.rename.is_some() {
+            return vec![];
+        }
+        match key.as_ref() {
+            Key::Named(Named::F5) if !self.path.is_empty() => {
+                self.navigate(&self.path.clone(), None)
+            }
+            Key::Character("d") if modifiers.alt() => vec![focus(ADDRESS)],
+            Key::Character("a") if modifiers.command() => {
+                self.selected = self
+                    .order
+                    .iter()
+                    .map(|&i| self.list[i].name.clone())
+                    .collect();
+                self.current = self
+                    .order
+                    .first()
+                    .map(|&i| self.list[i].name.clone())
+                    .unwrap_or_default();
+                self.anchor = self.current.clone();
+                vec![]
+            }
+            Key::Character("c") if modifiers.command() && !self.selected.is_empty() => {
+                self.action("copy")
+            }
+            Key::Named(Named::F2) if self.selected.len() == 1 => self.action("rename"),
+            Key::Named(Named::Enter) if !repeat && self.selected.len() == 1 => self.action("open"),
+            Key::Named(Named::Backspace) if !repeat && self.path != "/" => {
+                self.navigate(&parent(&self.path).to_owned(), None)
+            }
+            Key::Named(k @ (Named::Home | Named::End | Named::ArrowDown | Named::ArrowUp))
+                if !self.order.is_empty() =>
+            {
+                let n = self.order.len();
+                let index = self
+                    .order
+                    .iter()
+                    .position(|&i| self.list[i].name == self.current);
+                let i = match k {
+                    Named::End => n - 1,
+                    Named::Home => 0,
+                    Named::ArrowUp => index.unwrap_or_default().saturating_sub(1),
+                    _ => index.map_or(0, |i| (i + 1).min(n - 1)),
+                };
+                let name = self.list[self.order[i]].name.clone();
+                self.select(&name, false, modifiers.shift());
+                let top = i as f32 * ROW;
+                let y = if top < self.offset {
+                    top
+                } else {
+                    (top + ROW - self.height.max(ROW)).max(self.offset)
+                };
+                if y != self.offset {
+                    self.offset = y;
+                    vec![scroll(LIST, y)]
+                } else {
+                    vec![]
+                }
+            }
+            _ => vec![],
+        }
+    }
+}

@@ -1613,9 +1613,9 @@ async fn saved_password_requires_opt_in_valid_login_matching_identity_and_host_k
     h.event("ready").await;
     assert!(stored().is_none());
 
-    // Inspect every outgoing WebView message, including events skipped by event().
+    // Inspect every outgoing UI message, including events skipped by event().
     let sent = events.lock().unwrap();
     for secret in [PASSWORD, REJECTED, first.as_str(), second.as_str()] {
-        assert!(!sent.contains(secret), "credential exposed to the WebView");
+        assert!(!sent.contains(secret), "credential exposed to the UI");
     }
 }
