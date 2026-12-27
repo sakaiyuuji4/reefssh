@@ -43,6 +43,8 @@ Both installers let you open ReefSSH when installation finishes. Neither has a v
 5. Click a server to connect in the current **Quick connect** tab. Right-click to edit or remove the profile. The folder button opens **Server list**. Use **+** to open a new tab and keep the current session.
 6. Closing an idle tab disconnects immediately. ReefSSH asks for confirmation if it detects a foreground program or active transfer. Custom shell prompts and limited process visibility can affect detection. Drag a divider to resize a pane.
 
+**Server tabs in the [source build](#build-from-source)** · Right-click a tab and choose **Duplicate tab** to open a separate SSH session on the same server. **Disconnect** keeps the tab and its terminal output. **Connect** becomes available after disconnection. **Close other tabs** keeps the tab you right-clicked. **Close all tabs** returns to Quick connect without quitting ReefSSH.
+
 ### Saved passwords
 
 ReefSSH verifies the host key before using a password saved for the host, port, and username. Right-click a profile and choose **Forget password** to clear it without closing the session. Changing the endpoint, username, authentication method, or trusted host key clears the old password. Renaming a profile keeps it. If the server rejects a saved password, ReefSSH clears it and asks again.

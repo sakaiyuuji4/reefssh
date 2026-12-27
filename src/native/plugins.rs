@@ -139,6 +139,25 @@ impl Plugins {
         self.hosts.remove(&id);
     }
 
+    pub fn disconnected(&mut self, id: u64) {
+        let Some(boards) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        for board in boards.values_mut() {
+            board.sampling = None;
+            board.requested_scope = None;
+            board.preferred_name = None;
+            // The worker may stop without replying. Unlock the form but keep its draft.
+            if board.pending.take().is_some() {
+                board.error = tr(
+                    "连接已断开，插件操作结果未知。请在重连后核对。",
+                    "Disconnected. Reconnect to check whether the plugin action succeeded.",
+                )
+                .into();
+            }
+        }
+    }
+
     pub fn dirty(&self, id: u64) -> bool {
         self.sessions.get(&id).is_some_and(|boards| {
             boards
@@ -713,4 +732,35 @@ impl Board {
         self.rows.extend(retained);
         self.generation = self.generation.wrapping_add(1);
     }
+}
+
+#[test]
+fn disconnect_keeps_the_plugin_draft_and_allows_cancel() {
+    let mut plugins = Plugins::default();
+    let key = "extra-unit";
+    plugins.receive(
+        0,
+        &json!({"type":"localPlugin","meta":{"id":"unit","tab":"unit"},
+            "view":{"commands":[{"action":"write","result":"notice","fields":[{"key":"name"}]}]}}),
+    );
+    plugins.update(1, Msg::Enable(key.into()));
+    plugins.tick(1, key);
+    plugins.tick(2, key);
+    let mut reply = json!({"type":"component","tool":"unit","action":"list","ok":true,"items":[]});
+    plugins.receive(1, &reply);
+    let local = |event| Msg::Local(1, key.into(), event);
+    plugins.update(1, local(Event::Run(0, None, 1)));
+    plugins.update(1, local(Event::Field(0, "draft".into())));
+    let request = plugins.update(1, local(Event::Submit));
+    assert_eq!(request[0]["action"], "write");
+    plugins.disconnected(1);
+    reply["action"] = json!("write");
+    plugins.receive(1, &reply);
+    let board = &plugins.sessions[&1][key];
+    assert!(board.pending.is_none() && !board.error.is_empty());
+    assert_eq!(board.editor.as_ref().unwrap().values[0], "draft");
+    assert_eq!(plugins.sessions[&2][key].pending.as_deref(), Some("list"));
+    assert!(plugins.dirty(1));
+    plugins.update(1, local(Event::Cancel));
+    assert!(!plugins.dirty(1));
 }

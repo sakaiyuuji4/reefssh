@@ -232,6 +232,29 @@ fn home_and_server_actions_hit_the_visible_controls() {
     assert!(app.panel.is_none() && app.sessions.is_empty());
     click(&mut app, server, mouse::Button::Left);
     assert_eq!(rx.try_iter().filter(|m| m["op"] == "connect").count(), 1);
+    let first = app.active;
+    let tab = Point::new(398., 22.);
+    click(&mut app, tab, mouse::Button::Right);
+    assert!(matches!(app.panel, Some(Panel::Tab(id)) if id == first));
+    assert_eq!(app.cursor, tab);
+    click(&mut app, Point::new(432., 41.), mouse::Button::Left);
+    assert_eq!(app.pages.len(), 2);
+    let second = app.active;
+    click(&mut app, tab, mouse::Button::Right);
+    assert_eq!(app.active, second);
+    // The disabled Connect button must not dismiss or click through the menu.
+    click(&mut app, Point::new(432., 106.), mouse::Button::Left);
+    assert_eq!(app.pages, [first, second]);
+    assert!(matches!(app.panel, Some(Panel::Tab(id)) if id == first));
+    click(&mut app, Point::new(432., 78.), mouse::Button::Left);
+    assert_eq!(app.active, second);
+    assert!(app.sessions[&first].phase == Phase::Closed);
+    assert!(app.sessions[&second].phase == Phase::Connecting);
+    click(&mut app, tab, mouse::Button::Right);
+    click(&mut app, Point::new(432., 106.), mouse::Button::Left);
+    assert!(!app.sessions.contains_key(&first));
+    assert_eq!(app.pages, [app.active, second]);
+    assert!(app.current().unwrap().phase == Phase::Connecting);
 }
 
 fn layout_frame(app: &mut App, r: &mut iced::Renderer, cache: &mut Cache) {
@@ -275,6 +298,7 @@ fn draw(app: &mut App, r: &mut iced::Renderer, cache: &mut Cache, tag: &str) {
     }
 }
 mod redraw;
+mod tab_actions;
 
 #[test]
 fn native_layout_without_window() {
@@ -347,6 +371,14 @@ fn render_workspace(language: Language) {
             "processes":processes,"top":processes,"processCount":2}}));
     }
     draw(&mut a, &mut r, &mut cache, "workspace");
+    step(&mut a, Msg::Plus);
+    let empty = a.active;
+    step(&mut a, Msg::Tab(id));
+    step(&mut a, Msg::Cursor(Point::new(396., 30.)));
+    step(&mut a, Msg::Panel(Panel::Tab(id)));
+    draw(&mut a, &mut r, &mut cache, "tab-menu");
+    step(&mut a, Msg::HidePanel);
+    step(&mut a, Msg::Close(empty));
     step(&mut a, Msg::Panel(Panel::Transfers));
     draw(&mut a, &mut r, &mut cache, "transfers");
     step(&mut a, Msg::HidePanel);
@@ -363,6 +395,11 @@ fn render_workspace(language: Language) {
         step(&mut a, Msg::Pane(pane.into()));
         draw(&mut a, &mut r, &mut cache, pane);
     }
+    step(&mut a, Msg::TabAction(id, TabAction::Disconnect));
+    assert!(a.current().unwrap().phase == Phase::Closed);
+    step(&mut a, Msg::Panel(Panel::Tab(id)));
+    draw(&mut a, &mut r, &mut cache, "tab-offline");
+    step(&mut a, Msg::HidePanel);
     let mut ui = UserInterface::build(a.view(), a.size, cache, &mut r);
     let mut out = vec![];
     let _ = ui.update(

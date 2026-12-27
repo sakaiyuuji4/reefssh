@@ -1,8 +1,8 @@
 use super::icons::icon;
 use super::*;
 use iced::widget::{
-    button, checkbox, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
-    text_input, tooltip,
+    button, canvas, checkbox, column, container, mouse_area, opaque, pin, row, scrollable, space,
+    stack, text, text_input, tooltip,
 };
 use iced::{Alignment, Border, Color, Element, Fill, Length, Padding, Shadow, Vector, color, font};
 use iced::{Degrees, gradient};
@@ -435,6 +435,41 @@ fn dismiss_area<'a>() -> El<'a> {
         .into()
 }
 
+// Read window coordinates before the scrollable offsets the cursor for tab hit testing.
+struct TabAnchor;
+impl canvas::Program<Msg> for TabAnchor {
+    type State = ();
+
+    fn update(
+        &self,
+        _: &mut (),
+        event: &canvas::Event,
+        bounds: iced::Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Msg>> {
+        if matches!(
+            event,
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+        ) {
+            return cursor
+                .position_over(bounds)
+                .map(|point| canvas::Action::publish(Msg::Cursor(point)));
+        }
+        None
+    }
+
+    fn draw(
+        &self,
+        _: &(),
+        _: &iced::Renderer,
+        _: &Theme,
+        _: iced::Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        vec![]
+    }
+}
+
 impl App {
     pub(super) fn view(&self) -> El<'_> {
         let id = self.active;
@@ -572,12 +607,12 @@ impl App {
                 .padding([9, 14])
                 .max_width(490)
                 .style(|_| bg(INK).border(Border::default().rounded(6)));
-            ui = ui.push(
-                container(badge)
-                    .align_right(Fill)
-                    .align_top(Fill)
-                    .padding(Padding::new(16.).top(54)),
-            );
+            let notice = container(badge).align_right(Fill);
+            ui = ui.push(if matches!(self.panel, Some(Panel::Tab(_))) {
+                notice.align_bottom(Fill).padding(16)
+            } else {
+                notice.align_top(Fill).padding(Padding::new(16.).top(54))
+            });
         }
         ui.into()
     }
@@ -586,6 +621,7 @@ impl App {
         let mut tabs = row![].spacing(1).align_y(Alignment::Center);
         for &id in &self.pages {
             let active = id == self.active;
+            let targeted = self.panel == Some(Panel::Tab(id));
             let mut name = row![].align_y(Alignment::Center).spacing(9);
             if let Some(s) = self.sessions.get(&id) {
                 let dot = match s.phase {
@@ -637,27 +673,32 @@ impl App {
                 bg(if active { BLUE } else { Color::TRANSPARENT })
                     .border(Border::default().rounded(iced::border::top(4)))
             });
-            tabs = tabs.push(
-                container(column![accent, wrap].width(Length::Shrink).height(38)).style(
-                    move |_| container::Style {
-                        border: edge(
-                            if active {
-                                color!(0xcad9e9)
-                            } else {
-                                Color::TRANSPARENT
-                            },
-                            4.,
-                        )
-                        .rounded(iced::border::top(5)),
-                        shadow: if active {
-                            lift(1., 3., 0.06)
+            let tab = container(column![accent, wrap].width(Length::Shrink).height(38)).style(
+                move |_| container::Style {
+                    border: edge(
+                        if active || targeted {
+                            color!(0xcad9e9)
                         } else {
-                            Shadow::default()
+                            Color::TRANSPARENT
                         },
-                        ..bg(if active { WHITE } else { Color::TRANSPARENT })
+                        4.,
+                    )
+                    .rounded(iced::border::top(5)),
+                    shadow: if active {
+                        lift(1., 3., 0.06)
+                    } else {
+                        Shadow::default()
                     },
-                ),
+                    ..bg(if active {
+                        WHITE
+                    } else if targeted {
+                        PALE
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                },
             );
+            tabs = tabs.push(mouse_area(tab).on_right_press(Msg::Panel(Panel::Tab(id))));
             if !active {
                 tabs = tabs.push(divider(23., LINE));
             }
@@ -694,15 +735,16 @@ impl App {
                 false
             ))
             .padding([0, 5]),
-            container(
+            container(stack![
                 scrollable(tabs)
                     .direction(scrollable::Direction::Horizontal(
                         scrollable::Scrollbar::new().width(2).scroller_width(2)
                     ))
                     .width(Fill)
                     .height(39)
-                    .id("tabs")
-            )
+                    .id("tabs"),
+                canvas(TabAnchor).width(Fill).height(Fill)
+            ])
             .width(Fill)
             .padding(Padding::new(0.).top(5)),
             new_button(false),
@@ -1209,7 +1251,74 @@ impl App {
         .into()
     }
 
+    fn tab_menu(&self, id: u64) -> El<'_> {
+        const ROW: f32 = 28.;
+        const PAD: f32 = 5.;
+        const GAP: f32 = 4.;
+        let item = |action, glyph, title: &'static str| {
+            let enabled = self.tab_action_enabled(id, action);
+            let muted = color!(0x9aacbf);
+            let line = row![
+                icon(glyph, 15, if enabled { DIM } else { muted }),
+                text(title).size(13).wrapping(text::Wrapping::None)
+            ]
+            .align_y(Alignment::Center)
+            .spacing(9);
+            button(container(line).center_y(ROW))
+                .width(Fill)
+                .padding([0, 9])
+                .style(move |_, s| panel_style(s, WHITE, if enabled { INK } else { muted }))
+                .on_press_maybe(enabled.then_some(Msg::TabAction(id, action)))
+        };
+        let separator = || container(rule(LINE)).padding([GAP, 8.]);
+        let mut entries = column![];
+        let mut height = 3. * ROW + 2. * PAD;
+        if self.sessions.contains_key(&id) {
+            entries = entries
+                .push(item(
+                    TabAction::Duplicate,
+                    "Copy",
+                    tr("复制标签", "Duplicate tab"),
+                ))
+                .push(separator())
+                .push(item(
+                    TabAction::Disconnect,
+                    "Unplug",
+                    tr("断开", "Disconnect"),
+                ))
+                .push(item(TabAction::Connect, "PlugZap", tr("连接", "Connect")))
+                .push(separator());
+            height += 3. * ROW + 2. * (1. + 2. * GAP);
+        }
+        entries = entries
+            .push(item(TabAction::Close, "X", tr("关闭", "Close")))
+            .push(item(
+                TabAction::CloseOthers,
+                "PanelLeft",
+                tr("关闭其他", "Close other tabs"),
+            ))
+            .push(item(
+                TabAction::CloseAll,
+                "Layers",
+                tr("关闭全部", "Close all tabs"),
+            ));
+        let width = if english() { 176. } else { 144. };
+        let menu = container(entries).width(width).padding(PAD).style(card);
+        let x = self
+            .cursor
+            .x
+            .clamp(4., (self.size.width - width - 4.).max(4.));
+        let y = self
+            .cursor
+            .y
+            .clamp(4., (self.size.height - height - 4.).max(4.));
+        pin(opaque(menu)).x(x).y(y).into()
+    }
+
     fn panel_view(&self, panel: Panel) -> Option<El<'_>> {
+        if let Panel::Tab(id) = panel {
+            return Some(self.tab_menu(id));
+        }
         let id = self.active;
         let left = if self.left_visible() {
             self.side_width() + 12.
@@ -1712,10 +1821,12 @@ impl App {
                 .into(),
             ),
             Prompt::Disconnect(target, reason) => {
-                let action = if matches!(target, Close::All) {
-                    tr("退出", "Quit")
-                } else {
-                    tr("断开", "Disconnect")
+                let action = match target {
+                    Close::Tab(_) => tr("关闭标签", "Close tab"),
+                    Close::Disconnect(_) => tr("断开", "Disconnect"),
+                    Close::Others(_) => tr("关闭其他标签", "Close other tabs"),
+                    Close::All => tr("关闭全部标签", "Close all tabs"),
+                    Close::Quit => tr("退出", "Quit"),
                 };
                 (
                     tr("确认操作", "Confirm"),

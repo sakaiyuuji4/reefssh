@@ -3,6 +3,7 @@ mod files;
 mod icons;
 mod monitor;
 mod plugins;
+mod tabs;
 mod terminal;
 #[cfg(test)]
 mod tests;
@@ -27,6 +28,7 @@ use std::{
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
+use tabs::{Close, TabAction};
 use tokio::runtime::Handle;
 use zeroize::Zeroizing;
 
@@ -227,15 +229,11 @@ struct Settings {
 enum Panel {
     Servers,
     Profile(usize),
+    Tab(u64),
     Transfers,
     History,
     Plugins,
     Search,
-}
-#[derive(Clone, Copy)]
-enum Close {
-    Tab(u64),
-    All,
 }
 enum Prompt {
     Login,
@@ -291,6 +289,8 @@ enum Msg {
     Quit,
     Close(u64),
     Tab(u64),
+    Cursor(iced::Point),
+    TabAction(u64, TabAction),
     Plus,
     Panel(Panel),
     HidePanel,
@@ -347,6 +347,7 @@ struct App {
     plugins: plugins::Plugins,
     empty: monitor::Monitor,
     panel: Option<Panel>,
+    cursor: iced::Point,
     filter: String,
     prompt: Option<Prompt>,
     prompts: VecDeque<Prompt>,
@@ -391,6 +392,7 @@ impl App {
             plugins: Default::default(),
             empty: Default::default(),
             panel: None,
+            cursor: iced::Point::ORIGIN,
             filter: String::new(),
             prompt: None,
             prompts: Default::default(),
@@ -431,7 +433,8 @@ impl App {
         if self.toast.is_some()
             || self.checking.is_some()
             || self.current().is_some_and(|s| {
-                self.bottom_visible()
+                s.phase == Phase::Ready
+                    && self.bottom_visible()
                     && !s.monitor.overlay_open()
                     && (s.pane.starts_with("extra-") || s.pane == "files" && s.files.following())
             })
@@ -502,18 +505,32 @@ impl App {
         }
     }
     fn blank(&mut self) {
+        self.checking = None;
         let id = self.next();
         self.pages.push(id);
         self.activate(id);
         self.tasks.push(operation::snap_to_end("tabs"));
     }
     fn open(&mut self, p: Profile, secret: String, quick: bool, remember: bool) {
+        let replace = self.current().is_none().then_some(self.active);
+        self.open_session(p, secret, quick, remember, replace)
+    }
+    fn open_session(
+        &mut self,
+        p: Profile,
+        secret: String,
+        quick: bool,
+        remember: bool,
+        replace: Option<u64>,
+    ) {
         self.checking = None;
         let id = self.next();
-        if self.current().is_none() {
-            if let Some(index) = self.pages.iter().position(|t| *t == self.active) {
-                self.pages[index] = id;
-            }
+        if let Some(old) = replace {
+            let Some(index) = self.pages.iter().position(|t| *t == old) else {
+                return;
+            };
+            self.remove_session(old);
+            self.pages[index] = id;
         } else {
             self.pages.push(id)
         }
@@ -531,12 +548,20 @@ impl App {
         cmd["password"] = Value::String(secret);
         self.send(id, cmd);
     }
-    fn close_tab(&mut self, id: u64) {
-        if self.sessions.remove(&id).is_some() {
+    fn remove_session(&mut self, id: u64) {
+        if let Some(s) = self.sessions.remove(&id) {
             self.plugins.close(id);
-            self.send(id, json!({"op":"close"}));
+            if s.phase != Phase::Closed {
+                self.send(id, json!({"op":"close"}));
+            }
         }
         self.prompts.retain(|p| p.session() != Some(id));
+        if self.panel == Some(Panel::Tab(id)) {
+            self.panel = None;
+        }
+    }
+    fn close_tab(&mut self, id: u64) {
+        self.remove_session(id);
         if let Some(i) = self.pages.iter().position(|p| *p == id) {
             self.pages.remove(i);
             if self.pages.is_empty() {
@@ -554,7 +579,7 @@ impl App {
         let probe = self.next();
         let mut pending = vec![];
         for (&id, s) in &self.sessions {
-            if matches!(target,Close::Tab(t) if id!=t) {
+            if !target.includes(id) {
                 continue;
             }
             if s.phase == Phase::Ready && !s.term.alternate() && s.term.busy() {
@@ -577,7 +602,7 @@ impl App {
         self.checking = None;
         let mut reasons = vec![];
         for (&id, s) in &self.sessions {
-            if matches!(target,Close::Tab(t) if t!=id) {
+            if !target.includes(id) {
                 continue;
             }
             if s.files.dirty() {
@@ -624,7 +649,25 @@ impl App {
     fn finish_close(&mut self, target: Close) {
         match target {
             Close::Tab(t) => self.close_tab(t),
-            Close::All => {
+            Close::Disconnect(id) => {
+                self.receive(json!({"type":"closed","id":id}));
+            }
+            Close::Others(keep) if !self.pages.contains(&keep) => {}
+            Close::Others(_) | Close::All => {
+                for id in std::mem::take(&mut self.pages) {
+                    if target.includes(id) {
+                        self.remove_session(id);
+                    } else {
+                        self.pages.push(id);
+                    }
+                }
+                if let Some(&keep) = self.pages.first() {
+                    self.activate(keep)
+                } else {
+                    self.blank()
+                }
+            }
+            Close::Quit => {
                 if self.tx.send(json!({"op":"shutdown"})).is_err() {
                     self.ask(Prompt::Flush(
                         tr(
@@ -977,6 +1020,16 @@ impl App {
                     self.panel = None;
                     self.focus_terminal()
                 }
+                "component"
+                    if self
+                        .sessions
+                        .get(&id)
+                        .is_some_and(|s| s.phase == Phase::Closed) =>
+                {
+                    let response = json!({"type":"component","tool":cmd["tool"],"action":cmd["action"],
+                        "ok":false,"items":[],"text":Phase::Closed.label()});
+                    self.plugins.receive(id, &response);
+                }
                 "input" | "resize"
                     if self
                         .sessions
@@ -1027,6 +1080,11 @@ impl App {
                 self.login.key_path = val(&m, "path")
             }
             "notice" => self.notify(val(&m, "text")),
+            "component"
+                if self
+                    .sessions
+                    .get(&id)
+                    .is_none_or(|s| s.phase == Phase::Closed) => {}
             "pluginDirectory" | "localPlugin" | "component" => {
                 out.extend(self.plugins.receive(id, &m))
             }
@@ -1059,7 +1117,11 @@ impl App {
                     out.extend(s.monitor.receive(&m));
                 }
             }
-            _ if !self.sessions.contains_key(&id) => {}
+            // A dropped connection may still have events queued on the UI thread.
+            _ if self
+                .sessions
+                .get(&id)
+                .is_none_or(|s| s.phase == Phase::Closed) => {}
             "hostKey" => self.ask(Prompt::Trust(id, m)),
             "needSecret" => self.ask(Prompt::Password(
                 id,
@@ -1121,6 +1183,7 @@ impl App {
                     }
                     "closed" => {
                         s.phase = Phase::Closed;
+                        self.plugins.disconnected(id);
                         s.error = val(&m, "text")
                             .chars()
                             .filter(|c| !c.is_control())
@@ -1129,6 +1192,7 @@ impl App {
                         s.monitor.compact();
                         out.extend(s.transfers.receive(&m));
                         out.extend(s.files.receive(&m));
+                        self.send(id, json!({"op":"close"}));
                         self.prompts.retain(|p| p.session() != Some(id));
                         if self.prompt.as_ref().and_then(Prompt::session) == Some(id) {
                             self.prompt = None;
@@ -1394,37 +1458,20 @@ impl App {
                     self.cancel()
                 }
                 if self.prompt.is_none() {
-                    self.request_close(Close::All)
+                    self.request_close(Close::Quit)
                 }
             }
             Msg::Close(id) => self.request_close(Close::Tab(id)),
             Msg::Tab(id) => self.activate(id),
+            Msg::Cursor(point) => self.cursor = point,
+            Msg::TabAction(id, action) => self.tab_action(id, action),
             Msg::Plus => self.blank(),
             Msg::Quick(i) => {
                 if let Some(p) = self.profiles.get(i).cloned() {
                     self.open(p, String::new(), true, false)
                 }
             }
-            Msg::Reconnect => {
-                if let Some(s) = self.current() {
-                    if s.files.dirty()
-                        || s.monitor.dirty()
-                        || s.commands.dirty()
-                        || self.plugins.dirty(sid)
-                    {
-                        self.notify(tr(
-                            "请先处理未保存的修改",
-                            "Save or discard your changes first",
-                        ));
-                    } else {
-                        let p = s.profile.clone();
-                        self.sessions.remove(&sid);
-                        self.plugins.close(sid);
-                        self.send(sid, json!({"op":"close"}));
-                        self.open(p, String::new(), true, false);
-                    }
-                }
-            }
+            Msg::Reconnect => self.tab_action(sid, TabAction::Connect),
             Msg::New => {
                 self.login = Login {
                     port: "22".into(),

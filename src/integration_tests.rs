@@ -9,10 +9,7 @@ use std::{
     fs,
     path::PathBuf,
     process::Stdio,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -25,7 +22,6 @@ use tokio::{
 
 const WAIT: Duration = Duration::from_secs(15);
 const PASSWORD: &str = "local-test-42";
-static RUN: AtomicU64 = AtomicU64::new(0);
 
 // Each test creates its own directory and Node server. Never load a real
 // connection store or the user's SSH keys, even if the test runs in parallel.
@@ -81,10 +77,11 @@ impl Harness {
 
     async fn with_observer(observe: impl Fn(&Value) + Send + Sync + 'static) -> Self {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        // Windows can reuse a PID while a previous run's files are still locked.
         let name = format!(
             "ssh-test-{}-{}",
             std::process::id(),
-            RUN.fetch_add(1, Ordering::Relaxed)
+            getrandom::u64().unwrap()
         );
         let dir = root.join(".build").join(&name);
         fs::create_dir(&dir).expect("prepare the Node fixture as described in tests/README.md");
@@ -300,6 +297,32 @@ async fn first_contact_and_host_key_change() {
         db["hosts"][format!("[127.0.0.1]:{}", h.server.port)],
         h.server.fingerprint
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn duplicate_ssh_tabs_can_disconnect_and_reconnect_independently() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    h.shell("echo original", "original").await;
+    let original = h.id;
+    let profile = json!({"host":"127.0.0.1","port":h.server.port,"user":"dev","keyPath":""});
+    // Like the tab menu, open a fresh transport without closing the other tab.
+    for fresh in [original + 1, original + 2] {
+        h.id = fresh;
+        h.pending.clear();
+        h.send(json!({"op":"connect","quick":true,"profile":profile,"password":""}));
+        h.event("needSecret").await;
+        h.send(json!({"op":"provideSecret","password":PASSWORD,"rememberPassword":false}));
+        h.event("ready").await;
+        h.shell("echo duplicate", "duplicate").await;
+        h.send(json!({"op":"close"}));
+        h.id = original;
+        h.pending.clear();
+        h.shell("echo still-here", "still-here").await;
+    }
+    h.send(json!({"op":"close"}));
 }
 
 #[tokio::test]
