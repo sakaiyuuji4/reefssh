@@ -75,13 +75,17 @@ Enable SFTP on the server to use **Files**. **User / Group** shows numeric UIDs 
 | Action | How it works |
 | --- | --- |
 | Browse | Dimmed folders in the tree have not yet been read. Click to load one. Only folders with known subfolders have an arrow. Double-click a folder in the list to open it, or enter an absolute path with Alt+D on Windows or Option+D on macOS. |
-| Preview | Right-click a UTF-8 file and choose **Preview**. **From start** and **From end** load ten lines at a time, up to the file size when you opened the mode. **Live** starts with the last 20 lines and checks for changes about once a second. Pause or close the preview to stop polling. |
+| Preview | Right-click a UTF-8 file and choose **Preview**. Scroll past the bottom in **From start** or past the top in **From end** to load ten more lines from the opening snapshot. **Live** follows the last 20 lines, then polls about once a second until paused or closed. The viewer hides terminal color codes and blocks detected binary files. |
+| Edit visible lines | In a static preview, click **Edit visible lines**, then **Save visible lines**. Only the displayed lines are editable. Logs containing terminal controls are read-only in this mode. |
+| Edit full file | Click **Edit full file** to open a temporary UTF-8 copy (up to 256 MiB) in Notepad or TextEdit. Saving that copy updates the server until you choose **Stop sync** or close the preview. A remote conflict stops sync and keeps your draft. |
 | Move | Drag between the tree and list, or within either pane. Verify the destination and click **Move**. A conflict stops the batch without undoing earlier moves. Cross-filesystem moves may be refused. |
 | Manage | Right-click to create files or folders, copy paths, refresh, rename or edit permissions. In the list, press F2 or click a selected name again after a pause. Permission changes apply only to the selected item and preserve special bits. |
 | Edit | Double-click a UTF-8 file up to 2 MiB to open it in memory. Click **Save to server**, or press Ctrl+S on Windows or ⌘S on macOS. |
 | Resolve conflicts | ReefSSH checks for conflicts before saving and reopens the original path to verify the result. If the path changes or a write goes unacknowledged for 12 seconds, copy your draft, reconnect if needed, and verify the remote file. An interrupted edit can leave partial data. |
 | Download | Select files and folders together with Ctrl on Windows or ⌘ on macOS, or use Shift for a range. Click **Download**. Local name conflicts get numbered suffixes. |
 | Upload | Browse to the destination and click **Upload** for files, or select **Upload folder** from the dropdown. Existing remote files and folders are never silently replaced or merged. |
+
+Small, equal-length edits write just the selected range. Changes in length, segments larger than 32 KiB and full-file sync require a writable remote folder. ReefSSH builds and verifies a replacement there. A replacement can break hard links or lose extended permissions. On SFTP servers without atomic replacement, the old file is renamed to a backup first. Check for a backup if the connection drops during the swap.
 
 The default download folder is `ReefSSH` under the system Downloads directory. Under **Settings → Download folder**, click **Choose folder** or **Reset**. New transfers use the change immediately. The folder icon next to **Download** opens the local directory. On macOS, choose a file system that supports hard links, such as APFS.
 
@@ -112,7 +116,7 @@ ReefSSH includes the terminal, monitoring, file browser, and commands. The five 
 
 The native client uses **plugin API 2**. Each plugin folder contains a `plugin.json` manifest with `"api": 2`, a `view.json` interface definition, and a `remote.py` script. When upgrading from v0.3.0, replace plugins that use JavaScript views.
 
-**Portable setup.** Place the five folders from plugin revision `4d23dc7` inside `plugins` next to `ReefSSH.exe` or alongside `ReefSSH.app` on macOS. On startup, ReefSSH checks the complete set against its expected SHA-256 digest. Connect to a server with **Low load** off, click **+** in the lower pane and select **Add** next to a plugin. Only opening its tab starts a server request.
+**Portable setup.** Place the five folders from plugin revision `2a6b9ea` inside `plugins` next to `ReefSSH.exe` or alongside `ReefSSH.app` on macOS. On startup, ReefSSH checks the complete set against its expected SHA-256 digest. Connect to a server with **Low load** off, click **+** in the lower pane and select **Add** next to a plugin. Only opening its tab starts a server request.
 
 **Custom setup.** A manually selected folder takes precedence. Use this option for other versions, edited files or a subset of plugins. **Disconnect** also disables automatic discovery on subsequent launches.
 
@@ -125,9 +129,9 @@ The native client uses **plugin API 2**. Each plugin folder contains a `plugin.j
 
 | Plugin | Use |
 | --- | --- |
-| PM2 | List and control existing projects, check paths, restarts, memory, and CPU. Requires `pm2`, `node`, and a running PM2 daemon. |
+| PM2 | Manage projects, check CPU and memory, and follow the output or error log using **Live**. Right-click a row to open the first available log. Requires readable log files, `pm2`, `node` and a running PM2 daemon. |
 | Docker | Inspect and control containers. Right-click a container to read its logs. The default is the last 200 lines. Log output is capped at 256 KiB and may contain secrets. Requires Docker CLI access. |
-| Nginx | Switch between `/etc/nginx/nginx.conf` and supported `include` files. New sites require a directory enabled in the `http` context. |
+| Nginx | Browse the main configuration and supported `include` files. Detection covers standard installations, BaoTa, OpenResty and common custom prefixes. Nonstandard or ambiguous instances are read-only. New sites require a directory enabled in the `http` context. |
 | Caddy | Switch between `/etc/caddy/Caddyfile` and supported `import` files. Review any proposed addition to the main file. |
 | firewalld | Inspect zones, services, and runtime TCP/UDP rules. Start monitoring to see inbound and outbound traffic, available process names, and PIDs per local port. Requires `firewall-cmd` and `ss`. |
 

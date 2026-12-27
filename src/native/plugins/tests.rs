@@ -25,6 +25,38 @@ fn board(p: &Plugins) -> &Board {
 }
 
 #[test]
+fn log_buttons_and_copy_use_current_row_and_unabridged_data() {
+    let mut p = plugin(
+        json!({"columns":[{"key":"id","title":"ID","format":"shortId","width":120}],
+        "liveLogs":[{"key":"out","title":"Output"},{"key":"err","title":"Error"}]}),
+    );
+    let id = "fb67".repeat(16);
+    reply(
+        &mut p,
+        "list",
+        json!([{"id":id,"out":"/logs/app out.log","err":"/logs/err.log"},
+        {"out":"/dev/null","err":"../test"}]),
+    );
+    assert_eq!(event(&mut p, Event::CopyId(0, 1))[0]["text"], id);
+    assert_eq!(
+        event(&mut p, Event::Log(0, 0, 1))[0],
+        json!({"op":"previewLog","path":"/logs/app out.log"})
+    );
+    assert_eq!(
+        event(&mut p, Event::Log(0, 1, 1))[0]["path"],
+        "/logs/err.log"
+    );
+    for e in [
+        Event::CopyId(0, 0),
+        Event::Log(0, 0, 0),
+        Event::Log(1, 0, 1),
+        Event::Log(1, 1, 1),
+    ] {
+        assert!(event(&mut p, e).is_empty());
+    }
+}
+
+#[test]
 fn sampling_is_manual_single_flight_and_retains_metadata_until_hidden() {
     let mut p = plugin(
         json!({"rows":"points","sampleKey":"key","preserve":["class","single"],"retain":"single",

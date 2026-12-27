@@ -47,6 +47,7 @@ pub struct View {
     pub selector: String,
     pub choices: String,
     pub summary: Vec<Column>,
+    pub live_logs: Vec<Column>,
     pub columns: Vec<Column>,
     pub filters: Vec<Filter>,
     pub reader: String,
@@ -124,6 +125,7 @@ fn validate_view(view: &View, meta: &Manifest) -> Result<()> {
             && view.commands.len() <= 32
             && view.filters.len() <= 20
             && view.summary.len() <= 8
+            && view.live_logs.len() <= 2
             && view.columns.len() <= 32
             && (!view.columns.is_empty() || !view.reader.is_empty())
             && view.columns.iter().all(|c| (36..=650).contains(&c.width))
@@ -131,6 +133,7 @@ fn validate_view(view: &View, meta: &Manifest) -> Result<()> {
                 .columns
                 .iter()
                 .chain(&view.summary)
+                .chain(&view.live_logs)
                 .all(|c| property(&c.key) && !c.title.is_empty())
             && (view.selector.is_empty() || (argument(&view.selector) && !view.choices.is_empty())),
         tr("插件视图格式无效", "Invalid plugin view format")
@@ -185,9 +188,9 @@ struct Catalog {
 #[derive(Clone, Default)]
 pub struct Registry(Arc<Mutex<Catalog>>);
 
-// Digest of the external API 2 collection at 4d23dc7. No plugin code is
+// Digest of the external API 2 collection at 2a6b9ea. No plugin code is
 // embedded. Unknown or edited collections still need explicit approval.
-const COMPANION_SHA256: &str = "9fba54fcbcce8f7db2cb41ffc1b1ec722d479d68612195fdbf5390491efe489d";
+const COMPANION_SHA256: &str = "abb59cac9e187904fa46b0bd4f13806718ace1264c6a25edfe21e97d443f0810";
 
 fn companion_directory(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;

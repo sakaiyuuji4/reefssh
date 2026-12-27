@@ -297,6 +297,50 @@ fn draw(app: &mut App, r: &mut iced::Renderer, cache: &mut Cache, tag: &str) {
         drop(rgba);
     }
 }
+#[test]
+fn binary_log_stays_closed_and_shows_a_notice_without_retrying() {
+    let (mut app, rx) = client();
+    let id = connect(&mut app);
+    let path = "/srv/services/archive.zst";
+    let request = app
+        .sessions
+        .get_mut(&id)
+        .unwrap()
+        .files
+        .preview_log(path.into());
+    let message = "二进制文件无法预览";
+    app.receive(
+        json!({"id":id,"type":"fileError","op":"preview","path":path,
+        "token":request[0]["token"],"binary":true,"text":message}),
+    );
+    assert!(!app.sessions[&id].files.overlay_open());
+    assert_eq!(app.toast.as_ref().unwrap().0, message);
+    step(&mut app, Msg::Tick);
+    assert!(!rx.try_iter().any(|cmd| cmd["op"] == "preview"));
+    app.size = Size::new(1440., 908.);
+    let mut renderer = iced::Renderer::new(ui_font(), iced::Pixels(14.));
+    draw(&mut app, &mut renderer, &mut Cache::new(), "binary-notice");
+}
+#[test]
+fn preview_layout_without_window() {
+    let (mut app, _rx) = client();
+    let id = connect(&mut app);
+    app.size = Size::new(1440., 908.);
+    let mut renderer = iced::Renderer::new(ui_font(), iced::Pixels(14.));
+    let mut cache = Cache::new();
+    let path = "/srv/services/config.yaml";
+    let f = &mut app.sessions.get_mut(&id).unwrap().files;
+    f.preview_log(path.into());
+    let request = f.update(files::Msg::Preview("head"));
+    let token = &request[0]["token"];
+    assert!(f.checking_preview() && f.overlay().is_none());
+    let content = "services:\n  gateway:\n    image: nginx:alpine\n    ports:\n      - 8080:80\n    restart: unless-stopped\n  redis:\n    image: redis:7\n    volumes:\n      - cache:/data\n";
+    app.receive(json!({"type":"preview","token":token,"mode":"head","id":id,"path":path,"offset":0,"editable":true,"text":content,"more":true}));
+    draw(&mut app, &mut renderer, &mut cache, "preview-read");
+    step(&mut app, Msg::Files(id, files::Msg::EditSegment));
+    draw(&mut app, &mut renderer, &mut cache, "preview-edit");
+}
+mod plugin_table;
 mod redraw;
 mod tab_actions;
 

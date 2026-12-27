@@ -42,6 +42,7 @@ struct Board {
     descending: bool,
     page: usize,
     selected: usize,
+    summary: Option<usize>,
     editor: Option<Editor>,
     generation: u64,
 }
@@ -77,6 +78,9 @@ pub enum Event {
     Page(usize),
     Select(usize),
     Copy,
+    CopyId(usize, u64),
+    Log(usize, usize, u64),
+    Summary(usize),
     Run(usize, Option<usize>, u64),
     Field(usize, String),
     Submit,
@@ -116,6 +120,19 @@ fn matches(f: &Filter, row: &Value) -> bool {
 fn available(c: &Command, row: &Value) -> bool {
     c.when.as_ref().is_none_or(|test| matches(test, row))
         && c.bind.values().all(|k| !row[k].is_null())
+}
+
+fn log_path<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
+    row[key].as_str().filter(|s| {
+        s.starts_with('/')
+            && s.len() <= 16_384
+            && !s.chars().any(char::is_control)
+            && !s
+                .split('/')
+                .skip(1)
+                .any(|part| matches!(part, "" | "." | ".."))
+            && !matches!(s.split('/').nth(1), Some("proc" | "dev" | "sys"))
+    })
 }
 
 fn open(pane: &str) -> Value {
@@ -410,6 +427,23 @@ impl Board {
                 }
             }
             Event::Stop => self.sampling = None,
+            Event::Summary(i) if i < v.summary.len() => {
+                self.summary = (self.summary != Some(i)).then_some(i);
+            }
+            Event::Log(index, source, generation)
+                if generation == self.generation
+                    && idle
+                    && self.error.is_empty()
+                    && self.editor.is_none() =>
+            {
+                let path = log_path(self.rows.get(index)?, &v.live_logs.get(source)?.key)?;
+                return Some(json!({"op":"previewLog","path":path}));
+            }
+            Event::CopyId(index, generation) if generation == self.generation => {
+                let col = v.columns.iter().find(|c| c.format == "shortId")?;
+                let id = self.rows.get(index)?[&col.key].as_str()?;
+                return Some(json!({"op":"copy","text":id}));
+            }
             Event::Copy => {
                 let text = if let Some(editor) = &self.editor {
                     editor.output.as_ref()?

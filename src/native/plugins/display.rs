@@ -11,6 +11,8 @@ use iced::{Alignment, Element, Fill, color};
 use serde_json::Value;
 use std::cmp::Ordering;
 
+mod grid;
+
 pub(super) const TEXT_PAGE: usize = 120;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -227,6 +229,9 @@ impl Plugins {
 impl Board {
     fn overview<'a>(&'a self, p: &'a Panel) -> Element<'a, Event> {
         let v = &p.view;
+        if v.reader.is_empty() {
+            return self.table(p);
+        }
         let idle = self.pending.is_none() && self.sampling.is_none();
         let mut tools = row![
             text(format!("{} · {}", p.name, p.title))
@@ -249,38 +254,6 @@ impl Board {
                         Some(scalar(&self.header[&v.selector])),
                         Event::Scope,
                     )
-                    .text_size(13)
-                    .padding(4),
-                );
-            }
-        }
-        if v.reader.is_empty() {
-            tools = tools.push(
-                text_input(tr("搜索", "Search"), &self.query)
-                    .on_input(Event::Query)
-                    .width(138)
-                    .size(13)
-                    .padding(5),
-            );
-            if !v.filters.is_empty() {
-                let mut labels = vec![FilterChoice::All];
-                labels.extend(
-                    v.filters
-                        .iter()
-                        .map(|f| FilterChoice::Plugin(f.title.clone())),
-                );
-                let selected = if self.filter.is_empty() {
-                    FilterChoice::All
-                } else {
-                    FilterChoice::Plugin(self.filter.clone())
-                };
-                tools = tools.push(
-                    pick_list(labels, Some(selected), |item| {
-                        Event::Filter(match item {
-                            FilterChoice::All => String::new(),
-                            FilterChoice::Plugin(value) => value,
-                        })
-                    })
                     .text_size(13)
                     .padding(4),
                 );
@@ -316,25 +289,7 @@ impl Board {
         } else if !self.notice.is_empty() {
             form = form.push(text(&self.notice).size(13).color(color!(0x00866f)));
         }
-        if !v.summary.is_empty() {
-            let summary = v
-                .summary
-                .iter()
-                .map(|col| {
-                    format!(
-                        "{}   {}",
-                        col.title,
-                        format_cell(col, &self.header[&col.key])
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("      ");
-            form = form.push(
-                scrollable(text(summary).size(12).color(color!(0x5d7287)))
-                    .direction(scrollable::Direction::Horizontal(Default::default())),
-            );
-        }
-        if !v.reader.is_empty() {
+        {
             let mut files = column![].spacing(4);
             for (index, item) in self.rows.iter().enumerate() {
                 let name = scalar(&item["name"]);
@@ -378,8 +333,6 @@ impl Board {
                     .height(Fill),
                 );
             }
-        } else {
-            form = form.push(self.table(p));
         }
         form.width(Fill).height(Fill).padding([6, 10]).into()
     }
@@ -425,92 +378,17 @@ impl Board {
         }
         let pages = ids.len().div_ceil(PAGE).max(1);
         let page = self.page.min(pages - 1);
-        let enabled = self.error.is_empty() && self.pending.is_none() && self.sampling.is_none();
-        let mut heading = row![].spacing(4).align_y(Alignment::Center);
-        for col in &v.columns {
-            let suffix = if self.sort != col.key {
-                ""
-            } else if self.descending {
-                " ↓"
-            } else {
-                " ↑"
-            };
-            heading = heading.push(
-                button(text(format!("{}{suffix}", col.title)).size(13))
-                    .style(button::text)
-                    .padding([5, 3])
-                    .width(f32::from(col.width))
-                    .on_press(Event::Sort(col.key.clone())),
-            );
-        }
-        heading = heading.push(text(tr("操作", "Actions")).size(13).width(207));
-        let mut table = column![
-            container(heading)
-                .padding([2, 4])
-                .style(|_| container::background(color!(0xeef5fd)))
-        ]
-        .spacing(1);
-        for (order, &index) in ids.iter().skip(page * PAGE).take(PAGE).enumerate() {
-            let item = &self.rows[index];
-            let mut fields = row![].spacing(4).align_y(Alignment::Center);
-            for col in &v.columns {
-                let val = format_cell(col, &item[&col.key]);
-                fields = fields.push(
-                    container(text(val).size(13))
-                        .padding([3, 3])
-                        .width(f32::from(col.width)),
-                );
-            }
-            let mut actions = row![].spacing(2).align_y(Alignment::Center);
-            let mut context = None;
-            for (i, c) in v
-                .commands
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.row && available(c, item))
-            {
-                let event = Event::Run(i, Some(index), self.generation);
-                if c.right_click && enabled {
-                    context = Some(event.clone());
-                }
-                actions = actions.push(line(&c.title, event, enabled));
-            }
-            fields = fields.push(actions.width(207));
-            let bg = if order % 2 == 0 {
-                color!(0xffffff)
-            } else {
-                color!(0xf6f9fc)
-            };
-            let block = container(fields)
-                .padding([3, 4])
-                .style(move |_| container::background(bg));
-            table = if let Some(event) = context {
-                table.push(mouse_area(block).on_right_press(event))
-            } else {
-                table.push(block)
-            };
-        }
-        if ids.is_empty() && self.pending.is_none() {
-            table = table.push(text(tr("暂无记录", "No records")).size(13));
-        }
-        let mut result = column![
-            scrollable(table)
-                .style(rails)
-                .direction(both())
-                .height(Fill)
-                .width(Fill)
-        ];
+        let count = ids.len();
+        let mut result = column![iced::widget::responsive(move |size| {
+            self.grid(p, &ids, page, size.width)
+        })];
         if pages > 1 {
             result = result.push(
                 row![
                     text(if english() {
-                        format!(
-                            "{} {}",
-                            ids.len(),
-                            if ids.len() == 1 { "item" } else { "items" }
-                        )
+                        format!("{} {}", count, if count == 1 { "item" } else { "items" })
                     } else {
-                        format!("共 {} 项", ids.len())
+                        format!("共 {count} 项")
                     })
                     .size(12),
                     space().width(Fill),
@@ -548,7 +426,11 @@ impl Board {
                 .collect::<Vec<_>>()
                 .join("   ·   ");
             if !labels.is_empty() {
-                form = form.push(text(labels).size(13));
+                form = form.push(
+                    container(text(labels).size(13).wrapping(text::Wrapping::Glyph))
+                        .width(Fill)
+                        .clip(true),
+                );
             }
         }
         if !self.error.is_empty() {
