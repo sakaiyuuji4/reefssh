@@ -1,0 +1,54 @@
+{
+  "reader": "content",
+  "blockIcons": {
+    "events": "Activity",
+    "stream": "ArrowRightLeft",
+    "http": "Network",
+    "mail": "ArrowRightLeft",
+    "server": "Server",
+    "location": "FolderOpen",
+    "upstream": "Layers",
+    "types": "Files",
+    "map": "List",
+    "limit_except": "ShieldCheck",
+    "if": "SlidersHorizontal"
+  },
+  "commands": [
+    {
+      "action": "validate",
+      "title": "校验",
+      "result": "notice"
+    },
+    {
+      "action": "reload",
+      "title": "重载",
+      "result": "notice",
+      "confirm": "应用磁盘上的全部 Nginx 配置，可能影响其他站点。"
+    },
+    {
+      "action": "create",
+      "title": "＋ 新增反向代理",
+      "result": "refresh",
+      "preview": "preview",
+      "fields": [
+        {
+          "key": "domain",
+          "title": "域名",
+          "hint": "app.example.com"
+        },
+        {
+          "key": "port",
+          "title": "监听端口",
+          "number": true,
+          "default": "80"
+        },
+        {
+          "key": "upstream",
+          "title": "上游地址",
+          "hint": "127.0.0.1:3000"
+        }
+      ],
+      "confirm": "仅创建 HTTP 配置并校验，需另行重载生效。"
+    }
+  ]
+}

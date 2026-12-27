@@ -1,0 +1,16 @@
+{
+  "api": 2,
+  "id": "caddy",
+  "tab": "caddy",
+  "name": "Caddy",
+  "icon": "ArrowRightLeft",
+  "title": "反向代理",
+  "description": "切换 Caddyfile 和 import 文件，预览和添加 HTTP 反向代理",
+  "actions": [
+    "list",
+    "preview",
+    "create",
+    "validate",
+    "reload"
+  ]
+}

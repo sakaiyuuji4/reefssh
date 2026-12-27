@@ -1,0 +1,182 @@
+{
+  "rows": "ports",
+  "selector": "zone",
+  "choices": "zones",
+  "sampleKey": "key",
+  "preserve": [
+    "rule",
+    "port",
+    "protocol",
+    "single"
+  ],
+  "retain": "single",
+  "summary": [
+    {
+      "key": "rules",
+      "title": "临时放行"
+    },
+    {
+      "key": "services",
+      "title": "服务"
+    },
+    {
+      "key": "note",
+      "title": "采样"
+    }
+  ],
+  "columns": [
+    {
+      "key": "port",
+      "title": "端口",
+      "format": "integer",
+      "width": 67
+    },
+    {
+      "key": "protocol",
+      "title": "协议",
+      "width": 60
+    },
+    {
+      "key": "rule",
+      "title": "区域规则",
+      "format": "rule",
+      "width": 102,
+      "values": {
+        "single": "显式开放",
+        "range": "范围开放",
+        "none": "无端口规则",
+        "protected": "SSH 保护"
+      }
+    },
+    {
+      "key": "listening",
+      "title": "状态",
+      "format": "status",
+      "width": 80,
+      "values": {
+        "true": "监听中",
+        "false": "未监听"
+      }
+    },
+    {
+      "key": "process",
+      "title": "进程 / PID",
+      "format": "process",
+      "width": 264
+    },
+    {
+      "key": "rx",
+      "title": "流入速率",
+      "width": 114,
+      "format": "rate"
+    },
+    {
+      "key": "tx",
+      "title": "流出速率",
+      "width": 114,
+      "format": "rate"
+    }
+  ],
+  "filters": [
+    {
+      "title": "监听中",
+      "key": "listening",
+      "values": [
+        "true"
+      ]
+    },
+    {
+      "title": "单端口规则",
+      "key": "rule",
+      "values": [
+        "single"
+      ]
+    },
+    {
+      "title": "有流量",
+      "positive": [
+        "rx",
+        "tx"
+      ]
+    },
+    {
+      "title": "TCP",
+      "key": "protocol",
+      "values": [
+        "tcp"
+      ]
+    },
+    {
+      "title": "UDP",
+      "key": "protocol",
+      "values": [
+        "udp"
+      ]
+    }
+  ],
+  "commands": [
+    {
+      "action": "monitor",
+      "title": "监控流量",
+      "result": "sample"
+    },
+    {
+      "action": "open",
+      "title": "＋ 开放端口",
+      "result": "table",
+      "confirm": "临时开放可能让外部访问此端口，服务重载或重启后失效。",
+      "fields": [
+        {
+          "key": "port",
+          "title": "端口",
+          "number": true,
+          "protect": true,
+          "hint": "1 – 65535"
+        },
+        {
+          "key": "protocol",
+          "title": "协议",
+          "choices": [
+            "tcp",
+            "udp"
+          ],
+          "default": "tcp"
+        }
+      ]
+    },
+    {
+      "action": "open",
+      "title": "开放",
+      "result": "table",
+      "confirm": "临时开放可能让外部访问此端口，服务重载或重启后失效。",
+      "row": true,
+      "when": {
+        "key": "rule",
+        "values": [
+          "none"
+        ]
+      },
+      "bind": {
+        "port": "port",
+        "protocol": "protocol"
+      }
+    },
+    {
+      "action": "close",
+      "title": "移除",
+      "result": "table",
+      "row": true,
+      "when": {
+        "key": "rule",
+        "values": [
+          "single"
+        ]
+      },
+      "bind": {
+        "port": "port",
+        "protocol": "protocol"
+      },
+      "confirm": "移除本次运行的单端口规则，可能中断访问。其他服务或范围规则不变。"
+    }
+  ]
+}

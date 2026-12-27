@@ -1,0 +1,15 @@
+{
+  "api": 2,
+  "id": "firewalld",
+  "tab": "firewalld",
+  "name": "firewalld",
+  "icon": "ShieldCheck",
+  "title": "防火墙",
+  "description": "管理临时端口规则，按需监控端口收发速率、进程和 PID",
+  "actions": [
+    "list",
+    "monitor",
+    "open",
+    "close"
+  ]
+}

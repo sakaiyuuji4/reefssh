@@ -1,0 +1,170 @@
+{
+  "columns": [
+    {
+      "key": "name",
+      "title": "容器",
+      "format": "primary",
+      "width": 151
+    },
+    {
+      "key": "state",
+      "title": "状态",
+      "format": "status",
+      "width": 92,
+      "values": {
+        "online": "运行中",
+        "running": "运行中",
+        "paused": "已暂停",
+        "stopped": "已停止",
+        "exited": "已退出",
+        "created": "已创建",
+        "restarting": "重启中",
+        "launching": "启动中",
+        "stopping": "停止中",
+        "waiting restart": "等待重启",
+        "errored": "异常",
+        "dead": "异常",
+        "removing": "移除中"
+      }
+    },
+    {
+      "key": "image",
+      "title": "镜像",
+      "format": "image",
+      "width": 195
+    },
+    {
+      "key": "ports",
+      "title": "端口映射",
+      "format": "ports",
+      "width": 184
+    },
+    {
+      "key": "detail",
+      "title": "详情",
+      "format": "secondary",
+      "width": 154
+    },
+    {
+      "key": "id",
+      "title": "容器 ID",
+      "format": "shortId",
+      "width": 128
+    }
+  ],
+  "filters": [
+    {
+      "title": "运行中",
+      "key": "state",
+      "values": [
+        "running"
+      ]
+    },
+    {
+      "title": "未运行",
+      "key": "state",
+      "values": [
+        "running"
+      ],
+      "inverse": true
+    }
+  ],
+  "commands": [
+    {
+      "action": "start",
+      "title": "启动",
+      "row": true,
+      "when": {
+        "key": "state",
+        "values": [
+          "exited",
+          "created",
+          "stopped"
+        ]
+      },
+      "bind": {
+        "target": "id",
+        "name": "name"
+      },
+      "confirm": "确认启动该容器？",
+      "result": "table"
+    },
+    {
+      "action": "stop",
+      "title": "停止",
+      "row": true,
+      "when": {
+        "key": "state",
+        "values": [
+          "running",
+          "restarting"
+        ]
+      },
+      "bind": {
+        "target": "id",
+        "name": "name"
+      },
+      "confirm": "停止会中断正在处理的请求。",
+      "result": "table"
+    },
+    {
+      "action": "restart",
+      "title": "重启",
+      "row": true,
+      "when": {
+        "key": "state",
+        "values": [
+          "running"
+        ]
+      },
+      "bind": {
+        "target": "id",
+        "name": "name"
+      },
+      "confirm": "重启会短暂中断服务。",
+      "result": "table"
+    },
+    {
+      "action": "logs",
+      "title": "查看日志",
+      "row": true,
+      "rightClick": true,
+      "bind": {
+        "target": "id",
+        "name": "name"
+      },
+      "fields": [
+        {
+          "key": "lines",
+          "title": "行数",
+          "choices": [
+            "50",
+            "100",
+            "200",
+            "500",
+            "1000"
+          ],
+          "number": true,
+          "default": "200"
+        }
+      ],
+      "result": "stream"
+    },
+    {
+      "title": "终端",
+      "action": "terminal",
+      "result": "terminal",
+      "row": true,
+      "when": {
+        "key": "state",
+        "values": [
+          "running"
+        ]
+      },
+      "bind": {
+        "target": "id",
+        "name": "name"
+      }
+    }
+  ]
+}

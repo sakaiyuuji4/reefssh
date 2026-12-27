@@ -1,0 +1,155 @@
+{
+  "liveLogs": [
+    { "title": "输出日志", "key": "outLog" },
+    { "title": "错误日志", "key": "errLog" }
+  ],
+  "columns": [
+    {
+      "key": "id",
+      "title": "ID",
+      "width": 51,
+      "format": "integer"
+    },
+    {
+      "key": "name",
+      "title": "项目",
+      "format": "primary",
+      "width": 125
+    },
+    {
+      "key": "state",
+      "title": "状态",
+      "format": "status",
+      "width": 92,
+      "values": {
+        "online": "运行中",
+        "running": "运行中",
+        "paused": "已暂停",
+        "stopped": "已停止",
+        "exited": "已退出",
+        "created": "已创建",
+        "restarting": "重启中",
+        "launching": "启动中",
+        "stopping": "停止中",
+        "waiting restart": "等待重启",
+        "errored": "异常",
+        "dead": "异常",
+        "removing": "移除中"
+      }
+    },
+    {
+      "key": "pid",
+      "title": "PID",
+      "width": 76
+    },
+    {
+      "key": "cpu",
+      "title": "CPU",
+      "width": 75,
+      "format": "percent"
+    },
+    {
+      "key": "rss",
+      "title": "内存",
+      "width": 95,
+      "format": "bytes"
+    },
+    {
+      "key": "restarts",
+      "title": "重启",
+      "width": 62
+    },
+    {
+      "key": "uptime",
+      "title": "运行时长",
+      "width": 112,
+      "format": "time"
+    },
+    {
+      "key": "detail",
+      "title": "模式",
+      "width": 94,
+      "values": {
+        "cluster_mode": "集群模式",
+        "fork_mode": "独立进程"
+      }
+    },
+    {
+      "key": "image",
+      "title": "脚本路径",
+      "width": 260
+    }
+  ],
+  "filters": [
+    {
+      "title": "运行中",
+      "key": "state",
+      "values": [
+        "online"
+      ]
+    },
+    {
+      "title": "未运行",
+      "key": "state",
+      "values": [
+        "online"
+      ],
+      "inverse": true
+    }
+  ],
+  "commands": [
+    {
+      "action": "start",
+      "title": "启动",
+      "row": true,
+      "when": {
+        "key": "state",
+        "values": [
+          "stopped",
+          "errored"
+        ]
+      },
+      "bind": {
+        "target": "id",
+        "name": "name"
+      },
+      "confirm": "确认启动该项目？",
+      "result": "table"
+    },
+    {
+      "action": "stop",
+      "title": "停止",
+      "row": true,
+      "when": {
+        "key": "state",
+        "values": [
+          "online",
+          "restarting"
+        ]
+      },
+      "bind": {
+        "target": "id",
+        "name": "name"
+      },
+      "confirm": "停止会中断正在处理的请求。",
+      "result": "table"
+    },
+    {
+      "action": "restart",
+      "title": "重启",
+      "row": true,
+      "when": {
+        "key": "state",
+        "values": [
+          "online"
+        ]
+      },
+      "bind": {
+        "target": "id",
+        "name": "name"
+      },
+      "confirm": "重启会短暂中断服务。",
+      "result": "table"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "api": 2,
+  "runtime": "sh",
+  "id": "docker",
+  "tab": "docker",
+  "name": "Docker",
+  "icon": "Box",
+  "title": "容器管理器",
+  "description": "查看容器、镜像、端口和状态，打开容器终端，右键查询日志",
+  "actions": [
+    "list",
+    "start",
+    "stop",
+    "restart",
+    "logs",
+    "terminal"
+  ]
+}

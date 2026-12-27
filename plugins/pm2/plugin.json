@@ -1,0 +1,16 @@
+{
+  "api": 2,
+  "id": "pm2",
+  "runtime": "node",
+  "tab": "pm",
+  "name": "PM2",
+  "icon": "Layers",
+  "title": "项目管理器",
+  "description": "查看和管理当前用户的 PM2 项目、资源使用与运行状态",
+  "actions": [
+    "list",
+    "start",
+    "stop",
+    "restart"
+  ]
+}

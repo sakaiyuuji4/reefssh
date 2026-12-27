@@ -1,0 +1,16 @@
+{
+  "api": 2,
+  "id": "nginx",
+  "tab": "nginx",
+  "name": "Nginx",
+  "icon": "Network",
+  "title": "反向代理",
+  "description": "切换主配置与 include 文件，预览和添加 HTTP 反向代理",
+  "actions": [
+    "list",
+    "preview",
+    "create",
+    "validate",
+    "reload"
+  ]
+}
