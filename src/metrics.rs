@@ -445,7 +445,7 @@ impl Sampler {
             .collect();
 
         let mut processes: Vec<Value> = Vec::new();
-        let mut mini = Vec::new();
+        let mut mini: Vec<MiniProcess<'_>> = Vec::new();
         let mut by_identity: HashMap<(u32, u64), usize> = HashMap::new();
         let mut detailed = false;
         let mut complete = false;
@@ -455,6 +455,14 @@ impl Sampler {
                 break;
             }
             if line == "[cmdline]" {
+                // Until rankings runs, mini and processes share the same row order.
+                if !summary && !detailed {
+                    by_identity = mini
+                        .iter()
+                        .enumerate()
+                        .map(|(index, p)| ((p.pid, p.start), index))
+                        .collect();
+                }
                 detailed = true;
                 continue;
             }
@@ -532,7 +540,6 @@ impl Sampler {
             if summary {
                 continue;
             }
-            by_identity.insert((pid, start), processes.len());
             processes.push(json!({
                 "pid":pid, "user":user, "cpu":pct, "rss":rss, "command":command,
                 "start":start,"elapsed":(uptime-start as f64 / hz).max(0.0),
@@ -542,6 +549,7 @@ impl Sampler {
                 "mem":100.0 * rss as f64 / memory as f64, "state":state, "time":ticks as f64 / hz
             }));
         }
+        drop(by_identity);
         if !complete {
             return Err("监控数据不完整".into());
         }
@@ -638,6 +646,24 @@ a disk 2000 1000 950 52% /mnt/a  b
         assert_eq!(proc["cmdline"], "/bin/中文 --token *** --port 443");
         assert!(details["processes"][1]["cmdline"].is_null());
         assert!(sampler.sample(&extended).unwrap()["processes"][0]["cmdline"].is_null());
+    }
+
+    #[test]
+    fn command_lines_match_out_of_order_and_are_ignored_for_summaries() {
+        let raw = RAW.replace(
+            "[end]",
+            "[cmdline]\n321 10 /bin/sh\n123 500 my-worker\n[end]",
+        );
+        let mut sampler = Sampler::default();
+        let details = sampler.sample(&raw).unwrap();
+        assert_eq!(details["processes"][0]["cmdline"], "my-worker");
+        assert_eq!(details["processes"][1]["cmdline"], "/bin/sh");
+        let summary = sampler.summary(&raw).unwrap();
+        assert_eq!(summary["detailed"], false);
+        assert_eq!(summary["processCount"], 2);
+        for row in summary["processes"].as_array().unwrap() {
+            assert!(row.get("cmdline").is_none());
+        }
     }
 
     #[test]

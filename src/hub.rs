@@ -249,6 +249,7 @@ impl Hub {
             "options" => {
                 let o = &cmd["options"];
                 let font = o["font"].as_u64().unwrap_or(15).clamp(11, 26);
+                let scrollback = o["scrollback"].as_u64().unwrap_or(3000).clamp(100, 10000);
                 let interval = o["interval"].as_u64().unwrap_or(2).clamp(1, 30);
                 let keep = o["keep"] == true;
                 let low_load = o["lowLoad"] == true;
@@ -257,7 +258,10 @@ impl Hub {
                 storage.change(|db| {
                     let download_limit = o["downloadLimit"].as_u64().unwrap_or(0).min(1048576);
                     let retries = o["retries"].as_u64().unwrap_or(3).min(6);
-                    db.options = json!({"font":font,"interval":interval,"keep":keep,"blink":blink,"downloadLimit":download_limit,"retries":retries,"lowLoad":low_load});
+                    db.options = json!({
+                        "font":font,"scrollback":scrollback,"interval":interval,"keep":keep,
+                        "blink":blink,"downloadLimit":download_limit,"retries":retries,"lowLoad":low_load
+                    });
                     if let Some(components) = o["components"].as_array() {
                         db.options["components"] = json!(
                             components
@@ -741,6 +745,26 @@ mod tests {
         assert_eq!(restarted(update("　 ")), success(""));
         drop(restarted);
         assert_eq!(scratch.client()(init)["notes"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn terminal_scrollback_defaults_and_bounds_survive_reload() {
+        let scratch = Scratch::new("scrollback");
+        let mut hub = Hub::new(
+            Arc::new(Mutex::new(Store::load(scratch.0.clone()).unwrap())),
+            Arc::new(|v| assert_ne!(v["type"], "notice", "{v}")),
+            Handle::current(),
+        );
+        for (options, expected) in [
+            (json!({}), 3000),
+            (json!({"scrollback":0}), 100),
+            (json!({"scrollback":7000}), 7000),
+            (json!({"scrollback":10001}), 10000),
+        ] {
+            hub.handle(&json!({"op":"options","options":options}).to_string());
+            let saved: Value = serde_json::from_slice(&fs::read(&scratch.0).unwrap()).unwrap();
+            assert_eq!(saved["options"]["scrollback"], expected);
+        }
     }
 
     #[tokio::test]

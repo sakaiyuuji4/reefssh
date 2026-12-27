@@ -551,6 +551,7 @@ async function testTransfers() {
   await click('#uploadMore');
   assert.match(await text('#popover'), /上传文件夹/);
   await page.keyboard.press('Escape');
+  assert(await page.evaluate(() => !$('popover').onclick && !$('popover').childElementCount));
   await entry('Projects').click();
   assert(await page.isEnabled('#download'));
   await entry('note.txt').click({ modifiers: ['Shift'] });
@@ -733,10 +734,12 @@ async function main() {
   await checkSize('settings dialog');
   await shot('settings');
   assert.equal(await page.isChecked('#blink'), false);
+  assert.equal(await page.inputValue('#scrollback'), '3000');
   await click('#cancel');
   await click('#showBottom');
   await click('#showMonitor');
   assert(await page.locator('#bottom').isHidden());
+  assert(await page.evaluate(() => !$('listing').onscroll && !$('listing').childElementCount));
   assert(await page.locator('#monitor').isHidden());
   await checkSize('panel collapse');
   await click('#showMonitor');

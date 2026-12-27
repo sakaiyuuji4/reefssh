@@ -33,7 +33,7 @@ use tao::{
     window::{Icon, WindowBuilder},
 };
 #[cfg(windows)]
-use wry::WebViewBuilderExtWindows;
+use wry::{MemoryUsageLevel, WebViewBuilderExtWindows, WebViewExtWindows};
 use wry::{WebContext, WebViewBuilder};
 
 fn document() -> String {
@@ -212,6 +212,8 @@ fn run() -> Result<()> {
         .with_default_context_menus(false)
         .with_additional_browser_args("--disable-features=msWebOOUI,msPdfOOUI,AutofillServerCommunication,PasswordManagerOnboarding --disable-background-networking --disable-sync");
     let webview = builder.build(&window)?;
+    #[cfg(windows)]
+    let mut minimized = false;
     window.set_visible(true);
     let mut runtime = Some(runtime);
     let finish = move || match owner.borrow().flush_history() {
@@ -229,6 +231,23 @@ fn run() -> Result<()> {
     event_loop.run(move |evt, _, flow| {
         *flow = ControlFlow::Wait;
         match evt {
+            #[cfg(windows)]
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_),
+                ..
+            } => {
+                let now = window.is_minimized();
+                if minimized != now {
+                    minimized = now;
+                    let level = if now {
+                        MemoryUsageLevel::Low
+                    } else {
+                        MemoryUsageLevel::Normal
+                    };
+                    // A best-effort hint on supported WebView2 versions. Keep IPC running.
+                    let _ = webview.set_memory_usage_level(level);
+                }
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..

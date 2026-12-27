@@ -44,6 +44,7 @@ Click **更多** beside the process list to open the task manager. Select a proc
 - Filter by name, PID, user, state, note, or loaded command line. Save a local note of up to 50 characters with Enter or Ctrl+S. The note follows that process across reconnects until the process restarts.
 - Select an interface for a live graph, compare rates and totals across interfaces, or click a disk mount to open it in the file browser.
 - **Low-load mode (低负载)** applies to all sessions. It keeps the terminal and current transfers available, defers new file browser sessions, and replaces regular monitoring with one short load-average check per connection every 30 seconds. Toggle it off to restore the panels.
+- **Terminal scrollback** retains up to 3,000 lines per tab by default. In Settings, change **终端回滚（行）** to 100–10,000 for new connections. Set it to 7,000 for the previous capacity. Existing tabs keep their buffers.
 
 ![Process details and local notes](docs/tasks.png)
 

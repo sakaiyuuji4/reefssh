@@ -45,6 +45,13 @@ function toast(text) {
   else document.body.append(box);
   toastTimer = setTimeout(() => (box.hidden = true), 3400);
 }
+function closePopover() {
+  const box = $('popover');
+  if (box.hidden && !box.onclick) return;
+  box.hidden = true;
+  box.onclick = null;
+  box.replaceChildren();
+}
 function menu(anchor, items) {
   const box = $('popover');
   if (!items.length) return toast('暂无记录');
@@ -64,8 +71,9 @@ function menu(anchor, items) {
   box.onclick = (e) => {
     const b = e.target.closest('button');
     if (!b) return;
-    box.hidden = true;
-    items[b.dataset.at][2]();
+    const run = items[b.dataset.at][2];
+    closePopover();
+    run();
   };
 }
 const sessions = new Map();
@@ -74,7 +82,7 @@ let active,
   profiles = [],
   savedPasswords = new Set(),
   previous = {},
-  options = { font: 15, interval: 2, keep: false, blink: false, downloadLimit: 0, retries: 3, lowLoad: false };
+  options = { font: 15, scrollback: 3000, interval: 2, keep: false, blink: false, downloadLimit: 0, retries: 3, lowLoad: false };
 let downloadPath = '', customDownload = false;
 let modalCancel = null,
   edit = null;
@@ -83,7 +91,8 @@ let terminalPanel = null;
 function openTerminalPanel(id, label, trigger, controls) {
   closeTerminalPanel();
   closeQuickPicker();
-  $('popover').hidden = $('recent').hidden = true;
+  closePopover();
+  $('recent').hidden = true;
   const panel = document.createElement('section');
   panel.id = id;
   panel.className = 'terminalPanel';
@@ -134,7 +143,7 @@ modal.oncancel = (e) => {
 function dialog(title, glyph, html, action, submit, cancel, size = '') {
   closeTerminalPanel();
   closeQuickPicker();
-  $('popover').hidden = true;
+  closePopover();
   if (modal.open) closeDialog();
   modalCancel = cancel;
   modal.className = size;
@@ -263,6 +272,7 @@ function settings() {
     '设置',
     'Settings',
     `<div class="fields"><label>终端字号<input class="entry" type="number" id="font" min="11" max="26" value="${options.font}" required></label>
+   <label title="仅对新连接生效">终端回滚（行）<input class="entry" id="scrollback" type="number" min="100" max="10000" value="${options.scrollback}" required></label>
    <label>监控间隔（秒）<input class="entry" id="interval" type="number" min="1" max="30" value="${options.interval}" required></label></div>
    <label>下载目录<span class="fields"><input class="entry" id="downloadPath" readonly>
     <button type="button" id="chooseDownloads">选择目录</button>
@@ -279,6 +289,7 @@ function settings() {
       options = {
         ...options,
         font: Number($('font').value),
+        scrollback: Number($('scrollback').value),
         interval: Number($('interval').value),
         downloadLimit: Number($('downloadLimit').value),
         retries: Number($('retries').value),
@@ -510,8 +521,13 @@ function displayLowLoad() {
   syncCursorBlink(active);
   setLanding(!active);
 }
-function toggleLowLoad() {
+function releaseSessionView() {
   closeTerminalPanel();
+  closePopover();
+  releaseFileView();
+}
+function toggleLowLoad() {
+  releaseSessionView();
   options.lowLoad = !options.lowLoad;
   bridge('options', { options });
   displayLowLoad();
@@ -541,7 +557,7 @@ function toggleLowLoad() {
   active.term.focus();
 }
 function showStart(page = addPage()) {
-  closeTerminalPanel();
+  releaseSessionView();
   currentPage = page;
   const last = active;
   if (last) last.draft = $('cmd').value;
@@ -555,16 +571,13 @@ function showStart(page = addPage()) {
   }
   setLanding(true);
   $('reconnect')?.remove();
-  $('popover').hidden = $('recent').hidden = $('searchBar').hidden = true;
+  $('recent').hidden = $('searchBar').hidden = true;
   $('cmd').value = $('find').value = '';
-  $('listing').onscroll = null;
-  $('listing').replaceChildren();
   clearProcessList($('results'));
   $('componentDesk').replaceChildren();
   delete $('componentDesk').dataset.session;
   $('commandRows')?.replaceChildren();
   closeColumnMenu();
-  $('tree').replaceChildren();
   $('recentItems').replaceChildren();
   renderTabs();
   renderQuickHosts();
@@ -603,7 +616,7 @@ function create(profile, password = '', quick = false, rememberPassword = false)
     fontFamily: '"Cascadia Mono",Consolas,"Microsoft YaHei UI",monospace',
     lineHeight: 1.22,
     allowTransparency: true,
-    scrollback: 7000,
+    scrollback: options.scrollback,
     cursorBlink: false,
     cursorStyle: 'block',
     cursorInactiveStyle: 'outline',
@@ -751,7 +764,7 @@ function renderTabs() {
 }
 function activate(s) {
   if (!s) return;
-  if (active !== s) closeTerminalPanel();
+  if (active !== s) releaseSessionView();
   currentPage = s.page;
   setLanding(false);
   const last = active;
@@ -815,7 +828,10 @@ function updateStatus(s) {
 function removeSession(id, fallback = true, restoreStart = false) {
   const s = sessions.get(id);
   if (!s) return;
-  if (active === s) closeTerminalPanel();
+  if (active === s) {
+    releaseSessionView();
+    clearTimeout(lightExpiry);
+  }
   send(s, { op: 'close' });
   s.term.dispose();
   s.root.remove();
@@ -830,6 +846,10 @@ function removeSession(id, fallback = true, restoreStart = false) {
 function showPane(pane, unhide = true) {
   if (!active || options.lowLoad) return;
   closeColumnMenu();
+  if (active.pane !== pane) {
+    closePopover();
+    releaseFileView();
+  }
   if (unhide) $('desktop').classList.remove('noBottom');
   const s = active;
   if (s.pane !== pane) s.frozen = null;
@@ -846,7 +866,7 @@ function showPane(pane, unhide = true) {
   syncProcessSampling(s);
   $('query').value = '';
   if (pane === 'files') {
-    if (filesVisible(s)) renderFiles(s, true);
+    if (filesVisible(s)) renderFiles(s);
   } else renderDetails(s, true);
   updateStatus(s);
 }
@@ -877,6 +897,8 @@ function receive(m) {
       profiles = m.profiles || [];
       previous = m.commands || {};
       if (m.options) options = { ...options, ...m.options };
+      options.scrollback = Number.isInteger(options.scrollback)
+        ? Math.max(100, Math.min(10000, options.scrollback)) : 3000;
       options.lowLoad = options.lowLoad === true;
       displayLowLoad();
       initComponents();
@@ -1211,6 +1233,8 @@ function wire() {
   };
   $('hideBottom').onclick = $('showBottom').onclick = () => {
     if (!active) return;
+    closePopover();
+    releaseFileView();
     $('desktop').classList.toggle('noBottom');
     if (filesVisible(active)) renderFiles(active);
     syncProcessSampling(active);
@@ -1218,7 +1242,7 @@ function wire() {
   };
   $('grow').onclick = () => $('desktop').classList.toggle('tall');
   $('full').onclick = () => {
-    closeTerminalPanel();
+    releaseSessionView();
     const d = $('desktop');
     if (d.dataset.full) restoreLayout();
     else {
@@ -1327,7 +1351,7 @@ function wire() {
     if (terminalPanel && !terminalPanel.contains(e.target) &&
         !terminalPanel.controls.some((button) => button.contains(e.target)) &&
         !e.target.closest('#split, #sidebarSizer, #grow, #showMonitor')) closeTerminalPanel();
-    if (!e.target.closest('#popover')) $('popover').hidden = true;
+    if (!e.target.closest('#popover')) closePopover();
     if (!e.target.closest('#recent,#history')) $('recent').hidden = true;
   });
   document.addEventListener(
@@ -1363,7 +1387,7 @@ function wire() {
         return;
       }
       if (!active) {
-        if (e.key === 'Escape') $('popover').hidden = true;
+        if (e.key === 'Escape') closePopover();
         if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'o') {
           e.preventDefault();
           manager();
@@ -1387,7 +1411,7 @@ function wire() {
         action = () => $('copy').click();
       if (e.ctrlKey && terminal && k === 'v') action = () => $('paste').click();
       if (e.key === 'Escape') {
-        if (!$('popover').hidden) action = () => ($('popover').hidden = true);
+        if (!$('popover').hidden) action = closePopover;
         else if (!$('recent').hidden) action = toggleRecent;
         else if (!$('searchBar').hidden) action = () => $('endFind').click();
         else if ($('desktop').dataset.full) action = () => $('full').click();

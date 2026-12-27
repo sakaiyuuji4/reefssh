@@ -26,8 +26,8 @@ function changeSort(sort, key) {
   sort.key = key;
 }
 function grid(el, cols, sort, items, min, values, { reset = false, kind, session }) {
-  const top = reset ? 0 : el.scrollTop,
-    left = reset ? 0 : el.scrollLeft;
+  const top = reset ? 0 : session?.fileViewport?.top ?? el.scrollTop,
+    left = reset ? 0 : session?.fileViewport?.left ?? el.scrollLeft;
   el.style.setProperty('--cols', cols.map((c) => c[2]).join(' '));
   el.style.setProperty('--min', min + 'px');
   const head = '<div class="grid head">' + cols.map((col) => sortButton(col, sort)).join('') + '</div>';
@@ -167,6 +167,20 @@ function cacheTree(s, path, names, complete = true) {
 const filesVisible = (s) =>
   active === s && s.pane === 'files' && !options.lowLoad && !$('desktop').classList.contains('noBottom');
 
+function releaseFileView() {
+  if (!active || !filesVisible(active)) return;
+  const list = $('listing'), tree = $('tree');
+  // The shared grid's scroll handler holds the session and its entire file list.
+  active.fileViewport = {
+    top: list.scrollTop, left: list.scrollLeft,
+    treeTop: tree.scrollTop, treeLeft: tree.scrollLeft,
+  };
+  list.onscroll = null;
+  list.replaceChildren();
+  tree.replaceChildren();
+  $('crumbs').replaceChildren();
+}
+
 function gotFiles(s, m) {
   // The SFTP worker serializes folder requests. Accumulate bounded slices,
   // paint the first page promptly, and sort the complete list only once.
@@ -186,10 +200,11 @@ function gotFiles(s, m) {
   s.fileError = '';
   s.path = m.path;
   s.entries = done ? s.fileBatch.entries : m.entries;
-  s.sortedFiles = null;
+  s.sortedFiles = s.visible = null;
   s.partialFiles = !!m.partial;
   if (done) s.fileBatch = null;
   if (changed) {
+    s.fileViewport = null;
     // Direct path navigation can skip more than the parent prefetch depth.
     for (const ancestor of s.tree.keys()) {
       if (ancestor === '/' || m.path.startsWith(ancestor + '/')) s.expanded.add(ancestor);
@@ -308,7 +323,12 @@ function renderFiles(s, reset = false) {
       .join('');
   $('crumbs').scrollLeft = $('crumbs').scrollWidth;
   renderTree(s);
+  if (s.fileViewport) {
+    $('tree').scrollTop = s.fileViewport.treeTop;
+    $('tree').scrollLeft = s.fileViewport.treeLeft;
+  }
   renderList(s, reset);
+  s.fileViewport = null;
 }
 function renderList(s, reset = false) {
   s.fileSelection ??= new Set();
@@ -545,7 +565,7 @@ function fileContextMenu(e, s, item, treePath = '') {
     event.stopPropagation();
     const action = event.target.closest('[data-create]');
     if (!action) return;
-    box.hidden = true;
+    closePopover();
     run(() => fileDialog(s, action.dataset.create, folder))();
   };
 }
@@ -680,7 +700,7 @@ function initExplorer() {
   list.onkeydown = (e) => {
     if (e.isComposing || e.target !== list) return;
     cancelRename();
-    $('popover').hidden = true;
+    closePopover();
     const s = active;
     const key = e.key.toLowerCase();
     if (key === 'f2' && s.fileSelection.size === 1) {
