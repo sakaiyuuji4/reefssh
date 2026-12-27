@@ -3,7 +3,7 @@
 use crate::i18n::tr;
 use crate::{
     connection::{Emit, Session},
-    files::{self, Job, Queue},
+    files::{self, Job, Queue, QueueDelta},
     stream::{self, Resume},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -34,6 +34,7 @@ const MAX_TASKS: usize = 128;
 const MAX_QUEUE: u64 = 128 * 1024 * 1024;
 const MAX_RECORD: u64 = 1024 * 1024;
 const MAX_RESTORE: u64 = 256 * 1024 * 1024;
+const SNAPSHOT_FOLDERS: usize = 4096;
 
 pub fn directory(root: &Path, account: &str, fingerprint: &str) -> PathBuf {
     let digest = Sha256::digest(format!("{account}\0{fingerprint}"));
@@ -73,6 +74,19 @@ struct Cursor {
     folders: usize,
     remaining: usize,
     skipped: usize,
+    // Only this prefix is committed. A missing length identifies an older
+    // one-piece snapshot which cannot be appended to until after a swap.
+    #[serde(default)]
+    bytes: u64,
+    #[serde(default)]
+    count: usize,
+    #[serde(default)]
+    base_folders: usize,
+}
+
+enum QueueWrite {
+    Snapshot(Queue),
+    Append(QueueDelta),
 }
 
 fn queue_path(path: &Path, alternate: bool) -> PathBuf {
@@ -207,16 +221,18 @@ fn lease(path: &Path) -> Result<Option<File>> {
     }
 }
 
-fn read_record(path: &Path, limit: u64, budget: &mut u64) -> Result<Vec<u8>> {
+fn read_record(path: &Path, limit: u64, budget: &mut u64, committed: u64) -> Result<Vec<u8>> {
     let file = secure_options().read(true).open(path)?;
-    let len = regular(&file)?;
+    let actual = regular(&file)?;
+    let len = if committed == 0 { actual } else { committed };
     ensure!(
-        len <= limit && len <= *budget,
+        actual <= limit && len <= actual && len <= *budget,
         tr("传输记录过大", "Transfer record too large")
     );
     *budget -= len;
     let mut buf = Vec::with_capacity(len as usize);
-    file.take(len + 1).read_to_end(&mut buf)?;
+    file.take(if committed == 0 { len + 1 } else { len })
+        .read_to_end(&mut buf)?;
     ensure!(
         buf.len() as u64 == len,
         tr(
@@ -225,6 +241,73 @@ fn read_record(path: &Path, limit: u64, budget: &mut u64) -> Result<Vec<u8>> {
         )
     );
     Ok(buf)
+}
+
+fn extend_digest(previous: [u8; 32], line: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(previous)
+        .chain_update(b"\n")
+        .chain_update(line)
+        .finalize()
+        .into()
+}
+
+fn append_queue(path: &Path, cursor: &mut Cursor, delta: QueueDelta) -> Result<()> {
+    let line = serde_json::to_vec(&delta)?;
+    let end = cursor.bytes + line.len() as u64 + 1;
+    ensure!(
+        end <= MAX_QUEUE,
+        tr("传输记录过大", "Transfer record too large")
+    );
+    let mut file = secure_options()
+        .write(true)
+        .open(queue_path(path, cursor.alternate))?;
+    let length = regular(&file)?;
+    ensure!(
+        length >= cursor.bytes,
+        tr("传输记录不完整", "Incomplete transfer record")
+    );
+    // Discard only an earlier uncommitted tail. A crash during write or
+    // before manifest publication leaves the previous prefix recoverable.
+    if length != cursor.bytes {
+        file.set_len(cursor.bytes)?;
+    }
+    file.seek(SeekFrom::Start(cursor.bytes))?;
+    file.write_all(b"\n")?;
+    file.write_all(&line)?;
+    file.sync_all()?;
+    cursor.hash = extend_digest(cursor.hash, &line);
+    cursor.bytes = end;
+    cursor.count = delta.count;
+    cursor.folders = delta.folders;
+    cursor.skipped = delta.skipped;
+    cursor.remaining = delta.remaining();
+    Ok(())
+}
+
+fn restore_queue(raw: &[u8], cursor: &Cursor) -> Result<Queue> {
+    // Legacy snapshots may include line breaks; they have no journal.
+    let mut lines = raw.split(|b| cursor.bytes != 0 && *b == b'\n');
+    let first = lines.next().unwrap_or_default();
+    let mut hash = Sha256::digest(first).into();
+    let mut queue: Queue = serde_json::from_slice(first)?;
+    for (idx, line) in lines.enumerate() {
+        ensure!(
+            idx < SNAPSHOT_FOLDERS,
+            tr("传输记录过长", "Transfer journal too long")
+        );
+        hash = extend_digest(hash, line);
+        queue.replay(serde_json::from_slice(line)?)?;
+    }
+    ensure!(
+        hash == cursor.hash && (cursor.bytes == 0 || cursor.count == queue.count),
+        tr(
+            "传输队列损坏或与断点不匹配",
+            "The transfer queue is corrupt or does not match the resume point."
+        )
+    );
+    queue.apply_cursor(cursor.remaining, cursor.skipped, cursor.folders)?;
+    Ok(queue)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], limit: u64) -> Result<()> {
@@ -331,6 +414,10 @@ impl Task {
                 &batch.direction,
                 batch.finished,
                 batch.slots.iter().map(|slot| &slot.job),
+                // <application data>/transfers/<account>/<batch>.json
+                path.ancestors()
+                    .nth(3)
+                    .context(tr("传输路径无效", "Invalid transfer path"))?,
             )?;
         let task = Self {
             _lease: lease,
@@ -360,7 +447,18 @@ impl Task {
             let mut snapshot = None;
             if let Some(q) = &b.queue {
                 if cursor.as_ref().is_none_or(|c| c.folders != q.folders) {
-                    snapshot = Some(q.clone());
+                    let delta = cursor
+                        .as_ref()
+                        .filter(|c| {
+                            c.bytes != 0
+                                && q.pending_len() >= 64
+                                && q.folders.saturating_sub(c.base_folders) < SNAPSHOT_FOLDERS
+                        })
+                        .and_then(|c| q.delta(c.count, MAX_QUEUE.saturating_sub(c.bytes)));
+                    snapshot = Some(match delta {
+                        Some(change) => QueueWrite::Append(change),
+                        None => QueueWrite::Snapshot(q.clone()),
+                    });
                 } else if let Some(c) = cursor.as_mut() {
                     c.remaining = q.pending_len();
                     c.skipped = q.skipped;
@@ -382,7 +480,13 @@ impl Task {
                 snapshot,
             )
         };
-        if let Some(q) = snapshot {
+        if let Some(QueueWrite::Append(change)) = snapshot {
+            let cursor = record
+                .cursor
+                .as_mut()
+                .context(tr("缺少队列快照", "Queue snapshot missing"))?;
+            append_queue(&self.path, cursor, change)?;
+        } else if let Some(QueueWrite::Snapshot(q)) = snapshot {
             // Publish the new queue in the inactive slot first. A crash or
             // failed manifest write still leaves the previous pair intact.
             let alternate = record.cursor.as_ref().is_some_and(|c| !c.alternate);
@@ -394,6 +498,9 @@ impl Task {
                 folders: q.folders,
                 remaining: q.pending_len(),
                 skipped: q.skipped,
+                bytes: bytes.len() as u64,
+                count: q.count,
+                base_folders: q.folders,
             });
         }
         ensure!(
@@ -507,6 +614,9 @@ pub struct Control {
 }
 
 impl Control {
+    pub(crate) async fn wait_for_pause(&self) {
+        self.task.wait_for_pause().await
+    }
     pub async fn checkpoint(&self) -> Result<()> {
         ensure!(!self.task.stop.load(Relaxed), tr("已暂停", "Paused"));
         Ok(())
@@ -592,6 +702,17 @@ async fn run_batch(task: &Arc<Task>, session: &Session) -> Result<()> {
         task.save().await?;
     }
     let sftp = open(session).await?;
+    let upload_dir = {
+        let data = task.data.lock().unwrap();
+        data.0
+            .queue
+            .as_ref()
+            .filter(|_| data.0.direction == "upload")
+            .map(|q| q.destination.clone())
+    };
+    if let Some(dir) = upload_dir {
+        files::require_directory(&sftp, &dir).await?;
+    }
     loop {
         ensure!(!task.stop.load(Relaxed), tr("已暂停", "Paused"));
         let mut pending = {
@@ -693,7 +814,7 @@ fn restore_one(path: &Path, emit: &Emit, budget: &mut u64) -> Result<Option<Arc<
     if !path.exists() {
         return Ok(None);
     }
-    let bytes = read_record(path, MAX_QUEUE, budget)?;
+    let bytes = read_record(path, MAX_QUEUE, budget, 0)?;
     let mut batch: Batch = serde_json::from_slice(&bytes)?;
     if let Some(cursor) = batch.cursor.as_ref() {
         ensure!(
@@ -703,18 +824,13 @@ fn restore_one(path: &Path, emit: &Emit, budget: &mut u64) -> Result<Option<Arc<
                 "Duplicate or oversized transfer record"
             )
         );
-        let raw = read_record(&queue_path(path, cursor.alternate), MAX_QUEUE, budget)?;
-        let digest: [u8; 32] = Sha256::digest(&raw).into();
-        ensure!(
-            digest == cursor.hash,
-            tr(
-                "传输队列损坏或与断点不匹配",
-                "The transfer queue is corrupt or does not match the resume point."
-            )
-        );
-        let mut queue: Queue = serde_json::from_slice(&raw)?;
-        queue.apply_cursor(cursor.remaining, cursor.skipped, cursor.folders)?;
-        batch.queue = Some(queue);
+        let raw = read_record(
+            &queue_path(path, cursor.alternate),
+            MAX_QUEUE,
+            budget,
+            cursor.bytes,
+        )?;
+        batch.queue = Some(restore_queue(&raw, cursor)?);
     }
     Task::load(path.to_owned(), lease, batch, emit.clone()).map(Some)
 }
@@ -762,7 +878,7 @@ fn restore(dir: &Path, emit: &Emit) -> Result<HashMap<String, Arc<Task>>> {
             }
             Ok(None) => {}
             Err(_) => emit(
-                json!({"type":"notice","text":tr("一条传输记录损坏或不可读取，已保留原文件", "A transfer record was unreadable or corrupt. The original file was kept.")}),
+                json!({"type":"notice","text":tr("旧版或异常传输记录未恢复，已保留原文件，请重新选择", "An old or invalid transfer was not restored. The original file was kept. Select the source again.")}),
             ),
         }
     }
@@ -1025,9 +1141,13 @@ mod tests {
         let root = Scratch(path);
         let cmd = json!({"op":"download","downloadDir":root.0.join("downloads"),
             "path":"/a","paths":["/a","/b","/c"]});
-        let task = prepare(cmd, root.0.join("transfers").join("host"), Arc::new(|_| {}))
-            .await?
-            .unwrap();
+        let task = prepare(
+            cmd,
+            root.0.join("settings/transfers/host"),
+            Arc::new(|_| {}),
+        )
+        .await?
+        .unwrap();
         Ok((root, task))
     }
 
@@ -1094,6 +1214,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn large_queue_recovers_only_the_committed_prefix_of_each_journal() -> Result<()> {
+        let (root, previous) = fixture().await?;
+        previous.remove()?;
+        let paths = (0..10_000).map(|i| format!("/sub-{i}")).collect::<Vec<_>>();
+        let cmd = json!({"op":"download","downloadDir":root.0.join("downloads"),
+            "path":"/sub-0", "paths":paths});
+        let task = prepare(
+            cmd,
+            root.0.join("settings/transfers/host"),
+            previous.emit.clone(),
+        )
+        .await?
+        .unwrap();
+        let path = task.path.clone();
+        let emit = task.emit.clone();
+        let first = queue_path(&path, false);
+        let len = fs::metadata(&first)?.len();
+        let advance = |task: &Task| {
+            let mut data = task.data.lock().unwrap();
+            let q = data.0.queue.as_mut().unwrap();
+            // Three folders consumed, each with one completed child.
+            for _ in 0..3 {
+                q.skip_current();
+            }
+            q.skipped -= 3;
+            q.folders += 3;
+            q.count += 3;
+            data.0.finished += 3;
+        };
+        advance(&task);
+        task.save().await?;
+        let durable = fs::metadata(&first)?.len();
+        assert!((len + 1..len + 256).contains(&durable));
+        assert!(!queue_path(&path, true).exists());
+        secure_options()
+            .append(true)
+            .open(&first)?
+            .write_all(b"\n{partial")?;
+        drop(task);
+        let mut budget = MAX_RESTORE;
+        let task = restore_one(&path, &emit, &mut budget)?.unwrap();
+        assert_eq!(
+            task.data
+                .lock()
+                .unwrap()
+                .0
+                .queue
+                .as_ref()
+                .unwrap()
+                .pending_len(),
+            9997
+        );
+        advance(&task);
+        task.save().await?;
+        drop(task);
+        let task = restore_one(&path, &emit, &mut budget)?.unwrap();
+        let data = task.data.lock().unwrap();
+        let q = data.0.queue.as_ref().unwrap();
+        assert_eq!(
+            (q.pending_len(), q.folders, q.count, data.0.finished),
+            (9994, 6, 10_006, 6)
+        );
+        drop(data);
+        drop(task);
+        // A truncated *committed* tail cannot silently replay older jobs.
+        secure_options()
+            .write(true)
+            .open(&first)?
+            .set_len(durable)?;
+        assert!(restore_one(&path, &emit, &mut budget).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn malformed_or_ambiguous_checkpoints_do_not_replay() -> Result<()> {
         let (root, task) = fixture().await?;
         let path = task.path.clone();
@@ -1144,8 +1338,8 @@ mod tests {
             assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
         }
         for path in [
-            root.0.join("transfers"),
-            root.0.join("transfers/host"),
+            root.0.join("settings/transfers"),
+            root.0.join("settings/transfers/host"),
             root.0.join("downloads"),
         ] {
             assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o700);
@@ -1158,6 +1352,7 @@ mod tests {
         let upload = Job::Upload {
             path: dir.join("source.txt"),
             dir: "/data".into(),
+            source: Default::default(),
         };
         download.validate_parent().await?;
         upload.validate_parent().await?;

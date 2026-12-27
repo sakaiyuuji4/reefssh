@@ -146,6 +146,7 @@ fn action(label: &'static str, msg: Msg) -> button::Button<'static, Msg> {
         Msg::Columns(_) => "SlidersHorizontal",
         Msg::Reset => "RotateCw",
         Msg::Manage => "Activity",
+        Msg::Discard => "RotateCw",
         Msg::Close => "Check",
         _ => "List",
     };
@@ -1201,6 +1202,10 @@ impl Monitor {
             editor
         };
         let pending = self.writing.contains_key(&id);
+        let mut editor_row = row![editor].align_y(Alignment::Center).spacing(7);
+        if !pending && self.drafts.contains_key(&id) {
+            editor_row = editor_row.push(action(tr("放弃", "Discard"), Msg::Discard));
+        }
         let copy = button(
             row![icon("Copy", 14, MUTED), text(tr("复制", "Copy")).size(13)]
                 .align_y(Alignment::Center)
@@ -1240,7 +1245,7 @@ impl Monitor {
                     .size(13)
                     .color(DIM)
                     .width(if english() { 92 } else { 44 }),
-                editor,
+                editor_row.width(Fill),
                 text(format!("{} / 50", note.chars().count()))
                     .size(12)
                     .color(DIM),
@@ -1286,10 +1291,25 @@ impl Monitor {
         } else {
             (tr("实时", "Live"), GREEN)
         };
+        let mut identity = row![clip(&self.key, Fill, DIM)]
+            .align_y(Alignment::Center)
+            .spacing(6);
+        if let Some(id) = self.unsaved(self.selected) {
+            identity = identity.push(
+                button(
+                    text(trf!("未保存 · PID {}", "Unsaved · PID {}", id.1))
+                        .size(12)
+                        .color(AMBER),
+                )
+                .padding([4, 7])
+                .style(control)
+                .on_press(Msg::Select(id)),
+            );
+        }
         let top = row![
             icon("Activity", 18, BLUE),
             title(tr("进程管理器", "Process Manager")),
-            clip(&self.key, Fill, DIM),
+            identity.width(Fill),
             dot(tone),
             text(status).size(13).color(tone),
             divider(16.),

@@ -113,10 +113,12 @@ fn edit_selection_keeps_utf8_offsets_crlf_and_hidden_lines_out_of_the_patch() {
     let out = f.update(Msg::Save);
     assert_eq!(
         out[0],
-        json!({"op":"saveSegment","path":"/srv/file.log","token":token,
+        json!({"op":"saveSegment","path":"/srv/file.log","token":token,"progress":true,
         "offset":prefix.len(),"original":middle,"text":format!("新{middle}")})
     );
     assert!(f.saving());
+    f.receive(&json!({"type":"segmentProgress","path":"/srv/file.log","token":token,"phase":"committing"}));
+    assert!(f.update(Msg::CancelSegment).is_empty());
     f.dismiss();
     f.update(Msg::Discard);
     assert!(f.saving());
@@ -410,16 +412,89 @@ fn preview_keeps_only_the_current_cursor_and_stops_following_when_closed() {
 }
 
 #[test]
+fn refresh_retries_initial_failure_and_skipped_names_are_reported() {
+    let mut f = Files::default();
+    f.receive(&json!({"type":"fileError","op":"init","text":"refused"}));
+    assert_eq!(
+        f.update(Msg::Action("refresh"))[0],
+        json!({"op":"list","path":"."})
+    );
+    let effects = f.receive(
+        &json!({"type":"files","path":"/srv","partial":true,"invalidEncoding":true,
+        "entries":[{"name":"a�.log","size":123}]}),
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|m| m["op"] == "toast" && field(m, "text").contains("UTF-8"))
+    );
+    assert_eq!(f.list.len(), 1);
+    assert_eq!(f.list[0].name, "a�.log");
+    assert!(f.listing_error.is_empty());
+}
+
+#[test]
+fn directory_link_completion_releases_log_preview_only_for_the_current_open() {
+    let mut f = files();
+    f.receive(&json!({"type":"files","path":"/srv","entries":[{"name":"link","link":true}]}));
+    f.select("link", false, false);
+    let old = f.update(Msg::Action("open"))[0]["openId"].clone();
+    let current = f.update(Msg::Action("open"))[0]["openId"].clone();
+    assert_ne!(old, current);
+    f.receive(
+        &json!({"type":"fileError","op":"open","openId":old,"path":"/srv/link","text":"stale"}),
+    );
+    f.receive(&json!({"type":"files","openId":old,"path":"/target","entries":[]}));
+    f.receive(&json!({"type":"files","path":"/srv","entries":[]}));
+    f.receive(
+        &json!({"type":"fileBatch","openId":current,"path":"/target","first":true,"entries":[]}),
+    );
+    assert!(f.open_pending.is_some());
+    f.receive(
+        &json!({"type":"files","openId":current,"path":"/target","first":false,"entries":[]}),
+    );
+    assert!(f.open_pending.is_none());
+    assert_eq!(f.path(), "/target");
+    assert_eq!(f.preview_log("/tmp/log".into())[0]["mode"], "live");
+}
+
+#[test]
+fn live_preview_bounds_follow_up_requests_and_jumps_to_the_remote_tail() {
+    let (mut f, token) = open_preview("live", "initial\n", 0, false);
+    assert_eq!(f.tick()[0]["op"], "preview");
+    let page = json!({"type":"preview","path":"/srv/file.log","token":token,"mode":"live","more":true,"text":"more\n"});
+    for i in 0..4 {
+        f.receive(&page);
+        assert_eq!(f.catch_up(&page).len(), usize::from(i < 3));
+        assert!(f.catch_up(&page).is_empty());
+    }
+    assert_eq!(f.tick()[0]["op"], "preview");
+    f.update(Msg::More);
+    f.receive(&page);
+    assert!(f.catch_up(&page).is_empty());
+    assert!(f.tick().is_empty());
+    let jump = f.update(Msg::Follow);
+    assert_eq!(jump[0]["start"], true);
+    assert_eq!(jump[0]["mode"], "live");
+    assert_ne!(jump[0]["token"], token);
+    assert!(jump.iter().any(|v| v["op"] == "toast"));
+    f.receive(&page);
+    assert!(f.catch_up(&page).is_empty());
+    f.receive(&json!({"type":"preview","path":"/srv/file.log","token":jump[0]["token"],"mode":"live","more":false,"text":"latest\n"}));
+    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "latest");
+}
+
+#[test]
 fn refresh_and_stale_replies_cannot_steal_the_next_editor() {
     let mut f = files();
     f.select("file.log", false, false);
-    f.update(Msg::Action("open"));
+    let old = f.update(Msg::Action("open"))[0]["openId"].clone();
     f.select("第二个.txt", false, false);
-    f.update(Msg::Action("open"));
+    let new = f.update(Msg::Action("open"))[0]["openId"].clone();
     f.receive(&json!({"type":"files","path":"/srv","entries":[]}));
-    f.receive(&json!({"type":"editor","path":"/srv/file.log","token":"old","text":"unwanted"}));
+    f.receive(&json!({"type":"editor","path":"/srv/file.log","openId":old,"token":"old","text":"unwanted"}));
     assert!(!f.overlay_open());
-    f.receive(&json!({"type":"editor","path":"/srv/第二个.txt","token":"new","text":"wanted"}));
+    f.receive(&json!({"type":"editor","path":"/srv/第二个.txt","openId":new,"token":"new","text":"wanted"}));
     assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "wanted");
 }
 
@@ -427,9 +502,10 @@ fn refresh_and_stale_replies_cannot_steal_the_next_editor() {
 fn excessive_line_count_uses_paged_preview_without_allocating_an_editor() {
     let mut f = files();
     f.select("file.log", false, false);
-    f.update(Msg::Action("open"));
-    let out =
-        f.receive(&json!({"type":"editor","path":"/srv/file.log","text":"\n".repeat(120_000)}));
+    let id = f.update(Msg::Action("open"))[0]["openId"].clone();
+    let out = f.receive(
+        &json!({"type":"editor","path":"/srv/file.log","openId":id,"text":"\n".repeat(120_000)}),
+    );
     assert_eq!(out[0]["op"], "preview");
     assert_eq!(out[0]["mode"], "head");
     assert!(f.update(Msg::Save).is_empty());
@@ -439,8 +515,8 @@ fn excessive_line_count_uses_paged_preview_without_allocating_an_editor() {
 fn unconfirmed_save_keeps_the_draft_until_explicit_discard() {
     let mut f = files();
     f.select("file.log", false, false);
-    f.update(Msg::Action("open"));
-    f.receive(&json!({"type":"editor","path":"/srv/file.log","token":"rev1","text":"initial"}));
+    let id = f.update(Msg::Action("open"))[0]["openId"].clone();
+    f.receive(&json!({"type":"editor","path":"/srv/file.log","openId":id,"token":"rev1","text":"initial"}));
     f.update(Msg::Edit(text_editor::Action::Edit(
         text_editor::Edit::Insert('新'),
     )));

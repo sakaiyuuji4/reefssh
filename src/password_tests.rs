@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -49,7 +49,9 @@ async fn only_the_verified_profile_can_reuse_a_password_after_restart() {
         .unwrap();
     let record = Credential::snapshot(&db, &p, "original").unwrap();
     let password = Zeroizing::new(format!("restart-{}", getrandom::u64().unwrap()));
+    let older = crate::credentials::PasswordGrant::capture(&db, &p.id());
     record.save(&db, &emit, password.clone()).await.unwrap();
+    assert!(!older.allows(&Credential::snapshot(&db, &p, "original").unwrap()));
     drop(db);
     let db = Arc::new(Mutex::new(Store::load(path).unwrap()));
     assert!(Credential::snapshot(&db, &p, "replacement").is_none());
@@ -99,6 +101,7 @@ enum Observation {
 #[derive(Clone)]
 struct LoginServer {
     current: Arc<AtomicUsize>,
+    requires_factor: Arc<AtomicBool>,
     passwords: Arc<[String; 2]>,
     events: mpsc::UnboundedSender<Observation>,
 }
@@ -119,7 +122,12 @@ impl server::Handler for LoginServer {
         let accepted = user == "tester" && supplied == Some(self.current.load(Ordering::SeqCst));
         // Never include a password in test messages, including failures.
         let _ = self.events.send(Observation::Auth(supplied, accepted));
-        Ok(if accepted {
+        Ok(if accepted && self.requires_factor.load(Ordering::SeqCst) {
+            Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: true,
+            }
+        } else if accepted {
             Auth::Accept
         } else {
             Auth::reject()
@@ -182,8 +190,10 @@ async fn remembered_password_reconnects_recovers_and_can_be_forgotten() {
         private: secrets.to_vec(),
     };
     let current = Arc::new(AtomicUsize::new(0));
+    let requires_factor = Arc::new(AtomicBool::new(false));
     let mut listener_handler = LoginServer {
         current: current.clone(),
+        requires_factor: requires_factor.clone(),
         passwords: secrets.clone(),
         events: tx.clone(),
     };
@@ -263,20 +273,84 @@ async fn remembered_password_reconnects_recovers_and_can_be_forgotten() {
     assert_eq!(events.attempts[3..], [(Some(1), true)]);
     check_disk();
 
+    // Partial success means the password was accepted. Do not erase it or
+    // prompt the user to type the same password again.
+    requires_factor.store(true, Ordering::SeqCst);
+    let before = saved();
+    send(quick(5));
+    let ended = events.expect("closed").await;
+    let reason = ended["text"].as_str().unwrap();
+    assert!(reason.contains("其他认证") || reason.contains("another authentication"));
+    assert!(saved() == before);
+    check_disk();
+    requires_factor.store(false, Ordering::SeqCst);
+
+    // No yield between commands. On this single-thread runtime the worker
+    // cannot start the handshake until the forget command has completed.
+    send(json!({"op":"connect","id":6,"profile":profile,
+        "password":secrets[1],"rememberPassword":true}));
     send(json!({"op":"forgetPassword","profile":profile}));
     assert!(events.expect("savedPasswords").await["savedPasswords"] == json!([]));
+    assert!(saved().is_none());
+    events.expect("notice").await;
+    events.expect("closed").await;
+    assert_eq!(events.attempts[4..], [(Some(1), true), (Some(1), true)]);
     assert!(saved().is_none());
     check_disk();
     send(quick(4));
     events.expect("needSecret").await;
     assert_eq!(
         events.attempts.len(),
-        4,
+        6,
         "sent a password after forgetting it"
     );
     send(json!({"op":"provideSecret","id":4,"password":secrets[1],"rememberPassword":false}));
     events.expect("closed").await;
-    assert_eq!(events.attempts[4..], [(Some(1), true)]);
+    assert_eq!(events.attempts[6..], [(Some(1), true)]);
+    assert!(saved().is_none());
+    check_disk();
+
+    // The same revocation must apply when consent comes from a quick login
+    // prompt, even if there was no password on disk yet.
+    send(quick(7));
+    events.expect("needSecret").await;
+    send(json!({"op":"provideSecret","id":7,"password":secrets[1],"rememberPassword":true}));
+    send(json!({"op":"forgetPassword","profile":profile}));
+    events.expect("savedPasswords").await;
+    events.expect("notice").await;
+    events.expect("closed").await;
+    assert!(saved().is_none());
+    check_disk();
+
+    // Changing the profile twice before auth finishes must revoke the first
+    // grant even though the profile once again accepts password logins.
+    send(json!({"op":"connect","id":8,"profile":profile,
+        "password":secrets[1],"rememberPassword":true}));
+    let mut agent = profile.clone();
+    agent["authMethod"] = json!("agent");
+    send(json!({"op":"editProfile","previous":profile,"profile":agent}));
+    events.expect("profiles").await;
+    send(json!({"op":"profile","profile":profile,"onlyIfMissing":true}));
+    assert_eq!(
+        db.lock().unwrap().data.profiles[0].auth_method,
+        crate::store::AuthMethod::Agent
+    );
+    send(json!({"op":"editProfile","previous":agent,"profile":profile}));
+    events.expect("profiles").await;
+    events.expect("notice").await;
+    events.expect("closed").await;
+    assert!(saved().is_none());
+    check_disk();
+
+    send(json!({"op":"connect","id":9,"profile":profile,
+        "password":secrets[1],"rememberPassword":true}));
+    send(json!({"op":"remove","profile":profile}));
+    send(json!({"op":"profile","profile":profile}));
+    events.expect("profiles").await;
+    events.expect("historyCleared").await;
+    events.expect("profiles").await;
+    events.expect("notice").await;
+    events.expect("closed").await;
     assert!(saved().is_none());
     check_disk();
     task.abort();

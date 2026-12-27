@@ -10,6 +10,10 @@ use iced::{
 
 const LINE: f32 = 21.;
 const MAX_LOG: usize = 2 * 1024 * 1024;
+// A poll and up to three follow-up pages. The server caps each response at
+// 256 KiB, so a burst advances by at most 1 MiB before yielding to the timer.
+const LIVE_BURST_PAGES: u8 = 4;
+const LIVE_BURST_TIME: Duration = Duration::from_millis(300);
 
 pub(super) enum Dialog {
     Name {
@@ -100,6 +104,7 @@ pub(super) struct Editor {
     pub changed: bool,
     pub discard: bool,
     pub blocked: bool,
+    pub phase: &'static str,
     segment: Option<Segment>,
 }
 
@@ -123,6 +128,7 @@ impl Editor {
             changed: false,
             discard: false,
             blocked: false,
+            phase: "",
             segment: None,
         }
     }
@@ -141,8 +147,9 @@ impl Editor {
         self.pending = true;
         self.discard = false;
         if let Some(segment) = &self.segment {
+            self.phase = "upload";
             return vec![
-                json!({"op":"saveSegment","token":segment.token,"path":self.path,
+                json!({"op":"saveSegment","token":segment.token,"path":self.path,"progress":true,
                 "offset":segment.offset,"original":segment.original,"text":content}),
             ];
         }
@@ -181,6 +188,7 @@ pub(super) struct Preview {
     partial: bool,
     trimmed: bool,
     size: usize,
+    burst: Option<(Instant, u8)>,
 }
 
 impl Preview {
@@ -207,6 +215,7 @@ impl Preview {
             partial: false,
             trimmed: false,
             size: 0,
+            burst: None,
         }
     }
 
@@ -224,6 +233,25 @@ impl Preview {
         vec![
             json!({"op":"preview","token":self.token,"path":self.path,"mode":self.mode,"start":start}),
         ]
+    }
+
+    pub fn poll(&mut self) -> Vec<Value> {
+        if !self.pending {
+            self.burst = None;
+        }
+        self.request(false)
+    }
+
+    pub fn catch_up(&mut self) -> Vec<Value> {
+        if self.mode != "live" || !self.more || self.pending {
+            return vec![];
+        }
+        let (start, count) = self.burst.get_or_insert_with(|| (Instant::now(), 1));
+        if *count >= LIVE_BURST_PAGES || start.elapsed() >= LIVE_BURST_TIME {
+            return vec![];
+        }
+        *count += 1;
+        self.request(false)
     }
 
     pub fn receive(&mut self, m: &Value) -> Vec<Value> {
@@ -398,6 +426,7 @@ impl Preview {
             changed: false,
             discard: false,
             blocked: false,
+            phase: "",
             segment: Some(Segment {
                 token: self.token,
                 offset,
@@ -561,10 +590,12 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
         }
     } else if p.failed {
         tr("已停止", "Stopped")
-    } else if p.pending {
-        tr("读取中…", "Loading…")
     } else if p.paused {
         tr("已暂停", "Paused")
+    } else if p.mode == "live" && p.more {
+        tr("追读中…", "Catching up…")
+    } else if p.pending {
+        tr("读取中…", "Loading…")
     } else if p.mode == "live" {
         tr("实时", "Live")
     } else if !p.more {
@@ -583,7 +614,7 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
     let mut footer = row![text(info).size(13), space().width(Fill)]
         .spacing(5)
         .align_y(Alignment::Center);
-    if p.sync.is_none() && !p.failed && p.mode == "live" && !p.follow {
+    if p.sync.is_none() && !p.failed && p.mode == "live" && (!p.follow || p.more || p.paused) {
         footer = footer.push(button(tr("回到最新", "Jump to latest")).on_press(Msg::Follow));
     }
     if p.sync.is_none() && !p.failed && (p.mode == "live" || p.more) {
@@ -797,7 +828,13 @@ impl Files {
                     ))
                     .push(editor);
                 let label = if ed.pending {
-                    tr("正在保存…", "Saving…")
+                    match ed.phase {
+                        "upload" => tr("上传本段…", "Uploading edit…"),
+                        "building" => tr("服务器拼接中…", "Preparing file…"),
+                        "cancel" => tr("正在取消…", "Canceling…"),
+                        "committing" => tr("提交并校验…", "Verifying save…"),
+                        _ => tr("正在保存…", "Saving…"),
+                    }
                 } else if ed.changed {
                     tr("未保存", "Unsaved")
                 } else {
@@ -820,6 +857,13 @@ impl Files {
                             .style(button::text)
                             .on_press(Msg::CopyDraft),
                     );
+                if ed.pending && segment && matches!(ed.phase, "upload" | "building") {
+                    actions = actions.push(
+                        button(tr("取消保存", "Cancel save"))
+                            .style(button::secondary)
+                            .on_press(Msg::CancelSegment),
+                    );
+                }
                 if ed.discard {
                     panel = panel.push(text(if ed.pending {
                         tr(

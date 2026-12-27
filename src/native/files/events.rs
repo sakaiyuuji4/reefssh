@@ -22,8 +22,9 @@ impl Files {
         if item.dir {
             return self.navigate(&item.path, None);
         }
-        self.open_pending = Some(item.path.clone());
-        vec![json!({"op":"open","path":item.path})]
+        self.token = self.token.wrapping_add(1);
+        self.open_pending = Some((self.token, item.path.clone()));
+        vec![json!({"op":"open","path":item.path,"openId":self.token})]
     }
 
     fn drag_target(&mut self, source: Target, target: Target) -> Vec<Value> {
@@ -178,6 +179,9 @@ impl Files {
 
     fn action(&mut self, op: &'static str) -> Vec<Value> {
         if self.path.is_empty() {
+            if op == "refresh" {
+                return self.navigate(".", None);
+            }
             return vec![toast(tr("等待文件服务", "Waiting for SFTP"))];
         }
         let item = self
@@ -431,6 +435,16 @@ impl Files {
                     return ed.request();
                 }
             }
+            Msg::CancelSegment => {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog
+                    && let Some(ed) = &mut p.edit
+                    && ed.pending
+                    && matches!(ed.phase, "upload" | "building")
+                {
+                    ed.phase = "cancel";
+                    return vec![json!({"op":"cancelSegment","path":p.path,"token":p.token})];
+                }
+            }
             Msg::CopyDraft => {
                 let draft = match &self.dialog {
                     Some(Dialog::Editor(ed) | Dialog::Preview(Preview { edit: Some(ed), .. })) => {
@@ -524,14 +538,24 @@ impl Files {
                 {
                     if p.mode == "live" {
                         p.paused = !p.paused;
+                        return p.poll();
                     }
                     return p.request(false);
                 }
             }
             Msg::Follow => {
-                if let Some(Dialog::Preview(p)) = &mut self.dialog {
-                    p.follow = true;
-                    return vec![scroll(PREVIEW, p.rows.len() as f32 * 21.)];
+                if let Some(Dialog::Preview(p)) = &self.dialog
+                    && p.mode == "live"
+                    && p.sync.is_none()
+                    && !p.failed
+                    && p.edit.is_none()
+                {
+                    let mut out = self.start_preview(p.path.clone(), "live");
+                    out.push(toast(tr(
+                        "已跳过较早记录，读取最新 20 行",
+                        "Skipped older entries. Loading the latest 20 lines.",
+                    )));
+                    return out;
                 }
             }
             Msg::PreviewScroll(y, rest) => {
@@ -621,9 +645,7 @@ impl Files {
             return vec![];
         }
         match key.as_ref() {
-            Key::Named(Named::F5) if !self.path.is_empty() => {
-                self.navigate(&self.path.clone(), None)
-            }
+            Key::Named(Named::F5) => self.action("refresh"),
             Key::Character("d") if modifiers.alt() => self.handle(Msg::EditPath),
             Key::Character("a") if modifiers.command() => {
                 self.selected = self

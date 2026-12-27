@@ -33,6 +33,16 @@ pub struct SftpSession {
     features: Features,
 }
 
+fn resolved_path(reply: crate::protocol::Name) -> SftpResult<String> {
+    match reply.files.into_iter().next() {
+        Some(file) if !file.filename.contains('\0') => Ok(file.filename),
+        Some(_) => Err(Error::UnexpectedBehavior(
+            "invalid or non-UTF-8 SFTP path".to_owned(),
+        )),
+        None => Err(Error::UnexpectedBehavior("no file".to_owned())),
+    }
+}
+
 impl SftpSession {
     /// Creates a new session by initializing the protocol and extensions
     pub async fn new<S>(stream: S) -> SftpResult<Self>
@@ -130,11 +140,7 @@ impl SftpSession {
 
     /// Requests the remote party for the absolute from the relative path.
     pub async fn canonicalize<T: Into<String>>(&self, path: T) -> SftpResult<String> {
-        let name = self.session.realpath(path).await?;
-        match name.files.first() {
-            Some(file) => Ok(file.filename.to_owned()),
-            None => Err(Error::UnexpectedBehavior("no file".to_owned())),
-        }
+        resolved_path(self.session.realpath(path).await?)
     }
 
     /// Creates a new empty directory.
@@ -246,11 +252,7 @@ impl SftpSession {
 
     /// Reads a symbolic link, returning the file that the link points to.
     pub async fn read_link<P: Into<String>>(&self, path: P) -> SftpResult<String> {
-        let name = self.session.readlink(path).await?;
-        match name.files.first() {
-            Some(file) => Ok(file.filename.to_owned()),
-            None => Err(Error::UnexpectedBehavior("no file".to_owned())),
-        }
+        resolved_path(self.session.readlink(path).await?)
     }
 
     /// Removes the specified folder.
@@ -338,11 +340,7 @@ impl SftpSession {
             return Ok(None);
         }
 
-        let name = self.session.expand_path(path).await?;
-        match name.files.first() {
-            Some(file) => Ok(Some(file.filename.to_owned())),
-            None => Err(Error::UnexpectedBehavior("no file".to_owned())),
-        }
+        resolved_path(self.session.expand_path(path).await?).map(Some)
     }
 }
 

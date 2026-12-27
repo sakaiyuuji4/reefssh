@@ -179,7 +179,19 @@ impl Files {
                     ))];
                 }
             }
-            "files" | "fileBatch" => return self.listing(m),
+            "files" | "fileBatch" => {
+                // Link targets return a canonical directory path, not the path
+                // we opened. A background list must not consume that request.
+                if let Some(id) = m["openId"].as_u64() {
+                    if self.open_pending.as_ref().map(|p| p.0) != Some(id) {
+                        return vec![];
+                    }
+                    if m["type"] == "files" {
+                        self.open_pending = None;
+                    }
+                }
+                return self.listing(m);
+            }
             "tree" => {
                 let names = m["names"]
                     .as_array()
@@ -187,9 +199,16 @@ impl Files {
                     .flatten()
                     .filter_map(|v| v.as_str().map(String::from));
                 self.cache(path, names, m["partial"] == true);
+                if m["invalidEncoding"] == true {
+                    return vec![skipped_names()];
+                }
             }
             "editor" => {
-                if self.open_pending.as_deref() != Some(path) {
+                if !self
+                    .open_pending
+                    .as_ref()
+                    .is_some_and(|(id, name)| m["openId"] == *id && name == path)
+                {
                     return vec![];
                 }
                 self.open_pending = None;
@@ -214,6 +233,20 @@ impl Files {
             "preview" => {
                 if let Some(Dialog::Preview(p)) = &mut self.dialog {
                     return p.receive(m);
+                }
+            }
+            "segmentProgress" => {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog
+                    && p.path == path
+                    && m["token"] == p.token
+                    && let Some(ed) = &mut p.edit
+                    && ed.pending
+                {
+                    match field(m, "phase") {
+                        "building" if ed.phase == "upload" => ed.phase = "building",
+                        "committing" => ed.phase = "committing",
+                        _ => {}
+                    }
                 }
             }
             "segmentSaved" => {
@@ -276,8 +309,15 @@ impl Files {
                         return self.mutation(m);
                     }
                     "list" | "open" | "init" => {
-                        if op == "open" && self.open_pending.as_deref() == Some(path) {
-                            self.open_pending = None
+                        if op == "open" {
+                            if !self
+                                .open_pending
+                                .as_ref()
+                                .is_some_and(|(id, name)| m["openId"] == *id && name == path)
+                            {
+                                return vec![];
+                            }
+                            self.open_pending = None;
                         }
                         if self.batch.take().is_some() {
                             self.partial = true

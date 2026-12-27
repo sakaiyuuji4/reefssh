@@ -60,6 +60,8 @@ put('/tmp/edit');
 const editPath = '/tmp/edit/config.yaml';
 const editWrites = [];
 let rejectEditPublish = false;
+let saveFault = '';
+let saveTraffic = { read: 0, write: 0 };
 // Keep the BOM, CRLF, multibyte offsets and unterminated last line visible to
 // the test independently of any normalization performed by the text editor.
 put(editPath, '\uFEFF' + Array.from({ length: 24 }, (_, i) => '行 ' + (i + 1)).join('\r\n')).mode = 0o100640;
@@ -248,6 +250,17 @@ function sftpServer(s) {
     if (!item || !(item.flags & F.READ)) return fail(id);
     const { data } = item.file;
     if (off >= data.length) return status(id, S.EOF);
+    // No timers: four requests must arrive before any reply can unblock
+    // the first read. Reply backwards, including a short first block.
+    if (item.name === '/var/log/window.bin' && !item.ready) {
+      item.reads ??= [];
+      item.reads.push([id, data.subarray(off, off + (off ? n : Math.min(n, 201)))]);
+      if (item.reads.length === 4) {
+        item.ready = true;
+        for (const [request, bytes] of item.reads.reverse()) s.data(request, bytes);
+      }
+      return;
+    }
     if (item.file === retryFile) {
       // Inject one synthetic transport error halfway through the first copy.
       // Keep the SSH session alive and retain this state across SFTP channels.
@@ -263,6 +276,7 @@ function sftpServer(s) {
       }
     }
     const chunk = data.subarray(off, off + n);
+    if (item.name === editPath) saveTraffic.read += chunk.length;
     if (item.name === previewPath) previewBytes += chunk.length;
     s.data(id, chunk);
   });
@@ -270,6 +284,29 @@ function sftpServer(s) {
     const item = get(h);
     if (!item || !(item.flags & F.WRITE)) return fail(id);
     const f = item.file;
+    if (item.name.endsWith('.part') && item.name.startsWith('/tmp/edit/')) {
+      saveTraffic.write += b.length;
+      if (saveFault === 'write-error') {
+        resize(f, Math.min(8192, b.length));
+        b.copy(f.data);
+        return fail(id);
+      }
+    }
+    const gapTest = item.name.startsWith('/boot/grub2/.reefssh-');
+    if ((gapTest || item.name.startsWith('/var/log/.reefssh-')) &&
+        off < 4 * 32768 && !(item.flags & F.APPEND)) {
+      if (off + b.length > f.data.length && !resize(f, off + b.length)) return fail(id);
+      // Leave a hole inside block 2 but preserve the start, middle and end
+      // samples. A resume based on size plus those probes would publish it.
+      const gap = gapTest && off === 32768;
+      b.copy(f.data, off + (gap ? 8192 : 0), gap ? 8192 : 0);
+      item.writes ??= [];
+      item.writes.push([id, gap ? S.CONNECTION_LOST : S.OK]);
+      if (item.writes.length === 4) {
+        for (const [request, code] of item.writes.reverse()) status(request, code);
+      }
+      return;
+    }
     if (f === replacedFile && off === 0) put(item.name, 'other contents\n');
     if (f === linkSource && off === 0) linkTarget = '/tmp/editor-other';
     if (item.flags & F.APPEND) off = f.data.length;
@@ -312,12 +349,7 @@ function sftpServer(s) {
     if (!files.has(a) || !files.get(parent)?.dir) return missing(id);
     if (a === '/' || files.has(b) || b.startsWith(a + '/')) return fail(id);
     if (readOnly(a) || readOnly(b)) return denied(id);
-    // Fail only the v3 publish step after the original has moved to a
-    // backup. Its rollback rename must still be possible.
-    if (rejectEditPublish && b === editPath && a.endsWith('.part')) {
-      rejectEditPublish = false;
-      return fail(id);
-    }
+    if (a === editPath || b === editPath) return fail(id);
     if (parent === '/tmp/move/other-volume') return s.status(id, S.FAILURE, 'Invalid cross-device link');
     // SFTP v3 RENAME preserves the source object and any directory descendants.
     for (const [name, file] of [...files]) {
@@ -476,7 +508,51 @@ const testKey = freshPair();
 const keyFile = path.join(__dirname, '..', '.build', folder, 'dev.key');
 fs.writeFileSync(keyFile, testKey.private, { flag: 'wx', mode: 0o600 });
 const devKey = utils.parseKey(testKey.public);
+// Emulate the fixed exchange protocol. Never run client-supplied shell code.
+function editServer(ch) {
+  const hash = data => createHash('sha256').update(data).digest('hex');
+  let spec, old, proposed, backup, before;
+  const finish = code => { ch.write(code); ch.exit(0); ch.end(); };
+  if (saveFault === 'unsupported') return finish('U');
+  ch.write('R');
+  const input = createInterface({input: ch});
+  input.on('line', line => {
+    if (!spec) {
+      spec = JSON.parse(line);
+      const base = posix.join(posix.dirname(spec.path), spec.stem);
+      const delta = files.get(base + '.part');
+      backup = base + '.bak';
+      old = files.get(spec.path);
+      if (!old || !delta || delta.data.length !== spec.length || hash(delta.data) !== spec.digest) return finish('E');
+      before = hash(old.data);
+      const end = spec.offset + spec.remove;
+      if (old.data.length !== spec.size || hash(old.data.subarray(spec.offset, end)) !== spec.expected) return finish('C');
+      const data = Buffer.concat([old.data.subarray(0,spec.offset), delta.data, old.data.subarray(end)]);
+      proposed = { ...old, data, mtime: now() };
+      if (saveFault === 'slow') setTimeout(() => ch.write('P'), 220);
+      else ch.write('P');
+    } else if (line === 'commit') {
+      if (rejectEditPublish) { rejectEditPublish = false; return finish('E'); }
+      if (old === replacedFile) put(spec.path, 'other contents\n');
+      if (old === linkSource) linkTarget = '/tmp/editor-other';
+      if (saveFault === 'concurrent') old.data = Buffer.concat([old.data, Buffer.from('concurrent append\n')]);
+      if (saveFault === 'lost-before') { ch.end(); return; }
+      if (files.get(spec.path) !== old || before !== hash(old.data) || old === linkSource) return finish('C');
+      files.set(backup, old);
+      files.set(spec.path, proposed);
+      if (old === lostWrite) return; // Lost exchange acknowledgement.
+      if (saveFault === 'lost-after') { ch.end(); return; }
+      ch.write('X');
+    } else if (line === 'finish') {
+      if (files.get(backup) !== old || files.get(spec.path) !== proposed || before !== hash(old.data)) return finish('C');
+      files.delete(backup);
+      finish('S');
+    }
+  });
+}
+
 const requests = { light: 0, full: 0, sftp: 0 };
+let rejectSftpOnce = false;
 
 // This account accepts only keyboard-interactive. Each round needs exactly
 // one response packet, even when the client asks its user one question at a time.
@@ -525,11 +601,16 @@ function server(hostKey) {
         session.on('pty', size).on('window-change', size);
         session.on('env', (ok) => ok?.());
         session.on('shell', (ok) => shell(ok(), pty));
-        session.on('sftp', (ok) => {
+        session.on('sftp', (ok, reject) => {
           requests.sftp++;
+          if (rejectSftpOnce) {
+            rejectSftpOnce = false;
+            return reject();
+          }
           sftpServer(ok());
         });
         session.on('exec', (ok, no, info) => {
+          if (info.command.startsWith('# REEFSSH_SAFE_SAVE_V1\n')) return editServer(ok());
           if (info.command.includes('__REEFSSH_LOAD__')) {
             requests.light++;
             if (
@@ -585,8 +666,21 @@ const control = createInterface({ input: process.stdin });
 control.on('line', (line) => {
   if (line === 'rotate') rotate();
   if (line === 'requests') console.log(JSON.stringify(requests));
+  if (line === 'reject-sftp-once') {
+    rejectSftpOnce = true;
+    console.log(JSON.stringify({armed: true}));
+  }
   if (line === 'preview-reads') console.log(JSON.stringify({ bytes: previewBytes }));
   if (line === 'edit-reject') rejectEditPublish = true;
+  if (line.startsWith('fault:')) {
+    saveFault = line.slice(6);
+    if (saveFault === 'large') files.get(editPath).data = Buffer.from('a\n'.repeat(524288));
+    if (saveFault === 'write-error') files.get(editPath).data = Buffer.from('a'.repeat(24575) + '\n');
+    console.log(JSON.stringify({ armed: true }));
+  }
+  if (line === 'edit-reset') { saveTraffic = { read: 0, write: 0 }; console.log('{}'); }
+  if (line === 'edit-traffic') console.log(JSON.stringify({ ...saveTraffic, length: files.get(editPath).data.length }));
+  if (line === 'edit-backup') console.log(JSON.stringify({ text: [...files].find(([k])=>k.endsWith('.bak'))?.[1].data.toString() }));
   if (line === 'edit-reject' || line === 'edit-armed') console.log(JSON.stringify({ armed: rejectEditPublish }));
   if (line === 'edit-snapshot' || line === 'edit-concurrent') {
     const file = files.get(editPath);

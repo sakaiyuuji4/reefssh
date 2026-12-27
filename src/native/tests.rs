@@ -52,8 +52,8 @@ async fn dispatcher_boots_with_no_sample_profiles_and_flushes_on_exit() {
         std::process::id(),
         getrandom::u64().unwrap()
     ));
-    std::fs::create_dir(&dir).unwrap();
-    let mut db = crate::store::Store::load(dir.join("connections.json")).unwrap();
+    std::fs::create_dir_all(dir.join("settings")).unwrap();
+    let mut db = crate::store::Store::load(dir.join("settings/connections.json")).unwrap();
     db.data.download_dir = Some(dir.join("downloads"));
     let (tx, mut rx) = backend(Arc::new(Mutex::new(db)), Handle::current()).unwrap();
     let mut app = App::new(tx);
@@ -348,6 +348,7 @@ fn preview_layout_without_window() {
 }
 mod auth;
 mod config_cards;
+mod history;
 mod plugin_table;
 mod redraw;
 mod tab_actions;
@@ -355,10 +356,9 @@ mod tab_actions;
 // Optional test with a real external directory. Use a fresh store and capture
 // the SSH-bound requests in memory without opening a network connection.
 #[test]
+#[ignore = "requires REEFSSH_TEST_PORTABLE with the pinned companion plugins"]
 fn portable_plugins_are_registered_before_init_and_run_only_on_demand() -> anyhow::Result<()> {
-    let Some(exe) = std::env::var_os("REEFSSH_TEST_PORTABLE") else {
-        return Ok(());
-    };
+    let exe = std::env::var_os("REEFSSH_TEST_PORTABLE").expect("set REEFSSH_TEST_PORTABLE");
     let dir = std::env::temp_dir().join(format!("reef-registry-{}", getrandom::u64().unwrap()));
     std::fs::create_dir(&dir)?;
     let db = Arc::new(Mutex::new(crate::store::Store::load(
@@ -367,7 +367,10 @@ fn portable_plugins_are_registered_before_init_and_run_only_on_demand() -> anyho
     let registry = crate::components::Registry::default();
     let (out, events) = mpsc::channel();
     let emit: crate::connection::Emit = Arc::new(move |v| out.send(v).unwrap());
-    registry.restore_from(&db, &emit, std::path::Path::new(&exe))?;
+    let restored = registry.restore_from(&db, &emit, std::path::Path::new(&exe));
+    drop(db);
+    std::fs::remove_dir_all(dir)?;
+    restored?;
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(tx);
     let mut keys = Vec::new();
@@ -407,8 +410,6 @@ fn portable_plugins_are_registered_before_init_and_run_only_on_demand() -> anyho
         assert!(!crate::components::command(&request)?.1.is_empty());
     }
     assert_eq!(app.plugins.tabs().len(), 5);
-    drop(db);
-    std::fs::remove_dir_all(dir)?;
     Ok(())
 }
 

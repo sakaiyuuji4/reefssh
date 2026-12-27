@@ -357,10 +357,55 @@ pub fn recordable(command: &str) -> bool {
     true
 }
 
+// Used for fresh choices, existing preferences and restored transfer jobs.
+// The default location and previously selected folders may not exist yet.
+pub(crate) fn check_download_path(path: &Path, data_dir: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+        tr("请重新选择下载目录", "Select the download folder again")
+    );
+    let mut existing = path;
+    loop {
+        match existing.symlink_metadata() {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                existing = existing.parent().ok_or(e)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let resolved = existing.canonicalize()?;
+    let internal = data_dir.canonicalize()?;
+    ensure!(
+        outside_data_dir(&resolved, &internal),
+        tr(
+            "请将下载目录设在 ReefSSH 数据目录之外",
+            "Choose a download folder outside the ReefSSH data directory."
+        )
+    );
+    Ok(())
+}
+
+// Both arguments must be canonical absolute paths.
+pub(crate) fn outside_data_dir(resolved: &Path, internal: &Path) -> bool {
+    #[cfg(any(windows, target_os = "macos"))]
+    let (resolved, internal) = (
+        PathBuf::from(resolved.to_string_lossy().to_lowercase()),
+        PathBuf::from(internal.to_string_lossy().to_lowercase()),
+    );
+    !resolved.starts_with(internal)
+}
+
 impl Store {
     pub fn downloads(&self) -> Result<PathBuf> {
-        let path = match &self.data.download_dir {
-            Some(path) => path.clone(),
+        self.download_path(self.data.download_dir.as_deref())
+    }
+    pub fn download_path(&self, selected: Option<&Path>) -> Result<PathBuf> {
+        let path = match selected {
+            Some(path) => path.to_owned(),
             None => dirs::download_dir()
                 .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
                 .context(tr(
@@ -369,10 +414,12 @@ impl Store {
                 ))?
                 .join("ReefSSH"),
         };
-        ensure!(
-            path.is_absolute(),
-            tr("请重新选择下载目录", "Select the download folder again")
-        );
+        check_download_path(
+            &path,
+            self.path
+                .parent()
+                .context(tr("数据目录无效", "Invalid data directory"))?,
+        )?;
         Ok(path)
     }
     pub fn transfer_dir(&self) -> PathBuf {
@@ -564,6 +611,38 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn downloads_cannot_target_internal_directories_even_through_aliases() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("reef-download-{}", getrandom::u64().unwrap()));
+        let internal = root.join("data");
+        let outside = root.join("data-backup");
+        fs::create_dir_all(internal.join("transfers"))?;
+        let mut store = Store::load(internal.join("connections.json"))?;
+        assert_eq!(store.download_path(Some(&outside))?, outside);
+        for path in [
+            &internal,
+            &internal.join("transfers"),
+            &internal.join("WebView/new"),
+        ] {
+            assert!(store.download_path(Some(path)).is_err());
+            store.data.download_dir = Some(path.to_owned());
+            assert!(store.downloads().is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&internal, &outside)?;
+            assert!(
+                store
+                    .download_path(Some(&outside.join("not-created-yet")))
+                    .is_err()
+            );
+        }
+        drop(store);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn command_groups_count_characters_and_utf8_bytes_separately() {

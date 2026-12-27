@@ -70,6 +70,39 @@ fn edit_restores_the_selected_method_and_challenges_do_not_reuse_answers() {
 }
 
 #[test]
+fn an_old_password_tab_cannot_restore_its_profile_from_the_login_prompt() {
+    for method in [
+        AuthMethod::Agent,
+        AuthMethod::Interactive,
+        AuthMethod::PrivateKey,
+        AuthMethod::Password,
+    ] {
+        let (mut app, rx) = client();
+        step(&mut app, Msg::Quick(0));
+        let id = app.active;
+        let mut current = app.profiles[0].clone();
+        current.name = "New label".into();
+        current.auth_method = method;
+        if method == AuthMethod::PrivateKey {
+            current.key_path = "id_ed25519".into();
+        }
+        app.receive(json!({"type":"profiles","profiles":[current]}));
+        app.receive(json!({"type":"needSecret","id":id}));
+        let may_save = method == AuthMethod::Password;
+        assert_eq!(app.can_remember_password(&app.sessions[&id]), may_save);
+        step(&mut app, Msg::Switch(Toggle::Remember, true));
+        step(&mut app, Msg::Submit);
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert!(!sent.iter().any(|m| m["op"] == "profile"));
+        assert!(
+            sent.iter()
+                .any(|m| m["op"] == "provideSecret" && m["rememberPassword"] == may_save)
+        );
+        assert_eq!(app.profiles[0], current);
+    }
+}
+
+#[test]
 fn authentication_layout_without_window() {
     let mut renderer = iced::Renderer::new(ui_font(), iced::Pixels(14.));
     for language in [Language::English, Language::Chinese] {

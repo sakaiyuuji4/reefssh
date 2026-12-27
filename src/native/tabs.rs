@@ -58,6 +58,19 @@ impl App {
                     return;
                 };
                 let replace = matches!(action, TabAction::Connect);
+                if replace && s.monitor.dirty() && !s.files.overlay_open() {
+                    // A failed note write may belong to a process which exited
+                    // before this tab disconnected. Keep it reachable offline.
+                    self.activate(id);
+                    self.term_focus = false;
+                    if let Some(s) = self.sessions.get_mut(&id) {
+                        s.monitor.update(monitor::Msg::Manage);
+                    }
+                    return self.notify(tr(
+                        "请先处理未保存的备注",
+                        "Save or discard the pending process note first",
+                    ));
+                }
                 if replace
                     && (s.files.dirty()
                         || s.monitor.dirty()

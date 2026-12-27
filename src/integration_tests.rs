@@ -23,6 +23,12 @@ use tokio::{
 const WAIT: Duration = Duration::from_secs(15);
 const PASSWORD: &str = "local-test-42";
 
+mod live;
+mod queue;
+mod safe_save;
+#[path = "integration_tests/stream.rs"]
+mod stream_tests;
+
 // Each test creates its own directory and Node server. Never load a real
 // connection store or the user's SSH keys, even if the test runs in parallel.
 struct Scratch(PathBuf);
@@ -100,7 +106,8 @@ impl Harness {
             .expect("Node.js required for ignored integration tests");
         let mut control = BufReader::new(child.stdout.take().unwrap()).lines();
         let server = endpoint(&mut control).await;
-        let mut store = Store::load(scratch.0.join("connections.json")).unwrap();
+        fs::create_dir(scratch.0.join("settings")).unwrap();
+        let mut store = Store::load(scratch.0.join("settings/connections.json")).unwrap();
         store.data.download_dir = Some(scratch.0.join("downloads"));
         let (tx, rx) = mpsc::unbounded_channel();
         let hub = Hub::new(
@@ -290,7 +297,7 @@ async fn first_contact_and_host_key_change() {
     h.trust(Some(&old), true).await;
     h.connect(PASSWORD, false);
     h.event("ready").await;
-    let saved = fs::read_to_string(h.scratch.0.join("connections.json")).unwrap();
+    let saved = fs::read_to_string(h.scratch.0.join("settings/connections.json")).unwrap();
     assert!(!saved.contains(PASSWORD));
     let db: Value = serde_json::from_str(&saved).unwrap();
     assert_eq!(
@@ -406,7 +413,7 @@ async fn interactive_login_prompts_after_trust_and_never_reuses_answers() {
     h.event("ready").await;
     h.send(json!({"op":"close"}));
 
-    let config = fs::read_to_string(h.scratch.0.join("connections.json")).unwrap();
+    let config = fs::read_to_string(h.scratch.0.join("settings/connections.json")).unwrap();
     let db: Value = serde_json::from_str(&config).unwrap();
     assert!(db.get("encrypted_passwords").is_none());
     let events = events.lock().unwrap();
@@ -501,7 +508,7 @@ async fn process_view_loads_arguments_only_on_demand() {
             assert!(jobs.iter().all(|p| p["cmdline"].is_null()));
         }
     }
-    let saved = fs::read_to_string(h.scratch.0.join("connections.json")).unwrap();
+    let saved = fs::read_to_string(h.scratch.0.join("settings/connections.json")).unwrap();
     assert!(!saved.contains("fixture-only-"));
     assert!(!saved.contains("server.js"));
 }
@@ -924,9 +931,7 @@ async fn sftp_preview_edits_only_the_visible_lines() {
         );
         assert_eq!(disk["mode"], 0o100640);
         assert_eq!(disk["names"], json!([EDIT_FILE]));
-        if token == 1 {
-            assert_eq!(disk["writes"], json!([[offset, replacement.len()]]));
-        }
+        assert_eq!(disk["writes"], json!([]), "never patch a live inode");
     }
 }
 
@@ -934,7 +939,7 @@ const EDIT_FILE: &str = "/tmp/edit/config.yaml";
 
 #[tokio::test]
 #[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
-async fn sftp_preview_v3_publish_failure_restores_original_and_removes_staging() {
+async fn sftp_publish_failure_preserves_original_and_removes_staging() {
     let mut h = Harness::new().await;
     h.connect(PASSWORD, false);
     h.trust(None, true).await;
@@ -1354,7 +1359,14 @@ pub(super) fn pick_upload_fixture(cmd: &Value, folders: bool) -> Option<Vec<Path
         && fixture.file_name()?.to_str()?.starts_with(&prefix)
         && outbox.ends_with("outbox")
         && source.is_dir() == folders)
-        .then_some(vec![source])
+        .then(|| {
+            if cmd["fixtureSwapToDirectory"] == true && !folders {
+                fs::rename(&source, source.with_extension("previous")).unwrap();
+                fs::create_dir(&source).unwrap();
+                fs::write(source.join("private.txt"), "unselected").unwrap();
+            }
+            vec![source]
+        })
 }
 
 #[tokio::test]
@@ -1805,7 +1817,7 @@ async fn quick_connect_prompts_after_trust_and_only_for_required_secrets() {
     h.event("needSecret").await;
     h.send(json!({"op":"provideSecret","password":pass}));
     h.event("ready").await;
-    let config = fs::read_to_string(h.scratch.0.join("connections.json")).unwrap();
+    let config = fs::read_to_string(h.scratch.0.join("settings/connections.json")).unwrap();
     assert!(!config.contains(PASSWORD) && !config.contains(pass));
     let missing = h.scratch.0.join("missing.key");
     quick(&mut h, missing.to_str().unwrap());
@@ -1857,7 +1869,7 @@ async fn saved_password_requires_opt_in_valid_login_matching_identity_and_host_k
         "host":"127.0.0.1","port":h.server.port,"user":"dev","keyPath":"","name":"Loopback"
     });
     let key = format!("dev@[127.0.0.1]:{}", h.server.port);
-    let config = h.scratch.0.join("connections.json");
+    let config = h.scratch.0.join("settings/connections.json");
     let stored = || {
         let raw = fs::read_to_string(&config).unwrap();
         assert!(!raw.contains(PASSWORD) && !raw.contains(REJECTED));

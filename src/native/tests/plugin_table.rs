@@ -62,26 +62,10 @@ fn first_context_action(app: &App, renderer: &mut iced::Renderer) -> Msg {
 }
 
 #[test]
+#[ignore = "requires REEFSSH_TEST_PORTABLE with the pinned companion plugins"]
 fn portable_docker_table_keeps_full_ids_for_search_logs_and_restart() -> anyhow::Result<()> {
-    let Some(exe) = std::env::var_os("REEFSSH_TEST_PORTABLE") else {
-        return Ok(());
-    };
-    let dir = std::env::temp_dir().join(format!("reef-table-{}", getrandom::u64().unwrap()));
-    std::fs::create_dir(&dir)?;
-    let db = Arc::new(Mutex::new(crate::store::Store::load(
-        dir.join("connections.json"),
-    )?));
-    let registry = crate::components::Registry::default();
-    let (out, events) = mpsc::channel();
-    let emit: crate::connection::Emit = Arc::new(move |v| out.send(v).unwrap());
-    registry.restore_from(&db, &emit, std::path::Path::new(&exe))?;
-    drop(db);
-    std::fs::remove_dir_all(dir)?;
+    let docker = portable_manifest("docker")?;
     let (mut app, rx) = client();
-    let docker = events
-        .try_iter()
-        .find(|v| v["meta"]["id"] == "docker")
-        .expect("Docker plugin");
     let restart = docker["view"]["commands"]
         .as_array()
         .unwrap()
@@ -136,10 +120,8 @@ fn portable_docker_table_keeps_full_ids_for_search_logs_and_restart() -> anyhow:
     Ok(())
 }
 
-pub(super) fn portable_manifest(name: &str) -> anyhow::Result<Option<Value>> {
-    let Some(exe) = std::env::var_os("REEFSSH_TEST_PORTABLE") else {
-        return Ok(None);
-    };
+pub(super) fn portable_manifest(name: &str) -> anyhow::Result<Value> {
+    let exe = std::env::var_os("REEFSSH_TEST_PORTABLE").expect("set REEFSSH_TEST_PORTABLE");
     let dir = std::env::temp_dir().join(format!("reef-plugin-{}", getrandom::u64().unwrap()));
     std::fs::create_dir(&dir)?;
     let db = Arc::new(Mutex::new(crate::store::Store::load(
@@ -148,22 +130,20 @@ pub(super) fn portable_manifest(name: &str) -> anyhow::Result<Option<Value>> {
     let registry = crate::components::Registry::default();
     let (out, events) = mpsc::channel();
     let emit: crate::connection::Emit = Arc::new(move |v| out.send(v).unwrap());
-    registry.restore_from(&db, &emit, std::path::Path::new(&exe))?;
+    let restored = registry.restore_from(&db, &emit, std::path::Path::new(&exe));
     drop(db);
     std::fs::remove_dir_all(dir)?;
-    Ok(Some(
-        events
-            .try_iter()
-            .find(|v| v["meta"]["id"] == name)
-            .expect("plugin manifest"),
-    ))
+    restored?;
+    Ok(events
+        .try_iter()
+        .find(|v| v["meta"]["id"] == name)
+        .expect("plugin manifest"))
 }
 
 #[test]
+#[ignore = "requires REEFSSH_TEST_PORTABLE with the pinned companion plugins"]
 fn portable_firewalld_table_shows_zone_rules_and_live_rates() -> anyhow::Result<()> {
-    let Some(firewall) = portable_manifest("firewalld")? else {
-        return Ok(());
-    };
+    let firewall = portable_manifest("firewalld")?;
     let monitor = firewall["view"]["commands"]
         .as_array()
         .unwrap()
@@ -227,10 +207,9 @@ fn portable_firewalld_table_shows_zone_rules_and_live_rates() -> anyhow::Result<
 }
 
 #[test]
+#[ignore = "requires REEFSSH_TEST_PORTABLE with the pinned companion plugins"]
 fn portable_pm2_opens_both_log_sources_as_live_file_previews() -> anyhow::Result<()> {
-    let Some(pm2) = portable_manifest("pm2")? else {
-        return Ok(());
-    };
+    let pm2 = portable_manifest("pm2")?;
     let (mut app, rx) = client();
     let key = format!("extra-{}", pm2["meta"]["tab"].as_str().unwrap());
     app.receive(pm2);

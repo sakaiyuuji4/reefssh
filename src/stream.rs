@@ -1,4 +1,5 @@
-//! Restartable SFTP copies. The file on disk is authoritative for the offset.
+//! Restartable SFTP copies. Downloads append only contiguous bytes. Uploads
+//! verify any bytes beyond the last durable contiguous acknowledgement.
 //! A checkpoint never contains file bytes or an arbitrary writable temp path.
 use crate::i18n::tr;
 use crate::{
@@ -6,6 +7,7 @@ use crate::{
     transfer::Control,
 };
 use anyhow::{Context, Result, bail, ensure};
+use iced::futures::{StreamExt, stream::FuturesOrdered};
 use russh_sftp::{
     client::{Config, SftpSession, error::Error as SftpError, fs::File as RemoteFile},
     protocol::{FileAttributes, OpenFlags, StatusCode},
@@ -20,19 +22,21 @@ use std::{
 };
 use tokio::{
     fs::{self, File},
-    io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt},
     time::timeout,
 };
 
 const BLOCK: usize = 32 * 1024;
+// At most 128 KiB in flight per file, without opening extra SSH channels.
+const WINDOW: usize = 4;
+const UPLOAD_CHECKPOINT: u64 = 8 * 1024 * 1024;
 const SAMPLE: usize = 4096;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-// russh-sftp 2.4 issues a single read per buffer. Limit actual reads below,
-// while leaving room for larger packets from directory listings.
 pub fn config() -> Config {
     Config {
-        // Do not let a later write create a hole after an unacknowledged one.
+        // Keep ordinary cursor-based writes serialized. Only the positional
+        // transfer path below tracks gaps after out-of-order acknowledgements.
         max_concurrent_writes: 1,
         request_timeout_secs: 20,
         ..Default::default()
@@ -53,13 +57,16 @@ pub struct Resume {
     nonce: Option<[u8; 16]>,
     source: Option<[u8; 32]>,
     local_temp: Option<[u8; 32]>,
+    #[serde(default)]
+    confirmed: u64,
 }
 
 impl Resume {
     pub(crate) fn validate(&self, download: bool) -> Result<()> {
         ensure!(
             self.nonce.is_some() == self.source.is_some()
-                && self.local_temp.is_some() == (download && self.nonce.is_some()),
+                && self.local_temp.is_some() == (download && self.nonce.is_some())
+                && (self.confirmed == 0 || (!download && self.nonce.is_some())),
             tr("续传标识无效", "Invalid resume ID")
         );
         Ok(())
@@ -99,6 +106,7 @@ impl Resume {
                 nonce: Some(nonce),
                 source: Some(source),
                 local_temp: self.local_temp,
+                confirmed: self.confirmed,
             },
             name,
         ))
@@ -291,40 +299,69 @@ async fn check_partial(
     Ok(())
 }
 
-async fn copy_remaining(
-    source: &mut (impl AsyncRead + Unpin),
-    output: &mut (impl AsyncWrite + Unpin),
+async fn read_block(remote: &RemoteFile, at: u64, len: usize, ctl: &Control) -> Result<Vec<u8>> {
+    // Charge before issuing any request. All pending reads for this task
+    // share the same limiter, including those for other files in the batch.
+    ctl.acquire(len).await?;
+    let mut data = Vec::new();
+    while data.len() < len {
+        ctl.checkpoint().await?;
+        let next = remote
+            .read_at(at + data.len() as u64, len - data.len())
+            .await?;
+        ensure!(
+            !next.is_empty(),
+            tr(
+                "源文件提前结束，已停止传输",
+                "Transfer stopped. The source file ended early."
+            )
+        );
+        if data.is_empty() {
+            data = next;
+        } else {
+            data.extend_from_slice(&next);
+        }
+    }
+    Ok(data)
+}
+
+async fn next_reply<T>(
+    pending: &mut FuturesOrdered<impl Future<Output = Result<T>>>,
+    ctl: &Control,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = ctl.wait_for_pause() => bail!(tr("已暂停", "Paused")),
+        reply = pending.next() => reply.context(tr("缺少传输请求", "Missing transfer request."))?,
+    }
+}
+
+async fn copy_download(
+    source: &RemoteFile,
+    output: &mut File,
     name: &str,
     mut done: u64,
     total: u64,
     ctl: &Control,
-    download: bool,
 ) -> Result<()> {
-    let mut buffer = vec![0u8; BLOCK];
+    let mut scheduled = done;
+    let mut pending = FuturesOrdered::new();
     let mut last = Instant::now();
     ctl.progress(name, done, total);
     while done < total {
         ctl.checkpoint().await?;
-        let len = (total - done).min(block_size(ctl, download) as u64) as usize;
-        if download {
-            ctl.acquire(len).await?;
+        let block = block_size(ctl, true);
+        let window = if block < BLOCK { 1 } else { WINDOW };
+        while scheduled < total && pending.len() < window {
+            let len = (total - scheduled).min(block as u64) as usize;
+            pending.push_back(read_block(source, scheduled, len, ctl));
+            scheduled += len as u64;
         }
-        let mut n = 0;
-        while n < len {
-            let read = source.read(&mut buffer[n..len]).await?;
-            ensure!(
-                read > 0,
-                tr(
-                    "源文件提前结束，已停止传输",
-                    "Transfer stopped. The source file ended early."
-                )
-            );
-            n += read;
-        }
-        // russh-sftp 2.4 queues writes and waits for acks outside the usual
-        // request timeout. A lost channel must not permanently stall a job.
-        timeout(WRITE_TIMEOUT, output.write_all(&buffer[..len])).await??;
-        done += len as u64;
+        // Later replies may arrive first. Never append past an earlier gap.
+        let bytes = next_reply(&mut pending, ctl).await?;
+        ctl.checkpoint().await?;
+        timeout(WRITE_TIMEOUT, output.write_all(&bytes)).await??;
+        done += bytes.len() as u64;
         if last.elapsed() >= Duration::from_millis(100) {
             ctl.progress(name, done, total);
             last = Instant::now();
@@ -333,6 +370,99 @@ async fn copy_remaining(
     timeout(WRITE_TIMEOUT, output.flush()).await??;
     ctl.checkpoint().await?;
     Ok(())
+}
+
+// A later positional write can extend a file over a failed write. Its length
+// alone cannot certify a resume point. Check the whole unconfirmed tail,
+// not just three probes. Never truncate through a path reopened on retry.
+async fn verify_upload_prefix(
+    local: &mut File,
+    remote: &mut RemoteFile,
+    confirmed: u64,
+    offset: u64,
+    total: u64,
+    ctl: &Control,
+) -> Result<()> {
+    ensure!(
+        confirmed <= offset
+            && offset <= total
+            && offset - confirmed <= UPLOAD_CHECKPOINT + (WINDOW * BLOCK) as u64,
+        tr(
+            "上传临时文件长度异常，请重新添加任务",
+            "Unexpected temporary upload length. Add the transfer again."
+        )
+    );
+    check_partial(local, remote, confirmed, total, ctl, false).await?;
+    if confirmed == offset {
+        return Ok(());
+    }
+    let mut remaining = offset - confirmed;
+    let mut a = vec![0; BLOCK];
+    let mut b = vec![0; BLOCK];
+    while remaining > 0 {
+        ctl.checkpoint().await?;
+        let n = remaining.min(BLOCK as u64) as usize;
+        local.read_exact(&mut a[..n]).await?;
+        remote.read_exact(&mut b[..n]).await?;
+        ensure!(
+            a[..n] == b[..n],
+            tr(
+                "上传临时文件内容不完整，请重新添加任务",
+                "The temporary upload contains a gap or changed bytes. Add the transfer again."
+            )
+        );
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
+async fn copy_upload(
+    source: &mut File,
+    output: &RemoteFile,
+    name: &str,
+    total: u64,
+    ctl: &Control,
+    resume: &mut Resume,
+    append: bool,
+) -> Result<()> {
+    // APPEND may ignore the offset, so only a fresh, exclusively created
+    // temporary file is eligible for concurrent writes.
+    let window = if append { 1 } else { WINDOW };
+    let block = BLOCK.min(output.write_limit());
+    ensure!(
+        block != 0,
+        tr("服务器写入限制无效", "Invalid server write limit.")
+    );
+    let mut done = resume.confirmed;
+    let mut scheduled = done;
+    let mut pending = FuturesOrdered::new();
+    let mut last = Instant::now();
+    ctl.progress(name, done, total);
+    while done < total {
+        while scheduled < total && pending.len() < window {
+            ctl.checkpoint().await?;
+            let at = scheduled;
+            let len = (total - at).min(block as u64) as usize;
+            let mut bytes = vec![0; len];
+            source.read_exact(&mut bytes).await?;
+            pending.push_back(async move {
+                ctl.checkpoint().await?;
+                output.write_at(at, bytes).await?;
+                Ok::<_, anyhow::Error>(at + len as u64)
+            });
+            scheduled += len as u64;
+        }
+        done = next_reply(&mut pending, ctl).await?;
+        if done - resume.confirmed >= UPLOAD_CHECKPOINT {
+            resume.confirmed = done;
+            ctl.persist(resume).await?;
+        }
+        if last.elapsed() >= Duration::from_millis(100) {
+            ctl.progress(name, done, total);
+            last = Instant::now();
+        }
+    }
+    ctl.checkpoint().await
 }
 
 fn candidate(dir: &Path, name: &str, index: u32) -> PathBuf {
@@ -492,7 +622,7 @@ async fn download(
         )
     );
     check_partial(&mut dst, &mut src, offset, total, ctl, true).await?;
-    copy_remaining(&mut src, &mut dst, &name, offset, total, ctl, true).await?;
+    copy_download(&src, &mut dst, &name, offset, total, ctl).await?;
     dst.sync_all().await?;
     ctl.checkpoint().await?;
     ensure!(
@@ -563,6 +693,7 @@ async fn upload(
     sftp: &SftpSession,
     path: &Path,
     dir: &str,
+    source: &crate::files::UploadSource,
     ctl: &Control,
     resume: &mut Resume,
 ) -> Result<()> {
@@ -572,6 +703,7 @@ async fn upload(
         .context(tr("本地文件名无效", "Invalid local file name"))?;
     let target = child(dir, name)?;
     let mut src = open_local(path, false, false).await?;
+    source.verify_file(&src).await?;
     let attrs = src.metadata().await?;
     let total = attrs.len();
     let stamp = upload_stamp(path, &target, &attrs)?;
@@ -583,12 +715,22 @@ async fn upload(
             "Check the remote destination {target} first."
         )
     })?;
-    let mut dst = open_upload(sftp, &temp, resume.nonce.is_none()).await?;
+    let append = resume.nonce.is_some();
+    crate::files::require_directory(sftp, dir).await?;
+    ctl.checkpoint().await?;
+    let mut dst = open_upload(sftp, &temp, !append).await?;
     *resume = state;
-    ctl.persist(resume).await?;
+    if !append {
+        ctl.persist(resume).await?;
+    }
     let offset = upload_size(&dst.metadata().await?)?;
-    check_partial(&mut src, &mut dst, offset, total, ctl, false).await?;
-    copy_remaining(&mut src, &mut dst, name, offset, total, ctl, false).await?;
+    verify_upload_prefix(&mut src, &mut dst, resume.confirmed, offset, total, ctl).await?;
+    if resume.confirmed != offset {
+        resume.confirmed = offset;
+        ctl.persist(resume).await?;
+    }
+    copy_upload(&mut src, &dst, name, total, ctl, resume, append).await?;
+    timeout(WRITE_TIMEOUT, dst.flush()).await??;
     ensure!(
         upload_size(&dst.metadata().await?)? == total,
         tr("上传文件长度校验失败", "Uploaded file size mismatch")
@@ -608,6 +750,8 @@ async fn upload(
         tr("上传临时文件已改变", "The temporary upload file changed.")
     );
     reject_existing(sftp, &target).await?;
+    crate::files::require_directory(sftp, dir).await?;
+    ctl.checkpoint().await?;
     // Standard SFTP v3 RENAME rejects existing destinations. Never opt into
     // the replacing posix-rename@openssh.com extension.
     sftp.rename(temp.as_str(), target.as_str())
@@ -624,7 +768,7 @@ pub async fn run(sftp: &SftpSession, job: &Job, ctl: &Control, resume: &mut Resu
     job.validate_parent().await?;
     match job {
         Job::Download { path, dir } => download(sftp, path, dir, ctl, resume).await,
-        Job::Upload { path, dir } => upload(sftp, path, dir, ctl, resume).await,
+        Job::Upload { path, dir, source } => upload(sftp, path, dir, source, ctl, resume).await,
     }
 }
 
@@ -699,8 +843,30 @@ mod tests {
         let job = Job::Upload {
             path: "a".into(),
             dir: "/data".into(),
+            source: Default::default(),
         };
         assert_eq!(state.temporary(&job), Some(format!("/data/{name}")));
+    }
+
+    #[test]
+    fn confirmed_upload_prefix_survives_restore_but_never_applies_to_downloads() {
+        let (mut upload, _) = Resume::default().prepare([7; 32]).unwrap();
+        upload.confirmed = UPLOAD_CHECKPOINT;
+        let restored: Resume =
+            serde_json::from_value(serde_json::to_value(&upload).unwrap()).unwrap();
+        restored.validate(false).unwrap();
+        assert_eq!(
+            restored.prepare([7; 32]).unwrap().0.confirmed,
+            UPLOAD_CHECKPOINT
+        );
+
+        upload.local_temp = Some([4; 32]);
+        assert!(upload.validate(true).is_err());
+        let mut legacy = serde_json::to_value(&upload).unwrap();
+        legacy.as_object_mut().unwrap().remove("confirmed");
+        let restored: Resume = serde_json::from_value(legacy).unwrap();
+        restored.validate(true).unwrap();
+        assert_eq!(restored.confirmed, 0);
     }
 
     #[test]

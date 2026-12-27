@@ -4,6 +4,7 @@ mod view;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::i18n::tr;
 use model::{Field, Frame, Identity, Process, Sort, Table};
@@ -11,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const HISTORY: usize = 60;
+static NEXT_NOTE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -31,6 +33,7 @@ pub enum Msg {
     Select(Identity),
     Edit(String),
     Save,
+    Discard,
     Columns(Option<Field>),
     Toggle(Field),
     Hide(Field),
@@ -112,7 +115,7 @@ pub struct Monitor {
     selected_index: Option<usize>,
     notes: HashMap<Identity, String>,
     drafts: HashMap<Identity, String>,
-    writing: HashMap<Identity, String>,
+    writing: HashMap<Identity, (u64, String)>,
 }
 
 impl Default for Monitor {
@@ -398,7 +401,12 @@ impl Monitor {
     }
 
     fn save(&mut self) -> Option<Value> {
-        let id @ (boot, pid, start) = self.selected?;
+        let id = self.selected?;
+        self.save_note(id)
+    }
+
+    fn save_note(&mut self, id: Identity) -> Option<Value> {
+        let (boot, pid, start) = id;
         if boot == 0 || pid == 0 || start == u64::MAX || self.writing.contains_key(&id) {
             return None;
         }
@@ -408,10 +416,26 @@ impl Monitor {
             return None;
         }
         self.drafts.insert(id, note.clone());
-        self.writing.insert(id, note.clone());
+        let request = NEXT_NOTE.fetch_add(1, Ordering::Relaxed);
+        self.writing.insert(id, (request, note.clone()));
         Some(
-            json!({"op":"processNote","key":json!([self.key,boot,pid,start]).to_string(),"note":note}),
+            json!({"op":"processNote","request":request,"key":json!([self.key,boot,pid,start]).to_string(),"note":note}),
         )
+    }
+
+    pub(super) fn save_drafts(&mut self) -> Vec<Value> {
+        let ids: Vec<_> = self.drafts.keys().copied().collect();
+        ids.into_iter()
+            .filter_map(|id| self.save_note(id))
+            .collect()
+    }
+
+    fn unsaved(&self, except: Option<Identity>) -> Option<Identity> {
+        self.drafts
+            .keys()
+            .copied()
+            .filter(|id| Some(*id) != except && !self.writing.contains_key(id))
+            .min()
     }
 
     pub fn receive(&mut self, m: &Value) -> Vec<Value> {
@@ -459,13 +483,23 @@ impl Monitor {
             }
             "processNote" | "noteError" => {
                 if let Some(id) = m["key"].as_str().and_then(|k| self.parse_key(k)) {
-                    let pending = self.writing.remove(&id);
+                    // A reply is broadcast to all tabs of this server. Only
+                    // acknowledge the write from the tab which submitted it.
+                    let mine = self
+                        .writing
+                        .get(&id)
+                        .is_some_and(|(request, _)| m["request"].as_u64() == Some(*request));
+                    let pending = if mine {
+                        self.writing.remove(&id).map(|(_, text)| text)
+                    } else {
+                        None
+                    };
                     if m["type"] == "noteError" {
                         if pending.is_some() {
                             return vec![json!({"op":"toast","text":m["text"]})];
                         }
                     } else if let Some(text) = m["note"].as_str() {
-                        if pending.as_ref() == self.drafts.get(&id) {
+                        if mine && pending.as_ref() == self.drafts.get(&id) {
                             self.drafts.remove(&id);
                         }
                         if text.is_empty() {
@@ -475,6 +509,11 @@ impl Monitor {
                         }
                         self.annotate();
                         self.refresh();
+                        if mine && self.selected != Some(id) {
+                            // A newer draft may have been typed before the
+                            // previous write completed, then hidden by a filter.
+                            return self.save_note(id).into_iter().collect();
+                        }
                     }
                 }
             }
@@ -504,12 +543,12 @@ impl Monitor {
             Msg::Filter(q) => {
                 self.table().query = q;
                 self.refresh();
-                self.select_match();
+                return self.select_match();
             }
             Msg::State(code) => {
                 self.table().state = code;
                 self.refresh();
-                self.select_match();
+                return self.select_match();
             }
             Msg::NetSort(field) => {
                 self.network_sort.change(field);
@@ -530,7 +569,12 @@ impl Monitor {
                 self.sort_interfaces();
                 self.refresh();
             }
-            Msg::Manage => self.open_manager(),
+            Msg::Manage => {
+                if !self.managing {
+                    self.selected = self.unsaved(None);
+                }
+                self.open_manager()
+            }
             Msg::Expand => self.expanded = !self.expanded,
             Msg::Select(id) => {
                 let mut out = Vec::new();
@@ -552,10 +596,23 @@ impl Monitor {
                         .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
                         .take(50)
                         .collect::<String>();
-                    self.drafts.insert(id, note);
+                    if !self.writing.contains_key(&id)
+                        && self.notes.get(&id).map_or("", String::as_str) == note
+                    {
+                        self.drafts.remove(&id);
+                    } else {
+                        self.drafts.insert(id, note);
+                    }
                 }
             }
             Msg::Save => return self.save().into_iter().collect(),
+            Msg::Discard => {
+                if let Some(id) = self.selected
+                    && !self.writing.contains_key(&id)
+                {
+                    self.drafts.remove(&id);
+                }
+            }
             Msg::Columns(field) => self.chooser = Some(field),
             Msg::Toggle(_) | Msg::Hide(_) | Msg::Reset => {
                 let manager = self.managing;
@@ -581,25 +638,32 @@ impl Monitor {
                 ];
             }
             Msg::Close => {
-                let save = self.chooser.is_none().then(|| self.save()).flatten();
+                let save = if self.chooser.is_none() {
+                    self.save_drafts()
+                } else {
+                    vec![]
+                };
                 self.dismiss();
-                return save.into_iter().collect();
+                return save;
             }
         }
         vec![]
     }
 
-    fn select_match(&mut self) {
+    fn select_match(&mut self) -> Vec<Value> {
         if !self.managing {
-            return;
+            return vec![];
         }
         // A deliberate filter can change the selection. A periodic sample cannot.
         if self
             .selected_index
             .is_none_or(|i| !self.manager.order.contains(&i))
         {
+            let save = self.save();
             self.select_first();
+            return save.into_iter().collect();
         }
+        vec![]
     }
 }
 

@@ -415,7 +415,9 @@ impl Files {
                 effects.push(json!({"op":"tree","path":cursor}));
             }
         }
-        if self.partial {
+        if m["invalidEncoding"] == true {
+            effects.push(skipped_names());
+        } else if self.partial {
             effects.push(toast(tr(
                 "仅显示部分项目，目录过大或含无效名称",
                 "Partial listing. The folder is too large or contains invalid names.",

@@ -77,6 +77,62 @@ impl File {
         Ok(self.session.fstat(self.handle.as_slice()).await?.attrs)
     }
 
+    fn read_limit(&self) -> usize {
+        let local = self
+            .features
+            .max_packet_len
+            .saturating_sub(READ_OVERHEAD_LENGTH) as u64;
+        self.features
+            .limits
+            .and_then(|l| l.read_len)
+            .map_or(local, |remote| remote.min(local)) as usize
+    }
+
+    /// Read one bounded region without changing the sequential cursor.
+    /// Short replies are valid. A zero-length reply indicates EOF.
+    pub async fn read_at(&self, offset: u64, len: usize) -> SftpResult<Vec<u8>> {
+        let len = len.min(self.read_limit());
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        match self
+            .session
+            .read(self.handle.as_slice(), offset, len as u32)
+            .await
+        {
+            Ok(reply) if reply.data.len() <= len => Ok(reply.data),
+            Ok(_) => Err(Error::UnexpectedBehavior(
+                "SFTP reply exceeds read request".into(),
+            )),
+            Err(Error::Status(status)) if status.status_code == StatusCode::Eof => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Maximum payload for one positional write, including the server's
+    /// packet limit (which RawSftpSession checks against the framed packet).
+    pub fn write_limit(&self) -> usize {
+        let overhead = WRITE_OVERHEAD_LENGTH + self.handle.len() as u32 + 4;
+        let local = self.features.max_packet_len.saturating_sub(overhead) as u64;
+        self.features
+            .limits
+            .and_then(|l| l.write_len)
+            .map_or(local, |remote| remote.min(local)) as usize
+    }
+
+    /// Write one region and wait for its own acknowledgement with the
+    /// session timeout. Does not advance the cursor or use the AsyncWrite
+    /// queue. Do not mix with pending AsyncWrite operations.
+    pub async fn write_at(&self, offset: u64, data: Vec<u8>) -> SftpResult<()> {
+        if data.len() > self.write_limit() {
+            return Err(Error::Limited("write exceeds packet limit".into()));
+        }
+        self.session
+            .write(self.handle.as_slice(), offset, data)
+            .await
+            .map(|_| ())
+    }
+
     /// Sets metadata for a remote file.
     pub async fn set_metadata(&self, metadata: Metadata) -> SftpResult<()> {
         self.session
@@ -164,16 +220,7 @@ impl AsyncRead for File {
             Some(f) => f,
             None => {
                 let session = self.session.clone();
-                let local_limit = self
-                    .features
-                    .max_packet_len
-                    .saturating_sub(READ_OVERHEAD_LENGTH) as u64;
-                let max_read_len = self
-                    .features
-                    .limits
-                    .and_then(|l| l.read_len)
-                    .map_or(local_limit, |remote| remote.min(local_limit))
-                    as usize;
+                let max_read_len = self.read_limit();
 
                 let file_handle = self.handle.clone();
 

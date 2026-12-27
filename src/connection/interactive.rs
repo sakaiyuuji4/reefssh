@@ -180,7 +180,7 @@ mod tests {
         let emit: Emit = Arc::new(move |_| {
             let tx = pending.lock().unwrap().take().unwrap();
             assert!(
-                tx.send((Zeroizing::new("secret-test\n".into()), false))
+                tx.send((Zeroizing::new("secret-test\n".into()), None))
                     .is_ok()
             );
         });
@@ -203,7 +203,7 @@ mod tests {
                 _ => panic!("unexpected question"),
             };
             let tx = pending.lock().unwrap().take().unwrap();
-            assert!(tx.send((Zeroizing::new(value.to_owned()), true)).is_ok());
+            assert!(tx.send((Zeroizing::new(value.to_owned()), None)).is_ok());
         });
         let questions = [question("Password"), question(""), question("OTP")];
         let answers = respond("SSH", "", &questions, &prompt, &emit)

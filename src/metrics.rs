@@ -174,6 +174,45 @@ fn secret_name(name: &str) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+enum Client {
+    Curl,
+    Mysql,
+}
+
+impl Client {
+    fn program(arg: &str) -> Option<Self> {
+        let name = arg.rsplit('/').next()?;
+        match name.strip_suffix(".exe").unwrap_or(name) {
+            "curl" => Some(Self::Curl),
+            "mysql" | "mysqladmin" | "mysqldump" | "mysqlcheck" | "mariadb" | "mariadb-dump"
+            | "mariadb-admin" => Some(Self::Mysql),
+            _ => None,
+        }
+    }
+
+    // Return just the option, excluding an attached value. curl supports
+    // grouped flags such as -sSu, while MySQL distinguishes -p from -P.
+    fn credential_flag(self, arg: &str) -> Option<&str> {
+        if arg.starts_with("--") {
+            let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+            return match (self, name) {
+                (Self::Curl, "--user" | "--proxy-user" | "--oauth2-bearer" | "--cookie")
+                | (Self::Mysql, "--password1" | "--password2" | "--password3") => Some(name),
+                _ => None,
+            };
+        }
+        let flags = arg.strip_prefix('-')?;
+        match self {
+            Self::Curl => {
+                let i = flags.find(['u', 'U', 'b'])?;
+                Some(&arg[..i + 2])
+            }
+            Self::Mysql => flags.starts_with('p').then_some("-p"),
+        }
+    }
+}
+
 /// Best-effort filtering of common secret options, assignment arguments and
 /// userinfo in connection URLs. Do not save the command to the session store.
 fn display_command(raw: &str) -> Option<String> {
@@ -189,6 +228,7 @@ fn display_command(raw: &str) -> Option<String> {
         .collect();
     let mut result = Vec::new();
     let mut mask_next = false;
+    let mut client = None;
     // Real /proc command lines retain argument boundaries as tabs. Keep
     // multi-word password values together even when they contain spaces.
     let args: Vec<&str> = if clean.contains('\t') {
@@ -200,11 +240,18 @@ fn display_command(raw: &str) -> Option<String> {
         if mask_next {
             mask_next = false;
             result.push("***".to_owned());
+        } else if let Some(flag) = client.and_then(|c: Client| c.credential_flag(arg)) {
+            if flag.len() == arg.len() {
+                mask_next = true;
+                result.push(flag.to_owned());
+            } else if flag.starts_with("--") {
+                result.push(format!("{flag}=***"));
+            } else {
+                result.push(format!("{flag}***"));
+            }
         } else if let Some((key, _)) = arg.split_once('=').filter(|(key, _)| secret_name(key)) {
             result.push(format!("{key}=***"));
-        } else if secret_name(arg)
-            || matches!(arg, "--user" | "--proxy-user") && clean.starts_with("curl")
-        {
+        } else if secret_name(arg) {
             mask_next = true;
             result.push(arg.to_owned());
         } else if arg.to_ascii_lowercase().starts_with("authorization:") {
@@ -215,6 +262,11 @@ fn display_command(raw: &str) -> Option<String> {
         } else if arg
             .split_whitespace()
             .any(|word| secret_name(word.split_once('=').map_or(word, |(key, _)| key)))
+            || arg.contains(char::is_whitespace)
+                && arg
+                    .split_whitespace()
+                    .any(|word| Client::program(word).is_some())
+                && !crate::store::recordable(arg.trim())
         {
             // An interpreter (e.g. sh -c) may accept a whole command in one
             // argument. Be conservative rather than guessing its quoting.
@@ -224,6 +276,9 @@ fn display_command(raw: &str) -> Option<String> {
         {
             result.push(format!("{scheme}://***@{host}"));
         } else {
+            if client.is_none() {
+                client = Client::program(arg);
+            }
             result.push(arg.to_owned());
         }
     }
@@ -712,6 +767,36 @@ a disk 2000 1000 950 52% /mnt/a  b
         ] {
             assert_eq!(legacy["processes"][0].get(key), Some(&Value::Null));
         }
+    }
+
+    #[test]
+    fn process_arguments_mask_client_credentials_at_argument_boundaries() {
+        for input in [
+            "/usr/bin/curl\t--user\tdemo:TEST_ONLY",
+            "/usr/bin/curl\t--user=demo:TEST_ONLY",
+            "curl\t-u\tdemo:TEST_ONLY",
+            "curl\t-uuser:TEST_ONLY",
+            "curl\t-sSu\tuser:TEST_ONLY with spaces",
+            "curl\t-Udemo:TEST_ONLY",
+            "sudo /usr/bin/curl --proxy-user demo:TEST_ONLY",
+            "mysql\t-pTEST_ONLY",
+            "/usr/bin/mysql\t-p\tTEST_ONLY",
+            "mariadb --password=TEST_ONLY",
+            "mysqldump --password2=TEST_ONLY",
+            "sh\t-c\t/usr/bin/curl -u demo:TEST_ONLY https://example.com",
+        ] {
+            let result = display_command(input).unwrap();
+            assert!(!result.contains("TEST_ONLY"), "{result}");
+            assert!(result.contains("***"));
+        }
+        assert_eq!(
+            display_command("ssh -p 2222 dev").unwrap(),
+            "ssh -p 2222 dev"
+        );
+        assert_eq!(
+            display_command("mysql -P3307 -uroot").unwrap(),
+            "mysql -P3307 -uroot"
+        );
     }
 
     #[test]

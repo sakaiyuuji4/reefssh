@@ -221,14 +221,75 @@ fn note_bound_to_start_time_survives_pid_reuse_and_failed_save() {
     assert_eq!(note[0]["key"], key);
     assert_eq!(note[0]["note"], "工".repeat(50));
     assert!(m.update(Msg::Save).is_empty());
-    m.receive(&json!({"type":"noteError","key":key,"text":"IO"}));
-    assert_eq!(m.update(Msg::Save), note);
-    m.receive(&json!({"type":"processNote","key":key,"note":"工".repeat(50)}));
+    m.receive(&json!({"type":"noteError","key":key,"request":note[0]["request"],"text":"IO"}));
+    let retried = m.update(Msg::Save);
+    assert_eq!(retried[0]["key"], key);
+    assert_eq!(retried[0]["note"], note[0]["note"]);
+    m.receive(&json!({"type":"processNote","key":key,"request":retried[0]["request"],"note":"工".repeat(50)}));
     m.update(Msg::State("noted"));
     assert!(m.manager.order.is_empty());
     m.receive(&sample());
     assert_eq!(m.manager.order, [1]);
     assert!(m.drafts.is_empty());
+}
+
+#[test]
+fn filtering_saves_the_original_process_even_if_it_exits_before_the_ack() {
+    for filter in [Msg::State("S"), Msg::Filter("init".into())] {
+        let mut m = Monitor::default();
+        m.configure(HOST, &json!({}), &json!({}));
+        m.update(Msg::Manage);
+        m.receive(&sample());
+        m.update(Msg::Edit("worker".into()));
+        let saved = m.update(filter);
+        assert_eq!(saved[0]["key"], json!([HOST, 120, 2, 31]).to_string());
+        assert_eq!(m.current().unwrap().pid, 1);
+        m.update(Msg::Edit("system".into()));
+        let second = m.update(Msg::Close);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0]["key"], json!([HOST, 120, 1, 30]).to_string());
+        let mut next = sample();
+        next["data"]["processes"][1]["start"] = json!(90);
+        m.receive(&next);
+        for req in [second, saved] {
+            let mut done = req[0].clone();
+            done["type"] = json!("processNote");
+            m.receive(&done);
+        }
+        assert!(!m.dirty());
+        assert_eq!(m.notes[&(120, 2, 31)], "worker");
+        assert!(!m.notes.contains_key(&(120, 2, 90)));
+    }
+}
+
+#[test]
+fn closing_with_an_inflight_note_flushes_newer_text_and_keeps_failures_recoverable() {
+    let mut m = Monitor::default();
+    m.configure(HOST, &json!({}), &json!({}));
+    m.update(Msg::Manage);
+    m.receive(&sample());
+    m.update(Msg::Edit("old".into()));
+    let mut first = m.update(Msg::Save)[0].clone();
+    m.update(Msg::Edit("new".into()));
+    assert!(m.update(Msg::Close).is_empty());
+    first["type"] = json!("processNote");
+    let mut other = first.clone();
+    other["request"] = json!(0);
+    assert!(m.receive(&other).is_empty());
+    let mut next = m.receive(&first)[0].clone();
+    assert_eq!(next["note"], "new");
+    next["type"] = json!("noteError");
+    next["text"] = json!("IO");
+    assert_eq!(m.receive(&next)[0]["op"], "toast");
+    let mut sample = sample();
+    sample["data"]["processes"][1]["start"] = json!(90);
+    m.receive(&sample);
+    m.update(Msg::Manage);
+    assert_eq!(m.selected, Some((120, 2, 31)));
+    assert!(m.current().is_none());
+    assert!(m.dirty());
+    m.update(Msg::Discard);
+    assert!(!m.dirty());
 }
 
 #[test]

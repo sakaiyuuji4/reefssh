@@ -71,6 +71,7 @@ pub struct Hub {
     plugins: crate::components::Registry,
     sessions: HashMap<u64, Session>,
     keep_history: bool,
+    history_cleanup_pending: bool,
     pending: Arc<Mutex<PendingHistory>>,
     storage: Storage,
     emit: Emit,
@@ -81,6 +82,7 @@ impl Hub {
         let keep_history = storage.lock().unwrap().data.options["keep"] == true;
         Self {
             keep_history,
+            history_cleanup_pending: false,
             pending: Default::default(),
             plugins: Default::default(),
             storage,
@@ -124,7 +126,23 @@ impl Hub {
             .ok();
         });
     }
-    pub fn flush_history(&self) -> Result<()> {
+    pub fn flush_history(&mut self) -> Result<()> {
+        // If opting out failed on disk, retry on shutdown even when no new
+        // commands are waiting. Do not silently re-enable storage on restart.
+        if self.history_cleanup_pending {
+            self.storage
+                .lock()
+                .unwrap()
+                .change(|db| {
+                    db.options["keep"] = json!(false);
+                    db.commands.clear();
+                })
+                .context(tr(
+                    "磁盘上的命令历史尚未清除",
+                    "Command history on disk has not been cleared",
+                ))?;
+            self.history_cleanup_pending = false;
+        }
         flush_pending(&self.storage, &self.pending)
     }
     #[cfg(test)]
@@ -148,10 +166,25 @@ impl Hub {
             "preview" | "saveSegment" | "externalEdit" | "externalStop"
         )
         .then(|| cmd["token"].as_u64());
+        let open_id = cmd["openId"].as_u64();
         let path = (preview_token.is_some()
-            || matches!(op.as_str(), "permissions" | "chmod" | "tree" | "move"))
+            || matches!(
+                op.as_str(),
+                "open" | "permissions" | "chmod" | "tree" | "move"
+            ))
         .then(|| cmd["path"].clone());
         if let Err(e) = self.route(&op, id, &mut cmd) {
+            if op == "open" {
+                (self.emit)(json!({"type":"fileError","id":id,"op":op,"path":path,
+                    "openId":open_id,"text":format!("{e:#}")}));
+                return;
+            }
+            if op == "options" {
+                (self.emit)(
+                    json!({"type":"notice","op":op,"keep":self.keep_history,"text":format!("{e:#}")}),
+                );
+                return;
+            }
             if let Some(token) = preview_token {
                 (self.emit)(
                     json!({"type":"fileError","id":id,"op":op,"path":path,"token":token,"text":format!("{e:#}")}),
@@ -170,14 +203,14 @@ impl Hub {
                     json!({"type":"groupsError","id":id,"request":cmd["request"].as_u64(),
                         "key":key,"text":format!("{e:#}")})
                 } else {
-                    json!({"type":"noteError","key":key,"text":format!("{e:#}")})
+                    json!({"type":"noteError","key":key,"request":cmd["request"].as_u64(),"text":format!("{e:#}")})
                 };
                 (self.emit)(reply);
                 return;
             }
             let kind = match op.as_str() {
                 "connect" => "closed",
-                "list" | "tree" | "open" | "save" | "mkdir" | "move" | "rename" | "createFile"
+                "list" | "tree" | "save" | "mkdir" | "move" | "rename" | "createFile"
                 | "permissions" | "chmod" | "download" | "upload" => "fileError",
                 _ => "notice",
             };
@@ -294,7 +327,11 @@ impl Hub {
                     .as_str()
                     .context(tr("缺少进程备注", "Missing process note"))?;
                 let saved = self.storage.lock().unwrap().set_process_note(key, note)?;
-                emit(json!({"type":"processNote","key":key,"note":saved}));
+                let mut reply = json!({"type":"processNote","key":key,"note":saved});
+                if let Some(request) = cmd["request"].as_u64() {
+                    reply["request"] = json!(request);
+                }
+                emit(reply);
             }
             "options" => {
                 let o = &cmd["options"];
@@ -305,7 +342,17 @@ impl Hub {
                 let low_load = o["lowLoad"] == true;
                 let blink = o["blink"] == true;
                 let mut storage = self.storage.lock().unwrap();
-                storage.change(|db| {
+                // Opt-out is immediate, including on a read-only or full disk.
+                // Holding the store lock also serializes us with a delayed flush.
+                if !keep {
+                    self.history_cleanup_pending |= self.keep_history
+                        || storage.data.options["keep"] == true
+                        || !storage.data.commands.is_empty();
+                    self.keep_history = false;
+                    self.pending.lock().unwrap().entries.clear();
+                }
+                let clear_history = !keep || self.history_cleanup_pending;
+                let saved = storage.change(|db| {
                     let download_limit = o["downloadLimit"].as_u64().unwrap_or(0).min(1048576);
                     let language = Language::from_code(o["language"].as_str().or_else(|| db.options["language"].as_str()));
                     let retries = o["retries"].as_u64().unwrap_or(3).min(6);
@@ -339,14 +386,20 @@ impl Hub {
                             );
                         }
                     }
-                    if !keep {
+                    if clear_history {
                         db.commands.clear();
                     }
-                })?;
-                self.keep_history = keep;
-                if !keep {
-                    self.pending.lock().unwrap().entries.clear()
+                });
+                if self.history_cleanup_pending {
+                    saved.context(tr(
+                        "本次已停止记录，磁盘历史未清除，请重试保存设置",
+                        "Recording stopped for this session. History remains on disk. Save settings again to retry.",
+                    ))?;
+                } else {
+                    saved?;
                 }
+                self.history_cleanup_pending = false;
+                self.keep_history = keep;
                 drop(storage);
                 for session in self.sessions.values() {
                     session.link.low_load(low_load);
@@ -465,6 +518,14 @@ impl Hub {
                 p.validate()?;
                 let key = p.id();
                 let mut db = self.storage.lock().unwrap();
+                // A password prompt may belong to an older tab. Do not replace
+                // an existing profile, even if the UI still believes it is new.
+                if op == "profile"
+                    && cmd["onlyIfMissing"] == true
+                    && db.data.profiles.iter().any(|saved| saved.id() == key)
+                {
+                    return Ok(());
+                }
                 let clear = op == "remove" || !p.uses_password();
                 db.change(|d| {
                     if clear {
@@ -486,6 +547,9 @@ impl Hub {
                 emit(
                     json!({"type":"profiles","profiles":db.data.profiles,"savedPasswords":db.data.saved_passwords()}),
                 );
+                if op == "remove" {
+                    emit(json!({"type":"historyCleared","key":key}));
+                }
             }
             "selectKey" => {
                 self.rt.spawn_blocking(move || {
@@ -605,9 +669,10 @@ fn download_settings(storage: &Storage, action: &str, emit: &Emit) -> Result<()>
         None
     };
     let mut db = storage.lock().unwrap();
+    let path = db.download_path(selected.as_deref())?;
     db.change(|data| data.download_dir = selected)?;
     emit(
-        json!({"type":"downloads","downloadPath":db.downloads()?,"customDownload":db.data.download_dir.is_some()}),
+        json!({"type":"downloads","downloadPath":path,"customDownload":db.data.download_dir.is_some()}),
     );
     Ok(())
 }
@@ -994,6 +1059,71 @@ mod tests {
             let saved: Value = serde_json::from_slice(&fs::read(&scratch.0).unwrap()).unwrap();
             assert_eq!(saved["options"]["scrollback"], expected);
         }
+    }
+
+    #[tokio::test]
+    async fn failed_opt_out_stops_recording_and_retries_cleanup_at_shutdown() {
+        let scratch = Scratch::new("history-opt-out");
+        let path = &scratch.0;
+        let storage = Arc::new(Mutex::new(Store::load(path.clone()).unwrap()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut hub = Hub::new(
+            storage,
+            Arc::new(move |m| tx.send(m).unwrap()),
+            Handle::current(),
+        );
+        let key = "dev@[one]:22";
+        hub.handle_value(json!({"op":"options","options":{"keep":true}}));
+        hub.record(key, "whoami");
+        hub.flush_history().unwrap();
+        hub.record(key, "hostname");
+        let prior = path.with_extension("prev");
+        fs::rename(path, &prior).unwrap();
+        fs::create_dir(path).unwrap();
+        hub.handle_value(json!({"op":"options","options":{"keep":false}}));
+        assert!(!hub.keep_history && hub.history_cleanup_pending);
+        let warning = rx.try_iter().find(|m| m["type"] == "notice").unwrap();
+        assert_eq!(warning["keep"], false);
+        assert!(hub.pending.lock().unwrap().entries.is_empty());
+        assert!(hub.flush_history().is_err());
+        fs::remove_dir(path).unwrap();
+        fs::rename(prior, path).unwrap();
+        hub.record(key, "pwd");
+        assert!(hub.pending.lock().unwrap().entries.is_empty());
+        hub.flush_history().unwrap();
+        let disk: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(disk["options"]["keep"], false);
+        assert_eq!(disk["commands"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn removing_a_profile_forgets_pending_history_and_notifies_open_tabs() {
+        let scratch = Scratch::new("history-remove");
+        let profile = json!({"host":"one","port":22,"user":"dev"});
+        let key = "dev@[one]:22";
+        fs::write(
+            &scratch.0,
+            json!({"profiles":[profile],"options":{"keep":true},
+            "commands":{(key):["ls"], "ops@[two]:22":["whoami"]}})
+            .to_string(),
+        )
+        .unwrap();
+        let storage = Arc::new(Mutex::new(Store::load(scratch.0.clone()).unwrap()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut hub = Hub::new(
+            storage,
+            Arc::new(move |m| tx.send(m).unwrap()),
+            Handle::current(),
+        );
+        hub.record(key, "pwd");
+        hub.handle_value(json!({"op":"remove","profile":profile}));
+        hub.flush_history().unwrap();
+        let disk: Value = serde_json::from_slice(&fs::read(&scratch.0).unwrap()).unwrap();
+        assert_eq!(disk["commands"], json!({"ops@[two]:22":["whoami"]}));
+        assert!(
+            rx.try_iter()
+                .any(|m| m == json!({"type":"historyCleared","key":key}))
+        );
     }
 
     #[tokio::test]

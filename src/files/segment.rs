@@ -1,7 +1,14 @@
 //! A preview keeps line fingerprints, not an open handle or another text cache.
-//! Small equal-length edits use one byte range. Larger edits and resizes use a staged splice.
+//! All edits upload just the replacement bytes. The remote helper builds the
+//! new inode and checks both names on either side of a single atomic exchange.
 use super::*;
+use crate::connection::Emit;
+use crate::connection::Session;
 use std::collections::VecDeque;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 
 type Hash = [u8; 32];
 
@@ -151,25 +158,125 @@ async fn match_bytes(file: &mut RemoteFile, offset: u64, expected: &[u8]) -> Res
     Ok(())
 }
 
-async fn write(file: &mut RemoteFile, data: &[u8]) -> Result<()> {
-    for chunk in data.chunks(32 * 1024) {
-        io(file.write_all(chunk)).await?;
-    }
-    Ok(())
-}
-
 async fn finish(mut file: RemoteFile) -> Result<()> {
     io(file.flush()).await?;
     file_request(file.sync_all()).await?;
     io(file.close()).await
 }
 
-pub(super) async fn save(
+// Keep slow splices off the directory browser. Dropping the connection also
+// drops this set, so it cannot publish to a later session after reconnect.
+#[derive(Default)]
+pub(super) struct Edits {
+    tasks: tokio::task::JoinSet<()>,
+    current: Option<Arc<Control>>,
+}
+
+const PREPARING: u8 = 0;
+const CANCELED: u8 = 1;
+const COMMITTING: u8 = 2;
+const DONE: u8 = 3;
+struct Control {
+    state: AtomicU8,
+    path: String,
+    token: u64,
+    report: bool,
+    emit: Emit,
+}
+impl Control {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.state.load(Ordering::Acquire) != CANCELED,
+            tr("已取消保存，草稿已保留", "Save canceled. Draft kept.")
+        );
+        Ok(())
+    }
+    fn progress(&self, phase: &str) {
+        if self.report {
+            (self.emit)(
+                json!({"type":"segmentProgress","path":self.path,"token":self.token,"phase":phase}),
+            );
+        }
+    }
+}
+
+impl Edits {
+    pub(super) fn handle(
+        &mut self,
+        session: &Arc<Session>,
+        emit: &Emit,
+        cursor: Option<&Preview>,
+        cmd: Value,
+    ) {
+        while self.tasks.try_join_next().is_some() {}
+        let path = cmd["path"].as_str().unwrap_or_default();
+        let token = cmd["token"].as_u64().unwrap_or(0);
+        if cmd["op"] == "cancelSegment" {
+            if let Some(active) = &self.current
+                && active.token == token
+                && active.path == path
+            {
+                let _ = active.state.compare_exchange(
+                    PREPARING,
+                    CANCELED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            return;
+        }
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|c| c.state.load(Ordering::Acquire) != DONE)
+        {
+            emit(
+                json!({"type":"fileError","path":path,"op":"saveSegment","token":token,"text":tr("正在保存其他片段","Another edit is being saved.")}),
+            );
+            return;
+        }
+        let ctl = Arc::new(Control {
+            state: AtomicU8::new(PREPARING),
+            path: path.to_owned(),
+            token,
+            emit: emit.clone(),
+            report: cmd["progress"] == true,
+        });
+        self.current = Some(ctl.clone());
+        let session = session.clone();
+        let cursor = cursor.cloned();
+        self.tasks.spawn(async move {
+            let result:Result<()> = async {
+                ctl.check()?;
+                let sftp=timeout(SAVE_IDLE,crate::connection::open_sftp(&session)).await??;
+                let result=save(&session,&sftp,cursor.as_ref(),&ctl,&cmd).await;
+                let _=timeout(Duration::from_secs(1),sftp.close()).await;
+                result
+            }.await;
+            ctl.state.store(DONE,Ordering::Release);
+            let event=match result {
+                Ok(())=>json!({"type":"segmentSaved","path":ctl.path,"token":token}),
+                Err(err)=>{
+                    let denied=matches!(err.downcast_ref::<SftpError>(),Some(SftpError::Status(s)) if s.status_code == StatusCode::PermissionDenied)
+                        ||err.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::PermissionDenied);
+                    let unconfirmed=err.is::<UnconfirmedSave>();
+                    let text=if denied && !unconfirmed {tr("权限不足，请检查文件与所在目录的读写权限","Permission denied. Check the file and folder permissions.").to_owned()}else{format!("{err:#}")};
+                    json!({"type":"fileError","op":"saveSegment","path":ctl.path,"token":token,"text":text,"unconfirmed":unconfirmed})
+                }
+            };
+            (ctl.emit)(event);
+        });
+    }
+}
+
+async fn save(
+    session: &Session,
     sftp: &SftpSession,
     cursor: Option<&Preview>,
-    path: &str,
+    ctl: &Control,
     cmd: &Value,
 ) -> Result<()> {
+    let path = ctl.path.as_str();
     let invalid = tr(
         "预览片段已失效，请刷新",
         "Stale preview segment. Refresh the file.",
@@ -199,50 +306,32 @@ pub(super) async fn save(
     if data == original {
         return io(file.close()).await;
     }
-    // Avoid leaving a partially patched range if a later write fails.
-    if data.len() != original.len() || data.len() > 32 * 1024 {
-        let source = Source::Splice {
-            file,
+    io(file.close()).await?;
+    publish(
+        session,
+        sftp,
+        path,
+        &attrs,
+        Edit {
             offset,
-            original,
-            data: &data,
-        };
-        return staged(sftp, path, &attrs, source).await.map(|_| ());
-    }
-    ensure!(unchanged(&regular(sftp, path).await?, &attrs), conflict());
-    io(file.seek(SeekFrom::Start(offset))).await?;
-    let confirmed: Result<()> = async {
-        write(&mut file, &data).await?;
-        finish(file).await?;
-        let after = regular(sftp, path).await?;
-        ensure!(
-            same_access(&after, &attrs) && after.size == attrs.size,
-            conflict()
-        );
-        let mut check = file_request(sftp.open(path)).await?;
-        match_bytes(&mut check, offset, &data).await?;
-        io(check.close()).await?;
-        ensure!(unchanged(&regular(sftp, path).await?, &after), conflict());
-        Ok(())
-    }
-    .await;
-    confirmed.context(UnconfirmedSave)
+            removed: original.len() as u64,
+            expected: Sha256::digest(original).into(),
+        },
+        &mut data.as_slice(),
+        Some(ctl),
+    )
+    .await
+    .map(|_| ())
 }
 
-enum Source<'a> {
-    Whole {
-        expected: Hash,
-        reader: &'a mut (dyn AsyncRead + Unpin + Send),
-    },
-    Splice {
-        file: RemoteFile,
-        offset: u64,
-        original: &'a [u8],
-        data: &'a [u8],
-    },
+struct Edit {
+    offset: u64,
+    removed: u64,
+    expected: Hash,
 }
 
 pub(crate) async fn replace_remote(
+    session: &Session,
     sftp: &SftpSession,
     path: &str,
     expected_sha256: &Hash,
@@ -251,171 +340,96 @@ pub(crate) async fn replace_remote(
     let attrs = regular(sftp, path).await?;
     // Directory write access alone must not bypass a read-only target.
     io(writable(sftp, path, &attrs).await?.close()).await?;
-    staged(
+    publish(
+        session,
         sftp,
         path,
         &attrs,
-        Source::Whole {
+        Edit {
+            offset: 0,
+            removed: attrs.size.context(conflict())?,
             expected: *expected_sha256,
-            reader: data,
         },
+        data,
+        None,
     )
     .await
 }
 
-// Stream untouched bytes through a bounded buffer. Hash the outgoing file and,
-// when splicing, the corresponding bytes of the original in the same pass.
-async fn pump(
-    from: &mut (impl AsyncRead + Unpin + ?Sized),
-    mut to: Option<&mut RemoteFile>,
-    hash: &mut Sha256,
-    mut original: Option<&mut Sha256>,
-) -> Result<u64> {
-    let mut buf = vec![0u8; 32 * 1024];
-    let mut total = 0;
-    loop {
-        let n = io(from.read(&mut buf)).await?;
-        if n == 0 {
-            return Ok(total);
-        }
-        let data = &buf[..n];
-        if let Some(out) = to.as_deref_mut() {
-            write(out, data).await?;
-        }
-        hash.update(data);
-        if let Some(old) = original.as_deref_mut() {
-            old.update(data);
-        }
-        total += n as u64;
-    }
-}
-
-async fn stage_contents(
-    source: Source<'_>,
-    temp: &mut RemoteFile,
-    old_len: u64,
-) -> Result<(Hash, Hash, u64)> {
-    let mut new = Sha256::new();
-    let (expected, len) = match source {
-        Source::Whole { expected, reader } => {
-            (expected, pump(reader, Some(temp), &mut new, None).await?)
-        }
-        Source::Splice {
-            mut file,
-            offset,
-            original,
-            data,
-        } => {
-            let mut old = Sha256::new();
-            io(file.seek(SeekFrom::Start(0))).await?;
-            let n = pump(
-                &mut (&mut file).take(offset),
-                Some(temp),
-                &mut new,
-                Some(&mut old),
-            )
-            .await?;
-            ensure!(n == offset, conflict());
-            match_bytes(&mut file, offset, original).await?;
-            old.update(original);
-            write(temp, data).await?;
-            new.update(data);
-            let tail = old_len - offset - original.len() as u64;
-            let n = pump(
-                &mut (&mut file).take(tail),
-                Some(temp),
-                &mut new,
-                Some(&mut old),
-            )
-            .await?;
-            io(file.close()).await?;
-            ensure!(n == tail, conflict());
-            (old.finalize().into(), offset + data.len() as u64 + tail)
-        }
-    };
-    io(temp.flush()).await?;
-    Ok((expected, new.finalize().into(), len))
-}
-
-async fn verify(
-    sftp: &SftpSession,
-    path: &str,
-    meta: &FileAttributes,
-    len: u64,
-    expected: &Hash,
-) -> Result<FileAttributes> {
-    let before = regular(sftp, path).await?;
-    ensure!(
-        same_access(&before, meta) && before.size == Some(len),
-        conflict()
-    );
-    let mut file = file_request(sftp.open(path)).await?;
-    ensure!(
-        unchanged(&before, &file_request(file.metadata()).await?),
-        conflict()
-    );
-    let mut digest = Sha256::new();
-    let n = pump(&mut (&mut file).take(len), None, &mut digest, None).await?;
-    io(file.close()).await?;
-    let hash: Hash = digest.finalize().into();
-    ensure!(
-        n == len && hash == *expected && unchanged(&regular(sftp, path).await?, &before),
-        conflict()
-    );
-    Ok(before)
-}
-
-fn sibling(path: &str, ext: &str) -> Result<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|_| {
-        anyhow::anyhow!(tr(
-            "无法创建临时文件名",
-            "Cannot create a temporary filename."
-        ))
-    })?;
-    child(
-        parent(path),
-        &format!(".reefssh-{:032x}.{ext}", u128::from_be_bytes(bytes)),
+fn unavailable() -> &'static str {
+    tr(
+        "服务器不支持安全保存，请保留草稿。需要 SSH 命令、Python 3、Linux 文件租约和原子交换",
+        "Safe save unavailable. Keep your draft. Requires SSH exec, Python 3, Linux file leases and atomic exchange.",
     )
 }
 
-async fn match_access(file: &RemoteFile, original: &FileAttributes) -> Result<()> {
-    let mode = original.permissions.context(conflict())?;
-    ensure!(
-        mode & 0o7000 == 0 && original.uid.is_some() && original.gid.is_some(),
-        tr(
-            "无法安全保留文件权限，已取消保存",
-            "Cannot safely preserve file permissions."
-        )
-    );
-    let actual = file_request(file.metadata()).await?;
-    if actual.uid != original.uid || actual.gid != original.gid {
-        let mut owner = FileAttributes::empty();
-        owner.uid = original.uid;
-        owner.gid = original.gid;
-        file_request(file.set_metadata(owner)).await.context(tr(
-            "无法保留文件归属，已取消保存",
-            "Cannot preserve ownership. Save cancelled.",
-        ))?;
+async fn reply(stream: &mut (impl AsyncRead + Unpin), expected: u8) -> Result<()> {
+    // Heartbeats permit long local disk copies without an unbounded network wait.
+    for _ in 0..600 {
+        match io(stream.read_u8()).await? {
+            b'.' => continue,
+            b'B' => bail!(tr(
+                "文件正在使用，请关闭占用程序后重试",
+                "File in use. Close the other program and try again."
+            )),
+            b'C' => bail!(tr(
+                "保存冲突，远程文件已改变",
+                "Save conflict. The remote file changed."
+            )),
+            b'D' => bail!(tr(
+                "权限不足或无法保留原文件权限",
+                "Insufficient permissions or file permissions cannot be preserved."
+            )),
+            b'U' => bail!(unavailable()),
+            b'E' => bail!(tr(
+                "服务器写入失败，请检查剩余空间和文件状态",
+                "Remote write failed. Check free space and the file."
+            )),
+            value if value == expected => return Ok(()),
+            _ => bail!(tr("无法确认远端保存状态", "Invalid remote save response.")),
+        }
     }
-    let mut permissions = FileAttributes::empty();
-    permissions.permissions = Some(mode & 0o777);
-    file_request(file.set_metadata(permissions)).await?;
-    ensure!(
-        same_access(&file_request(file.metadata()).await?, original),
-        conflict()
-    );
-    Ok(())
+    bail!(tr("保存超时", "Save timed out."))
 }
 
-async fn staged(
+fn digest_text(hash: &Hash) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(64);
+    for byte in hash {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    text
+}
+
+async fn publish(
+    session: &Session,
     sftp: &SftpSession,
     path: &str,
     attrs: &FileAttributes,
-    source: Source<'_>,
+    edit: Edit,
+    source: &mut (impl AsyncRead + Unpin + Send),
+    ctl: Option<&Control>,
 ) -> Result<Hash> {
-    let temp = sibling(path, "part")?;
-    let old_len = attrs.size.context(conflict())?;
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!(unavailable()))?;
+    let stem = format!(".reefssh-{:032x}", u128::from_be_bytes(nonce));
+    let temp = child(parent(path), &format!("{stem}.part"))?;
+    let backup = child(parent(path), &format!("{stem}.bak"))?;
+    // No pathname, file content, or other user input is interpolated into shell code.
+    // The SFTP-only, random patch name also proves that both channels see the same directory.
+    let command = format!(
+        "# REEFSSH_SAFE_SAVE_V1\npython3 -I -B -S -c '{}'",
+        include_str!("publish.py").replace('\'', "'\\''")
+    );
+    let mut stream = timeout(SAVE_IDLE, async {
+        let channel = session.channel_open_session().await?;
+        channel.exec(true, command).await?;
+        Ok::<_, russh::Error>(channel.into_stream())
+    })
+    .await
+    .context(unavailable())?
+    .context(unavailable())?;
+    reply(&mut stream, b'R').await.context(unavailable())?;
     let mut private = FileAttributes::empty();
     private.permissions = Some(0o600);
     let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
@@ -425,81 +439,77 @@ async fn staged(
             "无法创建临时文件，请检查目录写权限",
             "Cannot create a temporary file. Check directory permissions.",
         ))?;
-    let mut published = false;
     let result = async {
-        let (old, new, len) = stage_contents(source, &mut file, old_len).await?;
-        match_access(&file, attrs).await?;
-        finish(file).await?;
-        let ready = verify(sftp, &temp, attrs, len, &new).await?;
-        let current = verify(sftp, path, attrs, old_len, &old).await?;
-        ensure!(
-            unchanged(attrs, &current) && unchanged(&regular(sftp, &temp).await?, &ready),
-            conflict()
-        );
-
-        // Only an unadvertised extension permits a v3 fallback. A timeout may
-        // mean the replacement already happened; never replay that request.
-        if file_request(sftp.posix_rename(&temp, path))
-            .await
-            .context(UnconfirmedSave)?
-        {
-            published = true;
-            verify(sftp, path, attrs, len, &new)
-                .await
-                .context(UnconfirmedSave)?;
-        } else {
-            let backup = sibling(path, "bak")?;
-            let recovery = || {
-                crate::trf!(
-                    "请核对原文件及备份路径 {backup}",
-                    "Check the original file and backup path {backup}"
-                )
-            };
-            require_absent(sftp, &backup).await?;
-            file_request(sftp.rename(path, backup.as_str()))
-                .await
-                .with_context(recovery)
-                .context(UnconfirmedSave)?;
-            // Standard v3 renames do not replace a competing file. Only roll
-            // back into a vacant name, leaving the backup for manual recovery
-            // if any writer has claimed the old path in the meantime.
-            let swap: Result<()> = async {
-                let moved = regular(sftp, &backup).await?;
-                ensure!(unchanged(attrs, &moved), conflict());
-                file_request(sftp.rename(temp.as_str(), path)).await?;
-                Ok(())
+        let mut hash = Sha256::new();
+        let mut len = 0u64;
+        let mut buf = vec![0; 32 * 1024];
+        loop {
+            if let Some(c) = ctl {
+                c.check()?;
             }
-            .await;
-            if let Err(error) = swap {
-                if require_absent(sftp, path).await.is_ok()
-                    && file_request(sftp.rename(backup.as_str(), path))
-                        .await
-                        .is_ok()
-                {
-                    return Err(error.context(tr(
-                        "替换失败，已恢复原文件",
-                        "Replacement failed. Original file restored.",
-                    )));
-                }
-                return Err(error.context(recovery()).context(UnconfirmedSave));
+            let n = io(source.read(&mut buf)).await?;
+            if n == 0 {
+                break;
             }
-            published = true;
-            let check: Result<()> = async {
-                verify(sftp, path, attrs, len, &new).await?;
-                let previous = verify(sftp, &backup, attrs, old_len, &old).await?;
-                ensure!(unchanged(attrs, &previous), conflict());
-                file_request(sftp.remove_file(backup.as_str())).await?;
-                Ok(())
-            }
-            .await;
-            check.with_context(recovery).context(UnconfirmedSave)?;
+            io(file.write_all(&buf[..n])).await?;
+            hash.update(&buf[..n]);
+            len += n as u64;
         }
-        Ok(new)
+        finish(file).await?;
+        if let Some(c) = ctl {
+            c.check()?;
+            c.progress("building");
+        }
+        let hash: Hash = hash.finalize().into();
+        let request = json!({
+            "path":path,"stem":stem,"size":attrs.size,"mode":attrs.permissions,"uid":attrs.uid,
+            "gid":attrs.gid,"mtime":attrs.mtime,
+            "offset":edit.offset,"remove":edit.removed,"length":len,
+            "expected":digest_text(&edit.expected),"digest":digest_text(&hash)
+        });
+        io(stream.write_all(format!("{request}\n").as_bytes())).await?;
+        reply(&mut stream, b'P').await?;
+        ensure!(unchanged(attrs, &regular(sftp, path).await?), conflict());
+        if let Some(c) = ctl {
+            if c.state
+                .compare_exchange(PREPARING, COMMITTING, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                c.check()?;
+            }
+            c.progress("committing");
+        }
+        // The old path is never moved away. A lost acknowledgement after
+        // exchange leaves a complete file at path and the old inode at backup.
+        let commit = async {
+            io(stream.write_all(b"commit\n")).await?;
+            reply(&mut stream, b'X').await?;
+            let current = regular(sftp, path).await?;
+            let new_len = attrs.size.context(conflict())? - edit.removed + len;
+            ensure!(
+                same_access(&current, attrs)
+                    && current.size == Some(new_len)
+                    && unchanged(attrs, &regular(sftp, &backup).await?),
+                conflict()
+            );
+            io(stream.write_all(b"finish\n")).await?;
+            reply(&mut stream, b'S').await?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        commit
+            .with_context(|| {
+                crate::trf!(
+                    "请核对原路径和可能保留的备份 {backup}",
+                    "Check the original path and any retained backup at {backup}"
+                )
+            })
+            .context(UnconfirmedSave)?;
+        Ok(hash)
     }
     .await;
-    if result.is_err() && !published {
-        let _ = file_request(sftp.remove_file(temp)).await;
-    }
+    // The helper never stores the previous contents under the .part name.
+    let _ = file_request(sftp.remove_file(temp)).await;
     result
 }
 

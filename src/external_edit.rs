@@ -72,7 +72,7 @@ fn check_size(size: u64) -> Result<()> {
 // instead of decoding chunks lossily, and keep original BOM and line endings.
 async fn snapshot(
     source: &mut (impl AsyncRead + Unpin),
-    dest: &mut File,
+    dest: &mut (impl tokio::io::AsyncWrite + Unpin),
     expected: u64,
 ) -> Result<Hash> {
     check_size(expected)?;
@@ -211,7 +211,7 @@ impl Draft {
         stamp(&fs::symlink_metadata(&self.path).await?)
     }
 
-    async fn read_changed(&self, stable: Stamp) -> Result<Option<(File, Hash)>> {
+    async fn open_stable(&self, stable: Stamp) -> Result<Option<File>> {
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(windows)]
@@ -220,10 +220,30 @@ impl Draft {
         options.custom_flags(0x104); // O_NOFOLLOW | O_NONBLOCK
         #[cfg(target_os = "linux")]
         options.custom_flags(0o404000); // O_NOFOLLOW | O_NONBLOCK
-        let mut input = options.open(&self.path).await?;
+        let input = options.open(&self.path).await?;
         if stamp(&input.metadata().await?)? != stable {
             return Ok(None);
         }
+        Ok(Some(input))
+    }
+
+    async fn matches(&self, stable: Stamp, digest: Hash) -> Result<bool> {
+        if self.current().await? != stable {
+            return Ok(false);
+        }
+        let Some(mut input) = self.open_stable(stable).await? else {
+            return Ok(false);
+        };
+        let observed = snapshot(&mut input, &mut tokio::io::sink(), stable.length).await;
+        Ok(self.current().await? == stable
+            && stamp(&input.metadata().await?)? == stable
+            && observed? == digest)
+    }
+
+    async fn read_changed(&self, stable: Stamp) -> Result<Option<(File, Hash)>> {
+        let Some(mut input) = self.open_stable(stable).await? else {
+            return Ok(None);
+        };
         // Upload a private, immutable snapshot, not the file the editor may
         // already be rewriting for its next save.
         let target = self.dir.join("snapshot.tmp");
@@ -365,6 +385,7 @@ async fn launch(_: &Path) -> Result<()> {
 }
 
 async fn watch(
+    session: &crate::connection::Session,
     rx: &mut mpsc::Receiver<Value>,
     emit: &Emit,
     req: &Request,
@@ -373,12 +394,16 @@ async fn watch(
     mut remote_hash: Hash,
 ) -> Result<()> {
     let mut previous = None;
+    let mut syncing = false;
     let mut misses = 0;
     loop {
         tokio::select! {
             cmd = rx.recv() => {
                 if req.stop(cmd, emit) {
-                    draft.keep = draft.current().await.ok() != draft.clean;
+                    draft.keep = true;
+                    if let Some(clean) = draft.clean {
+                        draft.keep = !draft.matches(clean,remote_hash).await.unwrap_or(false);
+                    }
                     return Ok(());
                 }
                 continue;
@@ -414,22 +439,46 @@ async fn watch(
             continue;
         };
         if hash != remote_hash {
-            emit(req.message("saving"));
+            draft.keep = true;
+            if !syncing {
+                emit(req.message("saving"));
+                syncing = true;
+            }
             let saved =
-                crate::files::replace_remote(sftp, &req.path, &remote_hash, &mut file).await?;
+                crate::files::replace_remote(session, sftp, &req.path, &remote_hash, &mut file)
+                    .await?;
             ensure!(
                 saved == hash,
                 tr("同步内容校验失败", "Synced content did not match.")
             );
             remote_hash = saved;
+        }
+        // A second save can arrive during the upload, including an atomic
+        // editor rename. Do not announce an older version as synchronized.
+        drop(file);
+        if syncing {
+            let latest = draft.current().await.ok();
+            if latest != Some(current) {
+                draft.clean = None;
+                previous = latest;
+                continue;
+            }
+            if !draft.matches(current, remote_hash).await.unwrap_or(false) {
+                draft.clean = None;
+                previous = None;
+                continue;
+            }
+            syncing = false;
             emit(req.message("saved"));
         }
         draft.clean = Some(current);
+        draft.keep = false;
         previous = None;
     }
 }
 
 async fn edit<F: Future<Output = Result<SftpSession>>>(
+    session: &crate::connection::Session,
     rx: &mut mpsc::Receiver<Value>,
     emit: &Emit,
     req: &Request,
@@ -463,7 +512,7 @@ async fn edit<F: Future<Output = Result<SftpSession>>>(
     let mut ready = req.message("watching");
     ready["localPath"] = json!(draft.path.to_string_lossy());
     emit(ready);
-    let result = watch(rx, emit, req, &sftp, &mut draft, original).await;
+    let result = watch(session, rx, emit, req, &sftp, &mut draft, original).await;
     let _ = sftp.close().await;
     let mut msg = req.message(if result.is_err() { "error" } else { "stopped" });
     if result.is_err() || draft.keep {
@@ -492,6 +541,7 @@ async fn edit<F: Future<Output = Result<SftpSession>>>(
 }
 
 pub async fn run<F: Future<Output = Result<SftpSession>>>(
+    session: &crate::connection::Session,
     mut rx: mpsc::Receiver<Value>,
     emit: Emit,
     reopen: impl Fn() -> F,
@@ -502,7 +552,7 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
         }
         let req = Request::parse(&cmd);
         emit(req.message("opening"));
-        if let Err(e) = edit(&mut rx, &emit, &req, &reopen).await {
+        if let Err(e) = edit(session, &mut rx, &emit, &req, &reopen).await {
             let mut msg = req.message("error");
             msg["text"] = json!(crate::trf!(
                 "无法编辑全文 · {e:#}",

@@ -1,7 +1,7 @@
 use crate::i18n::tr;
 use crate::{
     components,
-    credentials::Credential,
+    credentials::{Credential, PasswordGrant},
     files, metrics,
     store::{AuthMethod, Profile, Store},
     transfer,
@@ -31,7 +31,7 @@ mod interactive;
 
 pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 pub type Storage = Arc<Mutex<Store>>;
-type LoginSecret = (Zeroizing<String>, bool);
+type LoginSecret = (Zeroizing<String>, Option<PasswordGrant>);
 type SecretPrompt = Arc<Mutex<Option<oneshot::Sender<LoginSecret>>>>;
 const WAIT: Duration = Duration::from_secs(18);
 const LIGHT_INTERVAL: Duration = Duration::from_secs(30);
@@ -83,6 +83,7 @@ pub struct Connection {
     foreground: mpsc::Sender<u64>,
     trust: Option<oneshot::Sender<bool>>,
     prompt: Option<SecretPrompt>,
+    password_target: Option<(Storage, String)>,
     credit: Arc<Semaphore>,
     frame_ack: watch::Sender<u64>,
     settings: watch::Sender<MonitorOptions>,
@@ -143,6 +144,18 @@ impl client::Handler for Server {
             data.hosts
                 .insert(self.endpoint.clone(), fingerprint.clone());
         })?;
+        if old.is_some() {
+            let accounts: Vec<_> = store
+                .data
+                .profiles
+                .iter()
+                .filter(|p| p.endpoint() == self.endpoint)
+                .map(Profile::id)
+                .collect();
+            for account in accounts {
+                store.invalidate_password(&account);
+            }
+        }
         if before != store.data.encrypted_passwords.len() {
             (self.emit)(store.data.password_event());
         }
@@ -197,6 +210,10 @@ impl Connection {
             low_load: store.lock().unwrap().data.options["lowLoad"] == true,
         });
         let credit = Arc::new(Semaphore::new(WINDOW));
+        let password_target =
+            (prompt.is_some() && p.uses_password()).then(|| (store.clone(), p.id()));
+        let grant = (prompt.is_none() && cmd["rememberPassword"] == true && p.uses_password())
+            .then(|| PasswordGrant::capture(&store, &p.id()));
         let server = Server {
             verified: Default::default(),
             endpoint: p.endpoint(),
@@ -219,9 +236,8 @@ impl Connection {
             server,
         };
         let size = dimensions(cmd);
-        let remember = cmd["rememberPassword"] == true && p.uses_password();
         let task = rt.spawn(async move {
-            let msg = match worker.start(p, (password, remember), size).await {
+            let msg = match worker.start(p, (password, grant), size).await {
                 Ok(()) => tr("会话已结束", "Session ended").to_owned(),
                 Err(e) => format!("{e:#}"),
             };
@@ -236,6 +252,7 @@ impl Connection {
             foreground,
             trust: Some(trust),
             prompt,
+            password_target,
             task,
             credit,
             frame_ack,
@@ -278,7 +295,12 @@ impl Connection {
                         "当前会话没有待确认的登录请求",
                         "No pending login request for this session",
                     ))?;
-                tx.send((value, cmd["rememberPassword"] == true))
+                let grant = self
+                    .password_target
+                    .as_ref()
+                    .filter(|_| cmd["rememberPassword"] == true)
+                    .map(|(store, account)| PasswordGrant::capture(store, account));
+                tx.send((value, grant))
                     .map_err(|_| anyhow::anyhow!(tr("登录请求已过期", "Login request expired")))?;
             }
             "trust" => {
@@ -355,7 +377,7 @@ impl Connection {
                 ))
             }
             "list" | "tree" | "open" | "save" | "mkdir" | "move" | "rename" | "createFile"
-            | "permissions" | "chmod" | "preview" | "saveSegment" => {
+            | "permissions" | "chmod" | "preview" | "saveSegment" | "cancelSegment" => {
                 self.file.try_send(cmd).map_err(|_| {
                     anyhow::anyhow!(tr(
                         "SFTP 不可用或队列已满",
@@ -402,7 +424,7 @@ impl Worker {
     async fn start(
         self,
         p: Profile,
-        (secret, remember): LoginSecret,
+        (secret, grant): LoginSecret,
         (cols, rows): (u32, u32),
     ) -> Result<()> {
         let Self {
@@ -462,8 +484,10 @@ impl Worker {
             AuthMethod::Password => {
                 // No password is decrypted before check_server_key has verified this host.
                 let mut from_store = false;
-                let saved = Credential::snapshot(&storage, &p, fingerprint);
-                let (mut password, mut remember) = match &prompt {
+                let saved = prompt
+                    .as_ref()
+                    .and_then(|_| Credential::snapshot(&storage, &p, fingerprint));
+                let (mut password, mut grant) = match &prompt {
                     Some(prompt) => {
                         let loaded = match &saved {
                             Some(record) => record.load(&storage).await,
@@ -472,7 +496,7 @@ impl Worker {
                         match loaded {
                             Ok(Some(password)) => {
                                 from_store = true;
-                                (password, false)
+                                (password, None)
                             }
                             Ok(None) => ask_secret(prompt, &emit, "").await?,
                             Err(_) => {
@@ -488,12 +512,9 @@ impl Worker {
                             }
                         }
                     }
-                    None => (secret, remember),
+                    None => (secret, grant),
                 };
                 loop {
-                    let save_to = remember
-                        .then(|| Credential::snapshot(&storage, &p, fingerprint))
-                        .flatten();
                     let auth = timeout(
                         WAIT,
                         session.authenticate_password(&p.user, password.as_str()),
@@ -501,20 +522,31 @@ impl Worker {
                     .await
                     .context(tr("登录超时", "Login timed out"))??;
                     if auth.success() {
-                        if remember {
-                            let result = match save_to {
-                                Some(record) => record.save(&storage, &emit, password).await,
-                                None => {
-                                    Err(anyhow::anyhow!(tr("连接未保存", "Connection not saved")))
-                                }
+                        if let Some(grant) = grant {
+                            let save_to = Credential::snapshot(&storage, &p, fingerprint)
+                                .filter(|record| grant.allows(record));
+                            let notice = match save_to {
+                                Some(record) => record.save(&storage, &emit, password).await.err()
+                                    .map(|_| tr("已登录，但未能加密保存密码", "Connected, but the password could not be stored securely")),
+                                None => Some(tr("连接或凭据已变更，未保存密码", "The connection or credentials changed. Password not saved.")),
                             };
-                            if result.is_err() {
-                                emit(
-                                    json!({"type":"notice","text":tr("已登录，但未能加密保存密码", "Connected, but the password could not be stored securely")}),
-                                );
+                            if let Some(text) = notice {
+                                emit(json!({"type":"notice","text":text}));
                             }
                         }
                         break;
+                    }
+                    if matches!(
+                        auth,
+                        client::AuthResult::Failure {
+                            partial_success: true,
+                            ..
+                        }
+                    ) {
+                        bail!(tr(
+                            "密码已通过，服务器还要求其他认证方式",
+                            "Password accepted. The server requires another authentication method."
+                        ));
                     }
                     if !from_store {
                         bail!(tr(
@@ -529,7 +561,7 @@ impl Worker {
                     if let Some(record) = &saved {
                         record.rejected(&storage, &emit)?;
                     }
-                    (password, remember) = ask_secret(
+                    (password, grant) = ask_secret(
                         prompt
                             .as_ref()
                             .context(tr("请重新连接", "Please reconnect"))?,
@@ -691,23 +723,23 @@ impl Worker {
                     .await
                     .context(tr("SFTP 启动超时", "Timed out starting SFTP"))?
             };
-            match open_browser().await {
-                Ok(sftp) => {
-                    if browser_settings
-                        .wait_for(|opt| !opt.low_load)
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    let send = emit.clone();
-                    files::run(sftp, file, move |v| send(v), open_browser).await;
+            let initial = match open_browser().await {
+                Ok(sftp) => Some(sftp),
+                Err(e) => {
+                    emit(json!({"type":"fileError","op":"init","text":crate::trf!(
+                        "无法启动 SFTP，请刷新重试 · {e:#}", "Could not start SFTP. Refresh to retry. {e:#}"
+                    )}));
+                    None
                 }
-                Err(e) => emit(
-                    json!({"type":"fileError","op":"init","text":crate::trf!("无法启动 SFTP · {e:#}", "Could not start SFTP. {e:#}")}),
-                ),
+            };
+            if browser_settings
+                .wait_for(|opt| !opt.low_load)
+                .await
+                .is_err()
+            {
+                return;
             }
-            std::future::pending::<()>().await
+            files::run(initial, file, emit.clone(), open_browser, &session).await;
         };
         let foreground_loop = async {
             while let Some(probe) = foreground.recv().await {
@@ -752,7 +784,7 @@ impl Worker {
             _=components_loop=>Ok(()),
             _=transfer::serve(session.clone(), transfers, emit.clone(), task_dir)=>Ok(()),
             _=file_loop=>Ok(()),
-            _=crate::external_edit::run(external, emit.clone(), || async {
+            _=crate::external_edit::run(&session, external, emit.clone(), || async {
                 timeout(WAIT, open_sftp(&session)).await
                     .context(tr("SFTP 启动超时", "SFTP startup timed out"))?
             })=>Ok(()),
@@ -935,9 +967,24 @@ async fn run_component(session: &Session, cmd: &Value) -> Result<Vec<Value>> {
         )),
     }
 }
-async fn open_sftp(session: &Session) -> Result<SftpSession> {
-    let channel = session.channel_open_session().await?;
+pub(crate) async fn open_sftp(session: &Session) -> Result<SftpSession> {
+    let mut channel = session.channel_open_session().await?;
     channel.request_subsystem(true, "sftp").await?;
+    // into_stream would discard a rejected subsystem request and wait for a
+    // version reply until timeout. No SFTP data is sent before client INIT.
+    loop {
+        match channel.wait().await {
+            Some(ChannelMsg::Success) => break,
+            Some(ChannelMsg::WindowAdjusted { .. } | ChannelMsg::ExtendedData { .. }) => continue,
+            _ => {
+                let _ = channel.close().await;
+                bail!(tr(
+                    "服务器未接受 SFTP 请求",
+                    "The server did not accept the SFTP request."
+                ));
+            }
+        }
+    }
     Ok(SftpSession::new(channel.into_stream()).await?)
 }
 

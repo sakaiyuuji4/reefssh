@@ -58,6 +58,7 @@ pub enum Msg {
     ApplyMode,
     Edit(text_editor::Action),
     Save,
+    CancelSegment,
     CopyDraft,
     Discard,
     Preview(&'static str),
@@ -124,7 +125,7 @@ pub struct Files {
     partial: bool,
     token: u64,
     disconnected: bool,
-    open_pending: Option<String>,
+    open_pending: Option<(u64, String)>,
     pending: Option<(&'static str, String)>,
 }
 
@@ -134,6 +135,13 @@ fn field<'a>(m: &'a Value, key: &str) -> &'a str {
 
 fn toast(message: impl AsRef<str>) -> Value {
     json!({"op":"toast","text":message.as_ref()})
+}
+
+fn skipped_names() -> Value {
+    toast(tr(
+        "已跳过非 UTF-8 或无效的文件名",
+        "Skipped invalid or non-UTF-8 file names.",
+    ))
 }
 
 fn focus(widget: &str) -> Value {
@@ -244,7 +252,20 @@ impl Files {
         if let Some(Dialog::Preview(p)) = &mut self.dialog
             && p.mode == "live"
         {
-            return p.request(false);
+            return p.poll();
+        }
+        vec![]
+    }
+
+    pub fn catch_up(&mut self, reply: &Value) -> Vec<Value> {
+        if let Some(Dialog::Preview(p)) = &mut self.dialog
+            && reply["token"] == p.token
+            && reply["path"] == p.path
+            && reply["mode"] == "live"
+            && reply["more"] == true
+            && !field(reply, "text").is_empty()
+        {
+            return p.catch_up();
         }
         vec![]
     }

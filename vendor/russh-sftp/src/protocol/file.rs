@@ -3,8 +3,17 @@ use time::OffsetDateTime;
 
 use super::FileAttributes;
 
+// SSH_FXP_NAME carries raw path bytes, unlike the diagnostic longname.
+// Keep bad entries distinguishable from a genuine U+FFFD, even when both
+// occur in one READDIR packet. A NUL cannot occur in a POSIX path.
+fn filename<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let raw: Vec<u8> = serde_bytes::deserialize(d)?;
+    Ok(String::from_utf8(raw).unwrap_or_else(|_| "\0".to_owned()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct File {
+    #[serde(deserialize_with = "filename")]
     pub filename: String,
     pub longname: String,
     pub attrs: FileAttributes,

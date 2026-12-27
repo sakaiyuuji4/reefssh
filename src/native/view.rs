@@ -1836,7 +1836,7 @@ impl App {
                 } else {
                     tr("私钥口令", "Key passphrase")
                 }));
-                if profile.uses_password() {
+                if self.can_remember_password(&self.sessions[id]) {
                     content = content.push(check(
                         tr("加密保存密码", "Save encrypted password"),
                         l.remember,

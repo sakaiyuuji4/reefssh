@@ -18,8 +18,15 @@ benchmarks and test targets are omitted.
   `false` result marks incomplete listings. The convenience `read_dir` fails
   explicitly above 100,000 entries or 32 MiB of estimated storage, so callers
   that need complete directory contents cannot silently skip files.
+- The SSH_FXP_NAME decoder marks unrepresentable filenames with a NUL,
+  which no POSIX path can contain. Canonical paths and link targets reject
+  the marker. ReefSSH filters marked entries from listings and refuses
+  recursive downloads containing them. Literal U+FFFD characters remain valid.
 - The client enforces its configured packet length before allocating a
   reply buffer. File reads respect the local limit and the server's limit.
+- `File::read_at` and `File::write_at` allow bounded, positional requests
+  on one open handle. Each request has a separate reply and timeout.
+  ReefSSH controls the in-flight window and the contiguous resume offset.
 - Timestamp handling uses `std::time` and `time` in place of `chrono`.
 - `SftpSession::posix_rename` atomically replaces an existing destination
   on servers advertising `posix-rename@openssh.com` version 1. The original

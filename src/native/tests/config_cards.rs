@@ -129,11 +129,10 @@ fn click_first_card(app: &App, renderer: &mut iced::Renderer) -> Msg {
 }
 
 #[test]
+#[ignore = "requires REEFSSH_TEST_PORTABLE with the pinned companion plugins"]
 fn portable_nginx_cards_open_details_and_switch_files_without_server_requests() -> anyhow::Result<()>
 {
-    let Some(nginx) = portable_manifest("nginx")? else {
-        return Ok(());
-    };
+    let nginx = portable_manifest("nginx")?;
     for language in [Language::Chinese, Language::English] {
         let (mut app, rx) = client_in(language);
         app.receive(nginx.clone());

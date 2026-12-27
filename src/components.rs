@@ -147,6 +147,15 @@ fn validate_view(view: &View, meta: &Manifest) -> Result<()> {
         tr("插件视图格式无效", "Invalid plugin view format")
     );
     for action in &view.commands {
+        // Card offsets refer to an immutable file snapshot. A sampling action
+        // could reorder its rows while a user is reading or copying a block.
+        ensure!(
+            action.result != "sample" || view.block_icons.is_empty(),
+            tr(
+                "配置卡片不支持定时采样",
+                "Configuration cards cannot use periodic sampling."
+            )
+        );
         let mut keys = HashSet::new();
         ensure!(
             allowed(&action.action)
@@ -548,6 +557,27 @@ pub fn response(buf: &[u8]) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configuration_cards_cannot_change_their_source_during_sampling() {
+        let meta = serde_json::from_value(json!({
+            "api":2,"id":"unit","tab":"unit","name":"Unit","icon":"Box",
+            "title":"Unit","description":"Local","actions":["list","monitor"]
+        }))
+        .unwrap();
+        let mut view: View = serde_json::from_value(json!({
+            "reader":"content","rows":"files","sampleKey":"path",
+            "blockIcons":{"server":"Box"},
+            "commands":[{"title":"Monitor","action":"monitor","result":"sample"}]
+        }))
+        .unwrap();
+        assert!(validate_view(&view, &meta).is_err());
+        view.block_icons.clear();
+        assert!(validate_view(&view, &meta).is_ok());
+        view.block_icons.insert("server".into(), "Box".into());
+        view.commands.clear();
+        assert!(validate_view(&view, &meta).is_ok());
+    }
     #[test]
     fn portable_search_respects_manual_trust_and_disconnect() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("reef-portable-{}", getrandom::u64().unwrap()));

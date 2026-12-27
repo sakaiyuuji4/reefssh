@@ -55,19 +55,52 @@ impl Settings {
 }
 
 impl Store {
+    fn password_epoch(&self, account: &str) -> Option<u64> {
+        let mut matches = self.data.profiles.iter().filter(|p| p.id() == account);
+        let profile = matches.next()?;
+        (profile.uses_password() && matches.next().is_none()).then(|| {
+            self.password_epochs
+                .get(account)
+                .copied()
+                .unwrap_or_default()
+        })
+    }
+
     pub fn invalidate_password(&mut self, account: &str) {
         let epoch = self.password_epochs.entry(account.to_owned()).or_default();
         *epoch = epoch.wrapping_add(1);
     }
 
     pub fn forget_password(&mut self, account: &str) -> Result<()> {
+        // Even a failed disk cleanup must revoke earlier save requests.
+        self.invalidate_password(account);
         if self.data.encrypted_passwords.contains_key(account) {
             self.change(|data| {
                 data.encrypted_passwords.remove(account);
             })?;
         }
-        self.invalidate_password(account);
         Ok(())
+    }
+}
+
+// Bind consent at dispatch, before any handshake, prompt delivery or authentication.
+// This ticket carries no credential. An unsaved profile cannot acquire permission
+// later merely because the same account is added while the request is in flight.
+pub(crate) struct PasswordGrant {
+    account: String,
+    epoch: Option<u64>,
+}
+
+impl PasswordGrant {
+    pub fn capture(storage: &Storage, account: &str) -> Self {
+        Self {
+            account: account.to_owned(),
+            epoch: storage.lock().unwrap().password_epoch(account),
+        }
+    }
+
+    pub fn allows(&self, record: &Credential) -> bool {
+        self.account == record.account && self.epoch == Some(record.epoch)
     }
 }
 
@@ -88,33 +121,23 @@ impl Credential {
         }
         let db = storage.lock().unwrap();
         let account = p.id();
-        let record = Self {
-            epoch: db
-                .password_epochs
-                .get(&account)
-                .copied()
-                .unwrap_or_default(),
+        let endpoint = p.endpoint();
+        if db.data.hosts.get(&endpoint)? != fingerprint {
+            return None;
+        }
+        Some(Self {
+            epoch: db.password_epoch(&account)?,
             previous: db.data.encrypted_passwords.get(&account).cloned(),
             account,
-            endpoint: p.endpoint(),
+            endpoint,
             fingerprint: fingerprint.to_owned(),
-        };
-        record.current(&db).then_some(record)
+        })
     }
 
     fn current(&self, db: &Store) -> bool {
-        db.password_epochs
-            .get(&self.account)
-            .copied()
-            .unwrap_or_default()
-            == self.epoch
+        db.password_epoch(&self.account) == Some(self.epoch)
             && db.data.hosts.get(&self.endpoint) == Some(&self.fingerprint)
             && db.data.encrypted_passwords.get(&self.account) == self.previous.as_ref()
-            && db
-                .data
-                .profiles
-                .iter()
-                .any(|p| p.uses_password() && p.id() == self.account)
     }
 
     fn scope(&self) -> Vec<u8> {
@@ -156,6 +179,10 @@ impl Credential {
             !value.is_empty() && value.len() <= 16 * 1024,
             tr("密码为空或过长", "Password is empty or too long")
         );
+        ensure!(
+            self.current(&storage.lock().unwrap()),
+            tr("连接或凭据已变化", "Connection or credentials changed")
+        );
         let scope = self.scope();
         let sealed = tokio::task::spawn_blocking(move || platform::seal(&scope, &value)).await??;
         let mut db = storage.lock().unwrap();
@@ -169,6 +196,7 @@ impl Credential {
                 .insert(self.account.clone(), sealed);
         })
         .context(tr("无法保存凭据", "Could not save credentials"))?;
+        db.invalidate_password(&self.account);
         emit(db.data.password_event());
         Ok(())
     }

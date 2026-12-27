@@ -789,6 +789,13 @@ impl App {
         p.validate().map_err(|e| e.to_string())?;
         Ok(p)
     }
+    fn can_remember_password(&self, session: &Session) -> bool {
+        session.profile.uses_password()
+            && !self
+                .profiles
+                .iter()
+                .any(|p| p.id() == session.key && !p.uses_password())
+    }
     fn submit(&mut self) {
         let Some(p) = self.prompt.take() else { return };
         match p {
@@ -851,9 +858,12 @@ impl App {
             Prompt::Trust(id, _) => self.send(id, json!({"op":"trust","accept":true})),
             Prompt::Password(id, _) => {
                 if let Some(s) = self.sessions.get(&id) {
-                    let remember = s.profile.uses_password() && self.login.remember;
-                    if remember && !self.profiles.contains(&s.profile) {
-                        self.send(0, json!({"op":"profile","profile":s.profile}));
+                    let remember = self.login.remember && self.can_remember_password(s);
+                    if remember && !self.profiles.iter().any(|p| p.id() == s.key) {
+                        self.send(
+                            0,
+                            json!({"op":"profile","profile":s.profile,"onlyIfMissing":true}),
+                        );
                     }
                     let mut cmd = json!({"op":"provideSecret","rememberPassword":remember});
                     cmd["password"] = Value::String(std::mem::take(&mut *self.login.secret));
@@ -903,6 +913,9 @@ impl App {
         for (&id, s) in &mut self.sessions {
             s.term.set_font(number(&config, "font", 15, 11, 26) as u16);
             s.term.set_blink(config["blink"] == true);
+            if low && !old {
+                extra.extend(s.monitor.save_drafts().into_iter().map(|cmd| (id, cmd)));
+            }
             s.monitor.configure(&s.key, &config, &self.init["notes"]);
             if prev != config["interval"].as_u64() {
                 extra.push((id, json!({"op":"interval","interval":config["interval"]})));
@@ -1114,7 +1127,14 @@ impl App {
             "key" if matches!(self.prompt, Some(Prompt::Login)) => {
                 self.login.key_path = val(&m, "path")
             }
-            "notice" => self.notify(val(&m, "text")),
+            "notice" => {
+                if m["op"] == "options"
+                    && let Some(keep) = m["keep"].as_bool()
+                {
+                    self.init["options"]["keep"] = json!(keep);
+                }
+                self.notify(val(&m, "text"));
+            }
             "component"
                 if self
                     .sessions
@@ -1193,6 +1213,7 @@ impl App {
                 }
             }
             _ => {
+                let catch_up = kind == "preview" && self.active == id && self.bottom_visible();
                 let s = self.sessions.get_mut(&id).unwrap();
                 match kind {
                     "output" => {
@@ -1262,6 +1283,9 @@ impl App {
                     }
                     _ => {
                         out.extend(s.files.receive(&m));
+                        if catch_up && s.phase == Phase::Ready && !s.monitor.overlay_open() {
+                            out.extend(s.files.catch_up(&m));
+                        }
                         if matches!(kind, "files" | "fileBatch") {
                             s.commands.set_path(s.files.path());
                         }
