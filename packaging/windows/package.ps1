@@ -13,7 +13,7 @@ $options = @('/nologo','/platform:x64','/optimize+','/codepage:65001','/utf8outp
     '/r:System.dll','/r:System.Core.dll','/r:System.Windows.Forms.dll','/r:System.Drawing.dll',
     '/r:System.Runtime.Serialization.dll','/r:Microsoft.CSharp.dll',
     "/win32icon:$root\ui\app.ico","/win32manifest:$PSScriptRoot\setup.manifest")
-$code = @("$tmp\Version.cs","$PSScriptRoot\Engine.cs","$PSScriptRoot\Wizard.cs",
+$code = @("$tmp\Version.cs","$PSScriptRoot\Engine.cs","$PSScriptRoot\Upgrade.cs","$PSScriptRoot\Wizard.cs",
     "$PSScriptRoot\Registration.cs","$PSScriptRoot\UserData.cs")
 $setup = "$tmp\ReefSSH-Windows-x64-Setup.exe"
 & $compiler @options /target:winexe /define:UNINSTALLER "/out:$tmp\Uninstall.exe" @code

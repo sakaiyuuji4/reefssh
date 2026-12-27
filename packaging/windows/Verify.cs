@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
 namespace ReefSetup
@@ -38,9 +39,11 @@ namespace ReefSetup
                 CheckPaths();
                 CheckExtraction(root, hashes, false);
                 CheckExtraction(root, hashes, true);
+                CheckUpgrade(root, hashes, false);
+                CheckUpgrade(root, hashes, true);
                 UserData.SelfTest(root);
                 Check(Directory.GetFileSystemEntries(root).Length == 0, "Unexpected test files remain.");
-                Console.WriteLine("Windows installation paths, extraction, removal and data protection verified.");
+                Console.WriteLine("Windows installation paths, extraction, upgrade, rollback, removal and data protection verified.");
                 return 0;
             }
             catch (Exception error)
@@ -77,6 +80,11 @@ namespace ReefSetup
 
         private static void CheckPaths()
         {
+            Check(!Engine.SelectAllUsers(null, null, null), "A fresh install must default to current user.");
+            Check(Engine.SelectAllUsers(null, "machine", null), "Missed machine installation.");
+            Check(!Engine.SelectAllUsers("user", "machine", null), "The current installation should win.");
+            Check(Engine.SelectAllUsers("user", "machine", true), "Explicit machine installation ignored.");
+            ExpectFailure(delegate { Engine.SelectAllUsers(null, "machine", false); }, "missing requested scope");
             foreach (bool all in new[] { false, true })
             {
                 string path = Engine.DefaultPath(all);
@@ -91,6 +99,116 @@ namespace ReefSetup
             string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             // A shared string prefix is insufficient to establish profile containment.
             ExpectRejected(Path.Combine(profile + "-other", "ReefSSH"), false);
+        }
+
+        private static void ExpectFailure(Action action, string reason)
+        {
+            try { action(); }
+            catch (IOException) { return; }
+            throw new InvalidOperationException("Upgrade accepted " + reason);
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CreateHardLink(string name, string existing, IntPtr security);
+
+        private static void CheckUpgrade(string root, Dictionary<string, string> hashes, bool all)
+        {
+            // Use private files and a mock registration commit. No installer, registry
+            // writes, user settings or real installed executables are involved.
+            string container = Path.Combine(root, all ? "machine upgrade" : "user upgrade");
+            string parent = container;
+            if (all)
+            {
+                int pad = 200 - Path.Combine(parent, "x", "ReefSSH").Length + 1;
+                if (pad > 0) parent = Path.Combine(parent, new string('x', pad));
+            }
+            string directory = Path.Combine(parent, "ReefSSH");
+            string stage = Engine.UpgradeStage(directory);
+            Directory.CreateDirectory(directory);
+            Directory.CreateDirectory(stage);
+            Engine.RequireEmpty(directory);
+            Engine.Extract(directory, all);
+            Engine.Extract(stage, all);
+            string exe = Path.Combine(directory, "ReefSSH.exe");
+            string license = Path.Combine(directory, "LICENSE");
+            string personal = Path.Combine(directory, "notes.txt");
+            string plugins = Path.Combine(directory, "plugins");
+            Directory.CreateDirectory(plugins);
+            string plugin = Path.Combine(plugins, "plugin.json");
+            File.WriteAllText(personal, "personal text");
+            File.WriteAllText(plugin, "external plugin");
+            ExpectFailure(delegate { Engine.RequireEmpty(directory); }, "an unregistered non-empty directory");
+            var previous = new Version(Assembly.GetExecutingAssembly().GetName().Version.ToString(3));
+            bool committed = false;
+            Action commit = delegate { committed = true; };
+            Action upgrade = delegate { Engine.ReplacePayload(directory, stage, all, previous, commit); };
+            ExpectFailure(delegate { Engine.ReplacePayload(directory, stage, !all, previous, commit); }, "wrong scope");
+            ExpectFailure(delegate { Engine.ReplacePayload(directory, stage, all, new Version(0, 0, 0), commit); },
+                "wrong uninstaller version");
+            using (File.OpenRead(exe)) ExpectFailure(upgrade, "a busy executable");
+            string saved = Path.Combine(parent, "saved");
+            File.Move(exe, saved);
+            File.Copy(Assembly.GetExecutingAssembly().Location, exe);
+            ExpectFailure(upgrade, "an unrelated executable");
+            File.Delete(exe);
+            File.Move(saved, exe);
+            if (CreateHardLink(saved, license, IntPtr.Zero))
+            {
+                ExpectFailure(upgrade, "a hard-linked payload");
+                File.Delete(saved);
+            }
+            else
+            {
+                int error = Marshal.GetLastWin32Error();
+                if ((error != 1 && error != 5 && error != 50) || Environment.GetEnvironmentVariable("CI") == "true")
+                    throw new System.ComponentModel.Win32Exception(error);
+                Console.WriteLine("Hard-link fixture unavailable on this build volume (error {0}).", error);
+            }
+            Check(!committed, "Refused upgrade committed registry changes.");
+
+            // Distinguish every old file from its staged replacement.
+            var old = new Dictionary<string, string>();
+            foreach (string name in hashes.Keys)
+            {
+                string path = Path.Combine(directory, name);
+                File.AppendAllText(path, "prior payload");
+                old.Add(name, Hash(File.OpenRead(path)));
+            }
+            using (UserData.Pin(directory))
+            using (UserData.Pin(stage))
+            {
+                string staged = Path.Combine(stage, "LICENSE");
+                File.Move(staged, saved);
+                ExpectFailure(upgrade, "an interrupted file swap");
+                File.Move(saved, staged);
+                foreach (var pair in old)
+                    Check(Hash(File.OpenRead(Path.Combine(directory, pair.Key))) == pair.Value, "Incomplete file rollback.");
+                bool reachedCommit = false;
+                ExpectFailure(delegate {
+                    Engine.ReplacePayload(directory, stage, all, previous, delegate {
+                        reachedCommit = true;
+                        throw new IOException("Simulated registry failure");
+                    });
+                }, "a failed registration");
+                Check(reachedCommit && !committed, "Did not exercise a failed commit.");
+                foreach (var pair in old)
+                    Check(Hash(File.OpenRead(Path.Combine(directory, pair.Key))) == pair.Value, "Incomplete commit rollback.");
+                upgrade();
+            }
+            Check(committed, "Upgrade did not commit.");
+            foreach (var pair in hashes)
+                Check(Hash(File.OpenRead(Path.Combine(directory, pair.Key))) == pair.Value, "Wrong upgraded payload.");
+            Check(File.ReadAllText(Path.Combine(directory, "ReefSSH.install")) == (all ? "all" : "current"),
+                "Upgrade changed the installation scope.");
+            Check(File.ReadAllText(personal) == "personal text" && File.ReadAllText(plugin) == "external plugin",
+                "Upgrade changed user content.");
+            File.Delete(personal);
+            File.Delete(plugin);
+            Directory.Delete(plugins);
+            Engine.RemoveFiles(directory);
+            Engine.RemoveFiles(stage);
+            Directory.Delete(parent);
+            if (parent != container) Directory.Delete(container);
         }
 
         private static void CheckExtraction(string root, Dictionary<string, string> hashes, bool all)

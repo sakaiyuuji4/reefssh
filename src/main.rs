@@ -19,6 +19,7 @@ mod preview;
 mod store;
 mod stream;
 mod transfer;
+mod update;
 
 mod native;
 

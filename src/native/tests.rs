@@ -63,6 +63,14 @@ async fn dispatcher_boots_with_no_sample_profiles_and_flushes_on_exit() {
         assert_eq!(init["type"], "init");
         app.receive(init);
         assert!(app.profiles.is_empty() && app.sessions.is_empty());
+        app.send(0, json!({"op":"prepareUpdateExit","request":17}));
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            json!({"type":"updateExitReady","request":17})
+        );
+        // A canceled or failed launch leaves the dispatcher fully operational.
+        app.send(0, json!({"op":"init"}));
+        assert_eq!(rx.recv().await.unwrap()["type"], "init");
         step(&mut app, Msg::Quit);
         assert_eq!(rx.recv().await.unwrap()["type"], "shutdownReady");
         assert!(rx.recv().await.is_none());
@@ -430,6 +438,7 @@ mod history;
 mod plugin_table;
 mod redraw;
 mod tab_actions;
+mod update_flow;
 
 // Optional test with a real external directory. Use a fresh store and capture
 // the SSH-bound requests in memory without opening a network connection.

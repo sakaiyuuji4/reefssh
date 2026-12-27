@@ -8,6 +8,10 @@ on:
         type: boolean
         required: false
         default: false
+      changelog:
+        description: '新标签的更新日志（发布时填写，已有标签保留原文）'
+        type: string
+        required: false
       intel:
         description: '改用 Intel Mac 测试和构建（仍生成双架构通用包）'
         type: boolean
@@ -40,6 +44,12 @@ jobs:
         run: |
           sh -n src/files/publish.sh
           sh tests/safe_save_test.sh
+      - name: Test plugin commands against offline fixtures
+        working-directory: plugins
+        run: |
+          python3 -I -B -m unittest discover -s tests -p '*_test.py'
+          node tests/pm2_test.cjs
+          sh tests/docker_test.sh
 
   windows:
     name: Windows x64
@@ -48,6 +58,8 @@ jobs:
     outputs:
       sha256: ${{ steps.hash.outputs.sha256 }}
       file: ${{ steps.hash.outputs.file }}
+      delta: ${{ steps.delta.outputs.file }}
+      delta_sha256: ${{ steps.delta.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,30 +75,12 @@ jobs:
             if (Test-Path -LiteralPath "$bin\windres.exe") { $bin >> $env:GITHUB_PATH; break }
           }
           npm install --prefix .build --no-audit --no-fund --ignore-scripts --no-save ssh2@1.17.0
-      - name: Check out pinned companion test data outside dist
-        if: vars.REEFSSH_PLUGIN_REPOSITORY != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ vars.REEFSSH_PLUGIN_REPOSITORY }}
-          ref: 0e196b81bd1c3a51151f6f90fa0cc82f003a1d07
-          path: .build/portable/plugins
-          persist-credentials: false
       - name: Build and check the installer, then run the GNU test suite
         shell: pwsh
-        env:
-          PLUGIN_REPO: ${{ vars.REEFSSH_PLUGIN_REPOSITORY }}
         run: |
           .\build-windows.ps1
-          if ($env:PLUGIN_REPO) {
-            $env:REEFSSH_TEST_PORTABLE = Join-Path $env:GITHUB_WORKSPACE '.build/portable/ReefSSH.exe'
-            cargo test --release --locked -- --include-ignored
-          } else {
-            "Companion plugin tests skipped. Set REEFSSH_PLUGIN_REPOSITORY to enable them." >> $env:GITHUB_STEP_SUMMARY
-            Write-Host '::warning::Companion plugin tests skipped (REEFSSH_PLUGIN_REPOSITORY unset)'
-            cargo test --release --locked
-            if ($LASTEXITCODE) { throw 'Unit tests failed' }
-            cargo test --release --locked integration_tests -- --ignored
-          }
+          $env:REEFSSH_TEST_PORTABLE = Join-Path $env:GITHUB_WORKSPACE 'ReefSSH.exe'
+          cargo test --release --locked -- --include-ignored
           if ($LASTEXITCODE) { throw 'Tests failed' }
       - name: Hash Windows installer
         id: hash
@@ -99,6 +93,20 @@ jobs:
           $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath "dist\$file").Hash
           "file=$file" >> $env:GITHUB_OUTPUT
           "sha256=$($digest.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - name: Build and verify Windows delta
+        if: inputs.publish
+        id: delta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INSTALLER: ${{ steps.hash.outputs.file }}
+        run: python -I packaging/build-delta.py "$env:INSTALLER"
+      - name: Upload Windows delta
+        if: steps.delta.outputs.file != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/${{ steps.delta.outputs.file }}
+          archive: false
+          if-no-files-found: error
       - name: Upload Windows installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -113,6 +121,8 @@ jobs:
     outputs:
       sha256: ${{ steps.hash.outputs.sha256 }}
       file: ${{ steps.hash.outputs.file }}
+      delta: ${{ steps.delta.outputs.file }}
+      delta_sha256: ${{ steps.delta.outputs.sha256 }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
@@ -125,33 +135,18 @@ jobs:
           rustup default stable
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           npm install --prefix .build --no-audit --no-fund --ignore-scripts --no-save ssh2@1.17.0
-      - name: Check out pinned companion test data outside dist
-        if: vars.REEFSSH_PLUGIN_REPOSITORY != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ vars.REEFSSH_PLUGIN_REPOSITORY }}
-          ref: 0e196b81bd1c3a51151f6f90fa0cc82f003a1d07
-          path: .build/portable/plugins
-          persist-credentials: false
       - name: Test on the native Mac architecture
-        env:
-          PLUGIN_REPO: ${{ vars.REEFSSH_PLUGIN_REPOSITORY }}
         run: |
           case "$(uname -m)" in
             arm64) host=aarch64-apple-darwin ;;
             x86_64) host=x86_64-apple-darwin ;;
             *) echo "Unsupported macOS host"; exit 1 ;;
           esac
-          if [[ -n "$PLUGIN_REPO" ]]; then
-            export REEFSSH_TEST_PORTABLE="$GITHUB_WORKSPACE/.build/portable/ReefSSH.app/Contents/MacOS/ReefSSH"
-            cargo test --release --locked --target "$host" -- --include-ignored
-          else
-            echo "Companion plugin tests skipped. Set REEFSSH_PLUGIN_REPOSITORY to enable them." >> "$GITHUB_STEP_SUMMARY"
-            echo "::warning::Companion plugin tests skipped (REEFSSH_PLUGIN_REPOSITORY unset)"
-            cargo test --release --locked --target "$host"
-            cargo test --release --locked --target "$host" integration_tests -- --ignored
-          fi
+          export REEFSSH_TEST_PORTABLE="$GITHUB_WORKSPACE/ReefSSH.app/Contents/MacOS/ReefSSH"
+          cargo test --release --locked --target "$host" -- --include-ignored
       - name: Build and verify the universal disk image
+        env:
+          REEFSSH_BUILD_DELTA: ${{ inputs.publish }}
         run: bash ./build-macos.sh
       - name: Hash macOS disk image
         id: hash
@@ -164,6 +159,20 @@ jobs:
           digest="$(shasum -a 256 "dist/$file")"
           echo "file=$file" >> "$GITHUB_OUTPUT"
           echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Build and verify macOS delta
+        if: inputs.publish
+        id: delta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INSTALLER: ${{ steps.hash.outputs.file }}
+        run: python3 -I packaging/build-delta.py "$INSTALLER"
+      - name: Upload macOS delta
+        if: steps.delta.outputs.file != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/${{ steps.delta.outputs.file }}
+          archive: false
+          if-no-files-found: error
       - name: Upload macOS disk image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -195,7 +204,23 @@ jobs:
           path: assets
           skip-decompress: true
           digest-mismatch: error
-      - name: Check both files against the build jobs
+      - name: Fetch verified Windows delta
+        if: needs.windows.outputs.delta != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.windows.outputs.delta }}
+          path: assets
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Fetch verified macOS delta
+        if: needs.macos.outputs.delta != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.macos.outputs.delta }}
+          path: assets
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Check installers against the build jobs
         shell: bash
         env:
           WINDOWS_FILE: ${{ needs.windows.outputs.file }}
@@ -217,6 +242,11 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG_NOTES: ${{ inputs.changelog }}
+          WINDOWS_DELTA: ${{ needs.windows.outputs.delta }}
+          MACOS_DELTA: ${{ needs.macos.outputs.delta }}
+          WINDOWS_DELTA_SHA256: ${{ needs.windows.outputs.delta_sha256 }}
+          MACOS_DELTA_SHA256: ${{ needs.macos.outputs.delta_sha256 }}
           WINDOWS_SHA256: ${{ needs.windows.outputs.sha256 }}
           MACOS_SHA256: ${{ needs.macos.outputs.sha256 }}
         run: |
@@ -235,7 +265,8 @@ jobs:
 
           - Windows x64 请运行 $windows_name。安装包未做代码签名，系统可能提示发布者未知。
           - macOS 13 或更新版本请打开 $macos_name，支持 Apple Silicon 和 Intel。应用仅做临时签名，未经 Apple Developer ID 签名或公证。
-          - 升级时请退出 ReefSSH，使用旧版卸载工具并保留应用数据，再安装新版。
+          - 升级前请退出 ReefSSH，打开新安装器并核对自动识别的原安装目录和范围。无需先卸载。
+          - .delta 文件供应用内升级使用。首次安装或从不含更新功能的旧版本升级，请下载对应的安装包。
           - 插件独立分发。两个安装包都只包含主程序及其运行所需文件，插件需在应用内另行添加。
 
           ## SHA-256
@@ -244,6 +275,22 @@ jobs:
               $MACOS_SHA256  $macos_name
           EOF
           )"
+          files=("$windows_name" "$macos_name")
+          expected="$(jq -nc --arg w "$windows_name" --arg m "$macos_name" \
+            --arg wd "sha256:$WINDOWS_SHA256" --arg md "sha256:$MACOS_SHA256" '{($w):$wd, ($m):$md}')"
+          add_delta() {
+            local file="$1" hash="$2" platform="$3"
+            if [[ -z "$file" && -z "$hash" ]]; then return; fi
+            [[ "$file" =~ ^ReefSSH-v[0-9]+\.[0-9]+\.[0-9]+-to-v[0-9]+\.[0-9]+\.[0-9]+-(Windows-x64|macOS-universal)\.delta$ &&
+               "$file" == *"-to-$tag-$platform.delta" && "$hash" =~ ^[0-9a-f]{64}$ &&
+               -s "assets/$file" && ! -L "assets/$file" ]] || exit 1
+            printf '%s  assets/%s\n' "$hash" "$file" | sha256sum --check --strict
+            files+=("$file")
+            expected="$(jq -c --arg n "$file" --arg h "sha256:$hash" '.[$n]=$h' <<< "$expected")"
+            notes="$(printf '%s\n    %s  %s' "$notes" "$hash" "$file")"
+          }
+          add_delta "$WINDOWS_DELTA" "$WINDOWS_DELTA_SHA256" Windows-x64
+          add_delta "$MACOS_DELTA" "$MACOS_DELTA_SHA256" macOS-universal
           check_main() {
             [[ "$(gh api "$repo/git/ref/heads/main" --jq '.object.sha')" == "$GITHUB_SHA" ]] ||
               { echo "main changed during this run"; exit 1; }
@@ -267,7 +314,11 @@ jobs:
           refs="$(gh api "$repo/git/matching-refs/tags/$tag" |
             jq --arg ref "refs/tags/$tag" '[.[] | select(.ref==$ref)] | length')"
           if [[ "$refs" == 0 && -z "$rid" ]]; then
-            gh api --method POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
+            check_main
+            tag_sha="$(gh api --method POST "$repo/git/tags" -f tag="$tag" -f message="${TAG_NOTES:-ReefSSH $tag}" \
+              -f object="$GITHUB_SHA" -f type=commit --jq '.sha')"
+            [[ "$tag_sha" =~ ^[a-f0-9]{40}$ ]] || exit 1
+            gh api --method POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$tag_sha" --silent
           fi
           check_tag
           if [[ -n "$changelog" ]]; then
@@ -287,23 +338,23 @@ jobs:
                   and .author.login=="github-actions[bot]" and (.prerelease|not)
                 then .draft else error("Release metadata does not match this build") end')"
             names="$(gh api --paginate "$repo/releases/$rid/assets?per_page=100" |
-              jq -sr --arg w "$windows_name" --arg m "$macos_name" \
-                --arg wd "sha256:$WINDOWS_SHA256" --arg md "sha256:$MACOS_SHA256" '
+              jq -sr --argjson expected "$expected" '
                 [.[][]] | if all(.[]; .state=="uploaded" and
-                  ((.name==$w and .digest==$wd) or (.name==$m and .digest==$md)))
+                  ($expected[.name] != null) and (.digest == $expected[.name]))
                   and (length == (map(.name)|unique|length))
                 then .[].name else error("Unexpected release asset or SHA-256 mismatch") end')"
           }
           inspect_release
-          for name in "$windows_name" "$macos_name"; do
+          for name in "${files[@]}"; do
             if ! grep -Fxq -- "$name" <<< "$names"; then
               [[ "$draft" == true ]] || { echo "Published release missing $name"; exit 1; }
               gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "assets/$name"
             fi
           done
           inspect_release
-          grep -Fxq -- "$windows_name" <<< "$names"
-          grep -Fxq -- "$macos_name" <<< "$names"
+          for name in "${files[@]}"; do
+            grep -Fxq -- "$name" <<< "$names"
+          done
           check_main
           check_tag
           if [[ "$draft" == true ]]; then

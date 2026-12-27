@@ -8,6 +8,7 @@ mod terminal;
 #[cfg(test)]
 mod tests;
 mod transfers;
+mod updates;
 mod view;
 
 use crate::{
@@ -63,7 +64,16 @@ fn backend(store: Storage, runtime: Handle) -> std::io::Result<(mpsc::Sender<Val
             });
             let mut hub = Hub::new(store, emit.clone(), runtime.clone());
             for command in requests {
-                if command["op"] == "shutdown" {
+                if command["op"] == "prepareUpdateExit" {
+                    // Keep the hub and all SSH sessions alive until the installer
+                    // actually starts. A failed launch must not strand the UI.
+                    let request = &command["request"];
+                    match hub.flush_history() {
+                        Ok(()) => emit(json!({"type":"updateExitReady","request":request})),
+                        Err(e) => emit(json!({"type":"updateExitFailed","request":request,
+                            "text":e.to_string()})),
+                    }
+                } else if command["op"] == "shutdown" {
                     match hub.flush_history() {
                         Ok(()) => {
                             emit(json!({"type":"shutdownReady"}));
@@ -215,7 +225,7 @@ struct Login {
     remember: bool,
     secret: Zeroizing<String>,
 }
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Settings {
     language: Language,
     font: String,
@@ -226,6 +236,22 @@ struct Settings {
     keep: bool,
     blink: bool,
 }
+
+impl Settings {
+    fn from_options(o: &Value) -> Self {
+        Self {
+            language: Language::from_code(o["language"].as_str()),
+            font: number(o, "font", 15, 11, 26).to_string(),
+            scrollback: number(o, "scrollback", 3000, 100, 10000).to_string(),
+            interval: number(o, "interval", 2, 1, 30).to_string(),
+            limit: number(o, "downloadLimit", 0, 0, 1048576).to_string(),
+            retries: number(o, "retries", 3, 0, 6).to_string(),
+            keep: o["keep"] == true,
+            blink: o["blink"] == true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
     Servers,
@@ -284,6 +310,7 @@ enum Toggle {
 enum Msg {
     Events(Arc<Vec<Value>>),
     PreviewExported(Option<String>),
+    Update(updates::Msg),
     Dialog(u64, Box<Msg>),
     Tick,
     Resize(Size),
@@ -357,6 +384,8 @@ struct App {
     prompts: VecDeque<Prompt>,
     login: Login,
     settings: Settings,
+    updates: updates::Updates,
+    portable: bool,
     error: String,
     checking: Option<(Close, Vec<u64>, Instant, u64)>,
     toast: Option<(String, Instant)>,
@@ -404,6 +433,8 @@ impl App {
             prompts: Default::default(),
             login: Default::default(),
             settings: Default::default(),
+            updates: Default::default(),
+            portable: false,
             error: String::new(),
             checking: None,
             toast: None,
@@ -662,7 +693,14 @@ impl App {
         }
         reasons.sort();
         reasons.dedup();
-        if reasons.is_empty() {
+        if matches!(target, Close::Install) {
+            if matches!(self.prompt, Some(Prompt::Prefs)) {
+                self.prompt_id = self.next();
+                self.prompt = Some(Prompt::Disconnect(target, reasons.join(tr("，", ". "))));
+                self.error.clear();
+                self.focus("dismiss-focus");
+            }
+        } else if reasons.is_empty() {
             self.finish_close(target)
         } else {
             self.ask(Prompt::Disconnect(target, reasons.join(tr("，", ". "))));
@@ -699,6 +737,7 @@ impl App {
                     self.blank()
                 }
             }
+            Close::Install => self.prepare_update_exit(),
             Close::Quit => {
                 if self.tx.send(json!({"op":"shutdown"})).is_err() {
                     self.ask(Prompt::Flush(
@@ -751,6 +790,8 @@ impl App {
     fn cancel(&mut self) {
         if let Some(p) = self.prompt.take() {
             match p {
+                Prompt::Disconnect(Close::Install, _) => return self.restore_settings(),
+                Prompt::Prefs => self.cancel_update_exit(),
                 Prompt::Trust(id, _) => self.send(id, json!({"op":"trust","accept":false})),
                 Prompt::Password(id, _) => self.close_tab(id),
                 _ => {}
@@ -880,6 +921,11 @@ impl App {
                 }
             }
             Prompt::Paste(id, data) => self.paste(id, &data),
+            Prompt::Disconnect(Close::Install, _) => {
+                self.restore_settings();
+                self.finish_close(Close::Install);
+                return;
+            }
             Prompt::Disconnect(target, _) => self.finish_close(target),
             Prompt::Flush(_) => self.tasks.push(iced::exit()),
         }
@@ -1157,6 +1203,9 @@ impl App {
                 }
             }
             "shutdownReady" => self.tasks.push(iced::exit()),
+            "updateExitReady" | "updateExitFailed" => {
+                self.finish_update_exit(&m, crate::update::launch)
+            }
             "flushFailed" => self.ask(Prompt::Flush(val(&m, "text"))),
             "downloads" => {
                 self.init["downloadPath"] = m["downloadPath"].clone();
@@ -1546,11 +1595,24 @@ impl App {
             Msg::Dialog(..) => return Task::none(),
             msg => msg,
         };
+        if matches!(self.prompt, Some(Prompt::Prefs))
+            && matches!(
+                &msg,
+                Msg::Submit
+                    | Msg::Field(..)
+                    | Msg::SetLanguage(_)
+                    | Msg::Switch(..)
+                    | Msg::Browse(_)
+            )
+        {
+            self.cancel_update_exit();
+        }
         if self.prompt.is_some()
             && !matches!(
                 &msg,
                 Msg::Events(..)
                     | Msg::PreviewExported(_)
+                    | Msg::Update(_)
                     | Msg::Tick
                     | Msg::Key(..)
                     | Msg::Resize(..)
@@ -1576,6 +1638,7 @@ impl App {
             .filter(|s| self.bottom_visible() && s.pane.starts_with("extra-"))
             .map(|s| s.pane.clone());
         match msg {
+            Msg::Update(event) => self.handle_update(event),
             Msg::PreviewExported(notice) => {
                 self.exporting = false;
                 if let Some(text) = notice {
@@ -1644,17 +1707,7 @@ impl App {
                 }
             }
             Msg::Prefs => {
-                let o = &self.init["options"];
-                self.settings = Settings {
-                    language: Language::from_code(o["language"].as_str()),
-                    font: number(o, "font", 15, 11, 26).to_string(),
-                    scrollback: number(o, "scrollback", 3000, 100, 10000).to_string(),
-                    interval: number(o, "interval", 2, 1, 30).to_string(),
-                    limit: number(o, "downloadLimit", 0, 0, 1048576).to_string(),
-                    retries: number(o, "retries", 3, 0, 6).to_string(),
-                    keep: o["keep"] == true,
-                    blink: o["blink"] == true,
-                };
+                self.settings = Settings::from_options(&self.init["options"]);
                 self.ask(Prompt::Prefs);
             }
             Msg::SetLanguage(language) => self.settings.language = language,

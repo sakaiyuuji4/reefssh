@@ -18,8 +18,8 @@
 
 #define APP "ReefSSH.app"
 #define MARKER "Contents/Resources/ReefSSH.install"
-#define DIRFLAGS (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-#define READFLAGS (O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+#define DIRFLAGS (O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+#define READFLAGS (O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
 typedef struct {
     const char *path;
     off_t size;
@@ -31,7 +31,12 @@ typedef struct {
 static bool shared;
 static int stageParent = -1;
 static int stageFD = -1;
+static int swappedOld = -1;
 static char stage[80];
+
+// An unprivileged probe may inspect an all-users installation. Only an
+// actual root process may perform the corresponding write operations.
+static uid_t owner(void) { return shared ? 0 : geteuid(); }
 
 static const char *home(void) {
     struct passwd *user = getpwuid(getuid());
@@ -158,7 +163,7 @@ static void verifyCopy(const Asset *a, int in, int out) {
     if (memcmp(digest, a->digest, sizeof digest))
         errx(1, "安装文件校验失败，请重新获取安装包");
     close(in);
-    if (out >= 0 && close(out)) err(1, "写入应用程序失败");
+    if (out >= 0 && (fsync(out) || close(out))) err(1, "写入应用程序失败");
 }
 
 // A former download location may no longer appear in connections.json.
@@ -216,7 +221,7 @@ static void walk(int parent, const char *prefix, bool data, bool removeFiles, in
         if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
         struct stat st;
         if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) ||
-            st.st_uid != geteuid() || st.st_dev != root.st_dev ||
+            st.st_uid != owner() || st.st_dev != root.st_dev ||
             (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)))
             errx(1, "发现链接、挂载点或不属于此安装的文件，已停止操作");
         char path[PATH_MAX];
@@ -226,8 +231,8 @@ static void walk(int parent, const char *prefix, bool data, bool removeFiles, in
         if (data) {
             if (!dataEntry(parent, prefix, name, depth, &st))
                 errx(1, "存在无法确认归属的文件，已保留，请检查 ~/Library/Application Support/ReefSSH");
-        } else if (isDir ? !bundleDirectory(path) : !asset(path)) {
-            errx(1, "应用包中存在未知文件，已停止卸载");
+        } else if (isDir ? !bundleDirectory(path) : (!asset(path) || st.st_nlink != 1)) {
+            errx(1, "应用包中存在未知文件或硬链接，已停止操作");
         }
         if (isDir) {
             int child = folder(parent, name, false);
@@ -243,19 +248,86 @@ static void walk(int parent, const char *prefix, bool data, bool removeFiles, in
     closedir(dir);
 }
 
-static void cleanup(void) {
-    if (stageParent < 0) return;
-    int fd = stageFD;
-    if (fd < 0) return;
-    // Staging paths are generated at build time. Never recurse into extra files.
-    for (const Asset *a = assets; a->path; ++a) unlinkat(fd, a->path, 0);
-    for (size_t i = directoryCount; i > 0; --i)
-        unlinkat(fd, directories[i - 1], AT_REMOVEDIR);
-    close(fd);
-    unlinkat(stageParent, stage, AT_REMOVEDIR);
+static bool sameDirectory(int parent, const char *name, int fd) {
+    struct stat a, b;
+    return !fstat(fd, &a) && !fstatat(parent, name, &b, AT_SYMLINK_NOFOLLOW) &&
+           S_ISDIR(b.st_mode) && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
-static void install(int parent, const char *source) {
+// The marker is stable across releases. Require the entire expected tree
+// before replacing a bundle, never just a matching folder or identifier.
+static int installed(int parent, const char *identity) {
+    int fd = folder(parent, APP, false);
+    struct stat st = inspect(fd);
+    if (st.st_uid != owner() || st.st_dev != inspect(parent).st_dev)
+        errx(1, "安装范围不匹配，或应用程序目录为挂载点");
+    walk(fd, "", false, false, 0);
+    verifyCopy(asset(MARKER), openat(fd, MARKER, READFLAGS), -1);
+    if (identity) {
+        char actual[64];
+        snprintf(actual, sizeof actual, "%llu:%llu",
+                 (unsigned long long)st.st_dev, (unsigned long long)st.st_ino);
+        if (strcmp(actual, identity)) errx(1, "原安装位置已改变，请重新选择目录");
+        for (const Asset *a = assets; a->path; ++a) {
+            int file = openat(fd, a->path, READFLAGS);
+            if (file < 0) err(1, "原应用包不完整");
+            struct stat item = inspect(file);
+            if (!S_ISREG(item.st_mode) || item.st_size <= 0 || item.st_nlink != 1 ||
+                item.st_uid != owner() || item.st_dev != st.st_dev ||
+                (!strcmp(a->path, "Contents/MacOS/ReefSSH") && !(item.st_mode & S_IXUSR)))
+                errx(1, "原应用文件无效");
+            close(file);
+        }
+    }
+    return fd;
+}
+
+static void discardStaged(const char *relative, int flags) {
+    char path[PATH_MAX];
+    if (strlcpy(path, relative, sizeof path) >= sizeof path) return;
+    char *name = strrchr(path, '/');
+    if (!name) {
+        unlinkat(stageFD, path, flags);
+        return;
+    }
+    *name++ = 0;
+    int dir = openat(stageFD, path, DIRFLAGS);
+    if (dir < 0) return;
+    unlinkat(dir, name, flags);
+    close(dir);
+}
+
+static void cleanup(void) {
+    if (stageParent < 0) {
+        // err() inside walk() also passes here. The wizard receives stderr
+        // (but not a distinct tool exit code) through administrator approval.
+        if (swappedOld >= 0) warnx("应用已更新，未能清理旧版目录 %s", stage);
+        return;
+    }
+    if (stageFD < 0) return;
+    // Until verification succeeds the old app is intact under the staging
+    // name. Do not roll back over a directory changed by a different writer.
+    if (swappedOld >= 0) {
+        if (!sameDirectory(stageParent, APP, stageFD) ||
+            !sameDirectory(stageParent, stage, swappedOld) ||
+            renameatx_np(stageParent, APP, stageParent, stage, RENAME_SWAP)) {
+            warnx("无法安全恢复原位置，请检查安装目录中的 %s 和 " APP, stage);
+            return;
+        }
+        warnx("已恢复原版 " APP);
+    }
+    if (!sameDirectory(stageParent, stage, stageFD)) return;
+    // Only remove our staged files. Never follow a substituted intermediate
+    // symlink or recursively delete extra entries during error handling.
+    for (const Asset *a = assets; a->path; ++a) discardStaged(a->path, 0);
+    for (size_t i = directoryCount; i > 0; --i)
+        discardStaged(directories[i - 1], AT_REMOVEDIR);
+    if (sameDirectory(stageParent, stage, stageFD))
+        unlinkat(stageParent, stage, AT_REMOVEDIR);
+}
+
+static void install(int parent, const char *source, const char *identity) {
+    int old = identity ? installed(parent, identity) : -1;
     int src = open(source, DIRFLAGS);
     if (src < 0) err(1, "无法打开安装资源");
     snprintf(stage, sizeof stage, ".ReefSSH-%08x%08x%08x", arc4random(), arc4random(), arc4random());
@@ -271,25 +343,44 @@ static void install(int parent, const char *source) {
         if (mkdirat(fd, directories[i], 0755)) err(1, "创建应用目录失败");
     for (const Asset *a = assets; a->path; ++a) {
         mode_t mode = !strcmp(a->path, "Contents/MacOS/ReefSSH") ? 0755 : 0644;
-        int out = openat(fd, a->path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, mode);
+        int out = openat(fd, a->path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW_ANY, mode);
         if (out < 0) err(1, "创建安装文件失败");
         verifyCopy(a, openat(src, a->path, READFLAGS), out);
     }
     if (fchmod(fd, shared ? 0755 : 0700)) err(1, "无法设置应用程序权限");
-    if (renameatx_np(parent, stage, parent, APP, RENAME_EXCL)) {
-        if (errno == EEXIST) errx(1, "ReefSSH.app 已存在。升级请先卸载旧版并保留用户数据。");
-        err(1, "发布应用程序失败");
+    close(src);
+    if (!sameDirectory(parent, stage, fd)) errx(1, "安装暂存目录已改变");
+    if (old < 0) {
+        if (renameatx_np(parent, stage, parent, APP, RENAME_EXCL)) {
+            if (errno == EEXIST) errx(1, "已有同名项目，无法确认是原安装，请检查目录");
+            err(1, "发布应用程序失败");
+        }
+        stageParent = -1;
+        return;
     }
+    if (!sameDirectory(parent, APP, old)) errx(1, "原安装位置已改变");
+    if (renameatx_np(parent, stage, parent, APP, RENAME_SWAP))
+        err(1, "此磁盘无法原子交换应用，已保留原版");
+    swappedOld = old;
+#ifdef REEF_ROLLBACK_TEST
+    errx(1, "模拟交换后校验失败");
+#endif
+    walk(fd, "", false, false, 0);
+    for (const Asset *a = assets; a->path; ++a)
+        verifyCopy(a, openat(fd, a->path, READFLAGS), -1);
+    walk(old, "", false, false, 0);
+    if (!sameDirectory(parent, APP, fd) || !sameDirectory(parent, stage, old))
+        errx(1, "更新期间目录发生变化");
+    // From here on, never delete files via stageFD: it is now the live app.
     stageParent = -1;
+    walk(old, "", false, true, 0);
+    if (!sameDirectory(parent, stage, old)) errx(1, "旧版目录发生变化");
+    if (unlinkat(parent, stage, AT_REMOVEDIR)) err(1, "无法移除旧版目录");
+    swappedOld = -1;
 }
 
 static void uninstall(int parent) {
-    int fd = folder(parent, APP, false);
-    struct stat st = inspect(fd);
-    if (st.st_uid != geteuid() || st.st_dev != inspect(parent).st_dev)
-        errx(1, "安装范围不匹配，或应用程序目录为挂载点");
-    walk(fd, "", false, false, 0);
-    verifyCopy(asset(MARKER), openat(fd, MARKER, READFLAGS), -1);
+    int fd = installed(parent, NULL);
     walk(fd, "", false, true, 0);
     if (unlinkat(parent, APP, AT_REMOVEDIR)) err(1, "无法移除应用目录");
 }
@@ -320,8 +411,14 @@ int main(int argc, char **argv) {
         if (snprintf(path, sizeof path, "%s/Library/Application Support", home())
             >= (int)sizeof path) errx(1, "主目录路径过长");
         cleanDataAt(destination(path, false));
+    } else if (argc == 4 && !shared &&
+               (!strcmp(argv[1], "probe-user") || !strcmp(argv[1], "probe-all"))) {
+        shared = !strcmp(argv[1], "probe-all");
+        close(installed(destination(argv[2], false), argv[3]));
     } else if (argc == 4 && !strcmp(argv[1], "install")) {
-        install(destination(argv[2], true), argv[3]);
+        install(destination(argv[2], true), argv[3], NULL);
+    } else if (argc == 5 && !strcmp(argv[1], "upgrade")) {
+        install(destination(argv[2], false), argv[3], argv[4]);
     } else if (argc == 3 && !strcmp(argv[1], "uninstall")) {
         uninstall(destination(argv[2], false));
     } else {

@@ -1,8 +1,15 @@
 // Both disk-image launchers share this unprivileged, Chinese AppKit wizard.
 #import <Cocoa/Cocoa.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static NSString *const AppID = @"io.github.sakaiyuuji4.reefssh";
+static NSString *const LastFolder = @"LastInstalledFolder";
+
+// The install and uninstall launchers have different bundle identifiers.
+static NSUserDefaults *installPreferences(void) {
+    return [[NSUserDefaults alloc] initWithSuiteName:[AppID stringByAppendingString:@".setup"]];
+}
 
 static BOOL ask(NSString *title, NSString *message, NSString *button, BOOL offerFinish) {
     NSAlert *alert = [NSAlert new];
@@ -32,6 +39,18 @@ static NSString *quote(NSString *arg) {
         [arg stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
 }
 
+static NSString *taskError(NSTask *task) {
+    NSPipe *pipe = [NSPipe pipe];
+    task.standardError = pipe;
+    NSError *error = nil;
+    if (![task launchAndReturnError:&error]) return error.localizedDescription;
+    NSData *output = [pipe.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    if (task.terminationStatus == 0) return nil;
+    NSString *text = [[NSString alloc] initWithData:output encoding:NSUTF8StringEncoding];
+    return text.length ? text : @"请检查磁盘空间、文件权限和管理员授权。";
+}
+
 static NSString *runTool(NSArray<NSString *> *arguments, BOOL admin) {
     NSString *helper = [NSBundle.mainBundle.bundlePath
         stringByAppendingPathComponent:@"Contents/Helpers/ReefInstallTool"];
@@ -56,15 +75,41 @@ static NSString *runTool(NSArray<NSString *> *arguments, BOOL admin) {
                            @"-e", @"do shell script (item 1 of argv) with administrator privileges",
                            @"-e", @"end run", script];
     }
-    NSPipe *pipe = [NSPipe pipe];
-    task.standardError = pipe;
-    NSError *error = nil;
-    if (![task launchAndReturnError:&error]) return error.localizedDescription;
-    NSData *output = [pipe.fileHandleForReading readDataToEndOfFile];
-    [task waitUntilExit];
-    if (task.terminationStatus == 0) return nil;
-    NSString *text = [[NSString alloc] initWithData:output encoding:NSUTF8StringEncoding];
-    return text.length ? text : @"请检查磁盘空间、文件权限和管理员授权。";
+    return taskError(task);
+}
+
+static BOOL sharedFolder(NSString *path) {
+    NSArray<NSString *> *parts = path.pathComponents;
+    return [path isEqualToString:@"/Applications"] || [path hasPrefix:@"/Applications/"] ||
+        (parts.count >= 4 && [parts[1] isEqualToString:@"Volumes"] &&
+         [parts[3] isEqualToString:@"Applications"]);
+}
+
+// Launch Services and saved preferences are hints only. In particular, the
+// installer itself contains an identically named app with the same bundle ID.
+static NSString *installation(NSString *path, BOOL all) {
+    if (all ? !sharedFolder(path) :
+        (![path isEqualToString:NSHomeDirectory()] &&
+         ![path hasPrefix:[NSHomeDirectory() stringByAppendingString:@"/"]])) return nil;
+    for (NSString *part in path.pathComponents)
+        if ([part.pathExtension.lowercaseString isEqualToString:@"app"]) return nil;
+    NSString *app = [path stringByAppendingPathComponent:@"ReefSSH.app"];
+    struct stat st;
+    if (lstat(app.fileSystemRepresentation, &st) || !S_ISDIR(st.st_mode) ||
+        st.st_uid != (all ? 0 : getuid())) return nil;
+    NSString *identity = [NSString stringWithFormat:@"%llu:%llu",
+        (unsigned long long)st.st_dev, (unsigned long long)st.st_ino];
+    if (runTool(@[all ? @"probe-all" : @"probe-user", path, identity], NO)) return nil;
+    // Check bundle integrity without executing any code from the candidate.
+    NSTask *verify = [NSTask new];
+    verify.executableURL = [NSURL fileURLWithPath:@"/usr/bin/codesign"];
+    verify.arguments = @[@"--verify", @"--strict", @"--all-architectures", app];
+    if (taskError(verify)) return nil;
+    NSURL *plist = [NSURL fileURLWithPath:[app stringByAppendingPathComponent:@"Contents/Info.plist"]];
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:plist error:NULL];
+    if (![AppID isEqual:info[@"CFBundleIdentifier"]] ||
+        ![@"ReefSSH" isEqual:info[@"CFBundleExecutable"]]) return nil;
+    return identity;
 }
 
 @interface Wizard : NSObject
@@ -74,12 +119,21 @@ static NSString *runTool(NSArray<NSString *> *arguments, BOOL admin) {
 @property(strong) NSButton *erase;
 @property(strong) NSTextField *directory;
 @property(strong) NSTextField *hint;
+@property(strong) NSButton *action;
+@property(copy) NSString *identity;
 @end
 
 @implementation Wizard
 - (void)setFolder:(NSString *)path {
+    BOOL all = self.all.state == NSControlStateValueOn;
     self.directory.stringValue = path;
     self.directory.toolTip = path;
+    self.identity = installation(path, all);
+    self.action.title = self.uninstall ? @"卸载" : (self.identity ? @"原位更新" : @"安装");
+    NSString *scope = all ? @"所有用户，需要管理员权限" : @"当前用户，无需管理员权限";
+    self.hint.stringValue = self.identity && !self.uninstall
+        ? [@"已找到 ReefSSH，将保留设置、传输记录和插件。\n" stringByAppendingString:scope]
+        : scope;
 }
 
 - (void)selectScope:(NSButton *)sender {
@@ -88,9 +142,30 @@ static NSString *runTool(NSArray<NSString *> *arguments, BOOL admin) {
     self.all.state = all ? NSControlStateValueOn : NSControlStateValueOff;
     [self setFolder:all ? @"/Applications" :
         [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"]];
-    self.hint.stringValue = all
-        ? @"本地磁盘的 Applications 目录，需要管理员权限"
-        : @"个人目录，无需管理员权限";
+}
+
+- (void)detectInstallation {
+    NSMutableOrderedSet<NSString *> *folders = [NSMutableOrderedSet orderedSet];
+    for (NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:AppID]) {
+        NSString *path = app.bundleURL.URLByDeletingLastPathComponent.path;
+        if (path) [folders addObject:path];
+    }
+    NSString *last = [installPreferences() stringForKey:LastFolder];
+    if (last) [folders addObject:last];
+    [folders addObject:[NSHomeDirectory() stringByAppendingPathComponent:@"Applications"]];
+    [folders addObject:@"/Applications"];
+    for (NSURL *url in [NSWorkspace.sharedWorkspace URLsForApplicationsWithBundleIdentifier:AppID]) {
+        if (url.isFileURL && [url.lastPathComponent isEqualToString:@"ReefSSH.app"])
+            [folders addObject:url.URLByDeletingLastPathComponent.path];
+    }
+    for (NSString *path in folders) {
+        BOOL all = sharedFolder(path);
+        self.current.state = all ? NSControlStateValueOff : NSControlStateValueOn;
+        self.all.state = all ? NSControlStateValueOn : NSControlStateValueOff;
+        [self setFolder:path];
+        if (self.identity) return;
+    }
+    [self selectScope:self.current];
 }
 
 - (void)choose:(id)sender {
@@ -111,9 +186,7 @@ static NSString *runTool(NSArray<NSString *> *arguments, BOOL admin) {
         BOOL external = parts.count >= 3 && [parts[1] isEqualToString:@"Volumes"];
         if ([path isEqualToString:@"/"] || (external && parts.count == 3))
             path = [path stringByAppendingPathComponent:@"Applications"];
-        NSString *base = external ? [NSString stringWithFormat:@"/Volumes/%@/Applications", parts[2]]
-                                  : @"/Applications";
-        if (![path isEqualToString:base] && ![path hasPrefix:[base stringByAppendingString:@"/"]]) {
+        if (!sharedFolder(path)) {
             ask(@"请选择应用程序目录", self.hint.stringValue, @"好", NO);
             return;
         }
@@ -151,7 +224,6 @@ static NSString *runTool(NSArray<NSString *> *arguments, BOOL admin) {
     NSButton *choose = [NSButton buttonWithTitle:@"选择目录…" target:self action:@selector(choose:)];
     choose.frame = NSMakeRect(330, y - 115, 100, 32);
     [panel addSubview:choose];
-    [self selectScope:self.current];
     if (self.uninstall) {
         self.erase = [NSButton checkboxWithTitle:@"同时删除当前账号的 ReefSSH 应用数据"
                                          target:nil action:NULL];
@@ -165,8 +237,9 @@ static NSString *runTool(NSArray<NSString *> *arguments, BOOL admin) {
         [panel addSubview:warning];
     }
     dialog.accessoryView = panel;
-    [dialog addButtonWithTitle:self.uninstall ? @"卸载" : @"安装"];
+    self.action = [dialog addButtonWithTitle:self.uninstall ? @"卸载" : @"安装"];
     [dialog addButtonWithTitle:@"取消"];
+    [self detectInstallation];
     while ([dialog runModal] == NSAlertFirstButtonReturn) {
         if (isRunning()) {
             ask(@"请先退出 ReefSSH", @"为保护现有文件，请结束所有会话并退出程序后重试。", @"好", NO);
@@ -177,10 +250,14 @@ static NSString *runTool(NSArray<NSString *> *arguments, BOOL admin) {
         NSString *path = self.directory.stringValue;
         NSString *payload = [NSBundle.mainBundle.bundlePath
             stringByAppendingPathComponent:@"Contents/Helpers/ReefSSH.app"];
-        NSString *error = runTool(self.uninstall ? @[@"uninstall", path] : @[@"install", path, payload],
-                                  self.all.state == NSControlStateValueOn);
-        if (error) {
-            ask(self.uninstall ? @"卸载未完成" : @"安装未完成", error, @"返回", NO);
+        BOOL upgrade = !self.uninstall && self.identity != nil;
+        NSArray *arguments = self.uninstall ? @[@"uninstall", path] :
+            (upgrade ? @[@"upgrade", path, payload, self.identity] : @[@"install", path, payload]);
+        NSString *error = runTool(arguments, self.all.state == NSControlStateValueOn);
+        BOOL cleanupWarning = upgrade && [error containsString:@"应用已更新，未能清理旧版目录 "];
+        if (error && !cleanupWarning) {
+            ask(self.uninstall ? @"卸载未完成" : (upgrade ? @"更新未完成" : @"安装未完成"), error, @"返回", NO);
+            [self setFolder:path];
             continue;
         }
         if (self.uninstall) {
@@ -188,8 +265,10 @@ static NSString *runTool(NSArray<NSString *> *arguments, BOOL admin) {
             ask(error ? @"应用已卸载，数据清理未完成" : @"卸载完成",
                 error ?: (erase ? @"已清理当前账号的应用数据。" : @"已保留用户数据。"), @"完成", NO);
         } else {
+            [installPreferences() setObject:path forKey:LastFolder];
             NSString *app = [path stringByAppendingPathComponent:@"ReefSSH.app"];
-            if (ask(@"安装完成", app, @"立即打开", YES)) {
+            NSString *message = cleanupWarning ? [NSString stringWithFormat:@"%@\n%@", app, error] : app;
+            if (ask(upgrade ? @"更新完成" : @"安装完成", message, @"立即打开", YES)) {
                 // Launch from this normal user process, never from InstallTool.
                 if (![NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:app]])
                     ask(@"无法打开 ReefSSH", @"请在访达中打开应用并检查系统的安全提示。", @"好", NO);

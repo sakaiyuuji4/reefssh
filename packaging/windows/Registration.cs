@@ -49,6 +49,41 @@ namespace ReefSetup
                 StringComparison.OrdinalIgnoreCase);
         }
 
+#if !UNINSTALLER
+        private static Version CheckInstallation(RegistryKey key, string directory)
+        {
+            Version version;
+            string command = "\"" + Path.Combine(directory, "Uninstall.exe") + "\"";
+            if (key == null || !Matches(key, directory) ||
+                !String.Equals(key.GetValue("DisplayName", null, Raw) as string, "ReefSSH", StringComparison.Ordinal) ||
+                !String.Equals(key.GetValue("UninstallString", null, Raw) as string, command, StringComparison.OrdinalIgnoreCase) ||
+                !Version.TryParse(key.GetValue("DisplayVersion", null, Raw) as string, out version) ||
+                version.Build < 0 || version.Revision >= 0)
+                throw new IOException("原安装记录不完整或位置已变化，已停止升级。");
+            return version;
+        }
+
+        internal static Version InstalledVersion(string directory, bool all)
+        {
+            using (RegistryKey hive = Hive(all))
+            using (RegistryKey key = hive.OpenSubKey(KeyName))
+                return CheckInstallation(key, directory);
+        }
+
+        // Keep the existing shortcut, uninstall command and user customizations.
+        // This single registry value is the last step of the upgrade.
+        internal static void UpdateVersion(string directory, bool all, Version previous)
+        {
+            using (RegistryKey hive = Hive(all))
+            using (RegistryKey key = hive.OpenSubKey(KeyName, true))
+            {
+                if (!previous.Equals(CheckInstallation(key, directory)))
+                    throw new IOException("已安装的版本发生变化，请重新打开向导。");
+                key.SetValue("DisplayVersion", Assembly.GetExecutingAssembly().GetName().Version.ToString(3));
+            }
+        }
+#endif
+
         private static string Programs(bool all)
         {
             string folder = Environment.GetFolderPath(all ? Environment.SpecialFolder.CommonPrograms

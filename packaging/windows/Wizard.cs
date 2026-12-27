@@ -28,15 +28,18 @@ namespace ReefSetup
 #if UNINSTALLER
         private const string Verb = "卸载";
 #else
-        private const string Verb = "安装";
+        private bool upgrading;
+        private string Verb { get { return upgrading ? "升级" : "安装"; } }
         private readonly RadioButton current = new RadioButton();
         private readonly RadioButton everyone = new RadioButton();
         private readonly Label scopeHint;
+        private readonly Button browse;
+        private readonly string[] registered = { Registration.Location(false), Registration.Location(true) };
         private readonly string[] paths = new string[2];
         private int scope;
 #endif
 
-        public Wizard()
+        public Wizard(bool? preferredScope = null)
         {
             SuspendLayout();
             AutoScaleDimensions = new SizeF(96F, 96F);
@@ -112,20 +115,21 @@ namespace ReefSetup
             };
             row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            var browse = MakeButton("浏览…", Color.White);
+            browse = MakeButton("浏览…", Color.White);
             browse.Click += Browse;
             row.Controls.Add(location, 0, 0);
             row.Controls.Add(browse, 1, 0);
             options.Controls.Add(row);
             location.AccessibleDescription = "安装路径以 ReefSSH 结尾";
-            current.Checked = true;
-            everyone.CheckedChanged += delegate { UpdateScope(); };
-            UpdateScope();
             extra.Text = "完成后立即启动 ReefSSH";
             extra.Visible = false;
             body.Controls.Add(extra);
             next = MakeButton("安装", Blue);
             AcceptButton = next;
+            everyone.Checked = Engine.SelectAllUsers(registered[0], registered[1], preferredScope);
+            current.Checked = !everyone.Checked;
+            everyone.CheckedChanged += delegate { UpdateScope(); };
+            UpdateScope();
 #endif
             next.Click += Proceed;
             cancel = MakeButton("取消", Color.White);
@@ -201,10 +205,20 @@ namespace ReefSetup
 #if !UNINSTALLER
         private void UpdateScope()
         {
-            paths[scope] = location.Text;
+            if (!upgrading) paths[scope] = location.Text;
             scope = everyone.Checked ? 1 : 0;
-            location.Text = String.IsNullOrWhiteSpace(paths[scope])
-                ? Engine.DefaultPath(everyone.Checked) : paths[scope];
+            upgrading = registered[scope] != null;
+            location.Text = registered[scope] ?? (String.IsNullOrWhiteSpace(paths[scope])
+                ? Engine.DefaultPath(everyone.Checked) : paths[scope]);
+            location.ReadOnly = upgrading;
+            browse.Enabled = !upgrading;
+            Text = "ReefSSH " + Verb + "程序";
+            heading.Text = Verb + " ReefSSH";
+            next.Text = Verb;
+            description.Text = upgrading
+                ? "检测到已有安装。请先退出 ReefSSH。升级保留连接、设置、插件和传输记录。"
+                : "";
+            description.Visible = upgrading;
             scopeHint.Text = everyone.Checked
                 ? "Program Files 目录，需要管理员权限"
                 : "个人目录，无需管理员权限";
@@ -272,7 +286,9 @@ namespace ReefSetup
                 location.Focus();
                 return;
             }
-            Run(delegate { Engine.Install(destination, all); }, "已安装到 " + destination);
+            bool upgrade = upgrading;
+            Run(delegate { Engine.Install(destination, all, upgrade); },
+                upgrade ? "已在原位置升级，个人数据和插件已保留。\n" + destination : "已安装到 " + destination);
 #endif
         }
 

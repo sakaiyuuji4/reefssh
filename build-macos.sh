@@ -135,6 +135,13 @@ done
 
 hdiutil create -quiet -fs HFS+ -format UDZO -volname ReefSSH -srcfolder "$image" "$stage/$archive"
 hdiutil verify "$stage/$archive"
+if [[ "${REEFSSH_BUILD_DELTA:-}" = true ]]; then
+  # Retain matching machine code for delta copies. Only the compressed
+  # installer and a patch smaller than it are published.
+  hdiutil create -quiet -fs HFS+ -format UDRO -volname ReefSSH -srcfolder "$image" "$stage/patch-target.dmg"
+  hdiutil verify "$stage/patch-target.dmg"
+  mv "$stage/patch-target.dmg" .build/patch-target.dmg
+fi
 hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$stage/$archive"
 mounted=1
 for name in "安装 ReefSSH.app" "卸载 ReefSSH.app"; do
@@ -151,14 +158,60 @@ codesign --verify --strict --all-architectures --verbose=2 "$check"
 
 # Exercise the actual install and removal helper without elevation or user data.
 if [[ "$(id -u)" != 0 && "$stage" == "$HOME/"* ]]; then
+  app_id=io.github.sakaiyuuji4.reefssh
+  test "$(plutil -extract CFBundleIdentifier raw -o - "$check/Contents/Info.plist")" = "$app_id"
+  test "$(plutil -extract CFBundleIdentifier raw -o - "$mount/安装 ReefSSH.app/Contents/Info.plist")" = "$app_id.install"
+  test "$(plutil -extract CFBundleIdentifier raw -o - "$mount/卸载 ReefSSH.app/Contents/Info.plist")" = "$app_id.uninstall"
   testdir="$stage/测试 ' 用户"
   mkdir "$testdir"
   "$tool" install "$testdir" "$check"
   codesign --verify --strict --all-architectures "$testdir/ReefSSH.app"
   if "$tool" install "$testdir" "$check"; then exit 1; fi
+  installed="$testdir/ReefSSH.app"
+  identity="$(stat -f '%d:%i' "$installed")"
+  "$tool" probe-user "$testdir" "$identity"
+  if "$tool" probe-all "$testdir" "$identity"; then exit 1; fi
+  if "$tool" upgrade "$testdir" "$check" '0:0'; then exit 1; fi
+  mkdir "$testdir/plugins"
+  printf 'keep' > "$testdir/plugins/personal.txt"
+  ln -s "$testdir" "$stage/linked-parent"
+  if "$tool" upgrade "$stage/linked-parent" "$check" "$identity"; then exit 1; fi
   ln -s "$stage" "$testdir/ReefSSH.app/unexpected"
+  if "$tool" upgrade "$testdir" "$check" "$identity"; then exit 1; fi
   if "$tool" uninstall "$testdir"; then exit 1; fi
   unlink "$testdir/ReefSSH.app/unexpected"
+  marker="$installed/Contents/Resources/ReefSSH.install"
+  printf 'unrelated' > "$marker"
+  if "$tool" upgrade "$testdir" "$check" "$identity"; then exit 1; fi
+  test "$(cat "$marker")" = unrelated
+  cp "$check/Contents/Resources/ReefSSH.install" "$marker"
+
+  # Only this separate helper simulates a verification failure after the swap.
+  rollback_test="$stage/CheckReefRollback"
+  xcrun clang -DREEF_ROLLBACK_TEST -I"$stage" packaging/macos/InstallTool.c -o "$rollback_test"
+  if "$rollback_test" upgrade "$testdir" "$check" "$identity" 2>"$stage/rollback.log"; then exit 1; fi
+  grep -q '已恢复原版' "$stage/rollback.log"
+  "$tool" probe-user "$testdir" "$identity"
+  codesign --verify --strict --all-architectures "$installed"
+  "$tool" upgrade "$testdir" "$check" "$identity"
+  new_identity="$(stat -f '%d:%i' "$installed")"
+  test "$new_identity" != "$identity"
+  "$tool" probe-user "$testdir" "$new_identity"
+  if "$tool" probe-user "$testdir" "$identity"; then exit 1; fi
+  codesign --verify --strict --all-architectures "$installed"
+  test "$(cat "$testdir/plugins/personal.txt")" = keep
+  test -z "$(find "$testdir" -name '.ReefSSH-*' -print)"
+
+  # A read-only directory prevents removal of the old files after commit.
+  # The new app must remain usable and the wizard must receive a warning.
+  chmod 0555 "$installed/Contents/Resources"
+  if "$tool" upgrade "$testdir" "$check" "$new_identity" 2>"$stage/cleanup-warning.log"; then exit 1; fi
+  chmod 0755 "$testdir"/.ReefSSH-*/Contents/Resources
+  grep -q '应用已更新，未能清理旧版目录 .ReefSSH-' "$stage/cleanup-warning.log"
+  committed="$(stat -f '%d:%i' "$installed")"
+  test "$committed" != "$new_identity"
+  "$tool" probe-user "$testdir" "$committed"
+  codesign --verify --strict --all-architectures "$installed"
   "$tool" uninstall "$testdir"
   test ! -e "$testdir/ReefSSH.app"
 

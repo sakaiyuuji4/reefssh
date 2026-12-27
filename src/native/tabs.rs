@@ -17,6 +17,7 @@ pub(super) enum Close {
     Others(u64),
     All,
     Quit,
+    Install,
 }
 
 impl Close {
@@ -24,7 +25,7 @@ impl Close {
         match self {
             Self::Tab(target) | Self::Disconnect(target) => id == target,
             Self::Others(keep) => id != keep,
-            Self::All | Self::Quit => true,
+            Self::All | Self::Quit | Self::Install => true,
         }
     }
 }

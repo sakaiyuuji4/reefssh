@@ -52,7 +52,7 @@ namespace ReefSetup
             return true;
         }
 
-        private static SafeFileHandle Pin(string directory)
+        internal static SafeFileHandle Pin(string directory)
         {
             const uint BackupSemantics = 0x02000000, OpenReparsePoint = 0x00200000;
             SafeFileHandle handle = CreateFile(directory, 0, FileShare.ReadWrite, IntPtr.Zero,
@@ -285,7 +285,8 @@ namespace ReefSetup
 #if SELFTEST
         internal static void SelfTest(string temporaryRoot)
         {
-            string root = IOPath.Combine(temporaryRoot, "data-test-" + Guid.NewGuid().ToString("N"));
+            // The caller already provides a unique empty scratch directory.
+            string root = IOPath.Combine(temporaryRoot, "data-test");
             using (LockAt(root)) { }
             if (Directory.Exists(root)) throw new Exception("Missing data directory was created.");
             string profile = IOPath.Combine(root, "WebView", "EBWebView");

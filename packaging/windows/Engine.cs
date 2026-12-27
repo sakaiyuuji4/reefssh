@@ -14,7 +14,7 @@ using System.Windows.Forms;
 
 namespace ReefSetup
 {
-    internal static class Engine
+    internal static partial class Engine
     {
         private const string Marker = "ReefSSH.install";
         private const string App = "ReefSSH.exe";
@@ -133,14 +133,21 @@ namespace ReefSetup
                 (Admin && id.Equals(WindowsIdentity.GetCurrent().User));
         }
 #if !UNINSTALLER
-        internal static void Install(string path, bool all) {
+        internal static void Install(string path, bool all, bool upgrade) {
             path = Validate(path, all);
-            if (all && !Admin) { Elevate("--install-machine", path); return; }
+            if (all && !Admin) {
+                if (upgrade) Registration.InstalledVersion(path, true);
+                Elevate(upgrade ? "--upgrade-machine" : "--install-machine", path);
+                return;
+            }
             using (var mutex = Acquire(all)) {
+                if (upgrade) {
+                    Upgrade(path, all);
+                    return;
+                }
                 if (Registration.Location(all) != null)
-                    throw new IOException("该范围内已有 ReefSSH，请先卸载旧版，可选择保留应用数据。");
-                if (Directory.Exists(path) && Directory.GetFileSystemEntries(path).Length != 0)
-                    throw new IOException("目标目录非空。请先卸载旧版，将保留的 plugins 等文件移出安装目录，重装后再移回。\n" + path);
+                    throw new IOException("安装记录已变化，请重新打开向导确认升级位置。");
+                RequireEmpty(path);
                 string parent = Path.GetDirectoryName(path);
                 if (all) MachineParent(path, true);
                 string stage = Path.Combine(parent, ".ReefSSH-" + Guid.NewGuid().ToString("N"));
@@ -301,8 +308,12 @@ namespace ReefSetup
                 }
                 if (args[0] != "--remove-ui") throw new IOException("管理员授权失败。");
 #else
-                if (args.Length == 2 && args[0] == "--install-machine" && Admin) {
-                    Install(args[1], true);
+                if (args.Length == 2 && Admin && (args[0] == "--install-machine" || args[0] == "--upgrade-machine")) {
+                    Install(args[1], true, args[0] == "--upgrade-machine");
+                    return 0;
+                }
+                if (args.Length == 2 && args[0] == "--upgrade" && (args[1] == "current" || args[1] == "all")) {
+                    Application.Run(new Wizard(args[1] == "all"));
                     return 0;
                 }
                 if (args.Length != 0) throw new IOException("请从安装向导中选择安装位置。");

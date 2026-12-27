@@ -1516,6 +1516,143 @@ impl App {
                 .into(),
         )
     }
+    fn software_update(&self) -> El<'_> {
+        use updates::{Msg as Update, Package, Stage, Updates};
+        let probing = matches!(self.checking, Some((Close::Install, ..)));
+        let checking = matches!(self.updates, Updates::Checking);
+        let check = button(
+            text(if checking {
+                tr("正在检查…", "Checking…")
+            } else {
+                tr("检查更新", "Check for updates")
+            })
+            .size(13),
+        )
+        .on_press_maybe((!self.updates.busy() && !probing).then_some(Msg::Update(Update::Check)))
+        .padding([6, 9])
+        .style(secondary_style);
+        let mut heading = row![
+            text(concat!("ReefSSH v", env!("CARGO_PKG_VERSION")))
+                .font(bold())
+                .color(INK)
+                .size(13),
+        ]
+        .spacing(9)
+        .align_y(Alignment::Center);
+        if matches!(self.updates, Updates::Current) {
+            heading = heading.push(text(tr("已是最新版本", "Up to date")).size(13).color(DIM));
+        }
+        let mut body = column![heading.push(space::horizontal()).push(check)].spacing(8);
+        match &self.updates {
+            Updates::CheckFailed(reason) => {
+                body = body.push(text(reason).size(13).color(ERROR));
+            }
+            Updates::Offer(release, stage) => {
+                let mut line = row![
+                    text(format!("v{}", release.version))
+                        .font(bold())
+                        .color(BLUE)
+                        .size(14)
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                let mut warning = None;
+                if let Some(package) = self.updates.package() {
+                    let size = updates::package_size(release, package);
+                    let kind = if package == Package::Delta {
+                        tr("增量包", "Delta")
+                    } else {
+                        tr("完整包", "Full installer")
+                    };
+                    let action = match stage {
+                        Stage::Failed(Package::Delta, _) => {
+                            tr("下载完整包", "Download full installer")
+                        }
+                        Stage::Failed(Package::Full, _) => tr("重新下载", "Retry download"),
+                        _ => tr("下载更新", "Download update"),
+                    };
+                    line = line
+                        .push(text(format!("{kind} · {size}")).size(13).color(DIM))
+                        .push(space::horizontal())
+                        .push(
+                            flat(action, Msg::Update(Update::Download(package)))
+                                .style(primary_style),
+                        );
+                    if let Stage::Failed(package, reason) = stage {
+                        warning = Some(if *package == Package::Delta {
+                            crate::trf!("增量更新失败。{reason}", "Delta update failed. {reason}")
+                        } else {
+                            reason.clone()
+                        });
+                    }
+                } else {
+                    let status = match stage {
+                        Stage::Preparing(_) => tr("正在下载并校验…", "Downloading and verifying…"),
+                        Stage::Ready {
+                            request: Some(_), ..
+                        } => tr("正在保存…", "Saving…"),
+                        Stage::Ready { .. } if probing => tr("正在检查会话…", "Checking sessions…"),
+                        Stage::Ready { error, .. } => {
+                            warning = error.clone();
+                            tr("已校验", "Verified")
+                        }
+                        Stage::Launched if cfg!(target_os = "macos") => {
+                            tr("正在打开安装映像…", "Opening disk image…")
+                        }
+                        Stage::Launched => tr("安装器已启动", "Installer started"),
+                        _ => "",
+                    };
+                    line = line.push(text(status).size(13).color(DIM));
+                    if matches!(stage, Stage::Ready { request: None, .. }) && !probing {
+                        line = line.push(space::horizontal()).push(
+                            flat(updates::install_label(), Msg::Update(Update::Install))
+                                .style(primary_style),
+                        );
+                    }
+                }
+                body = body.push(line);
+                if self.portable {
+                    body = body.push(
+                        text(tr(
+                            "安装器会安装到独立目录，便携版不变。",
+                            "Setup installs to a separate folder and leaves this portable copy unchanged.",
+                        ))
+                        .size(12)
+                        .color(DIM),
+                    );
+                }
+                if let Some(reason) = warning {
+                    body = body.push(text(reason).size(13).color(ERROR));
+                }
+                if !release.notes.trim().is_empty() {
+                    body = body.push(
+                        container(
+                            scrollable(
+                                column![
+                                    text(tr("更新日志", "Release notes"))
+                                        .font(bold())
+                                        .size(12)
+                                        .color(INK),
+                                    text(release.notes.trim()).size(12).color(DIM),
+                                ]
+                                .spacing(4)
+                                .padding(Padding::new(0.).right(14)),
+                            )
+                            .height(Length::Shrink)
+                            .style(rails),
+                        )
+                        .max_height(108)
+                        .width(Fill)
+                        .padding(8)
+                        .style(|_| bg(BAR).border(edge(LINE, 4.))),
+                    );
+                }
+            }
+            _ => {}
+        }
+        body.into()
+    }
+
     fn dialog<'a>(&'a self, p: &'a Prompt) -> El<'a> {
         let l = &self.login;
         let secret = |label: &'static str| {
@@ -1766,6 +1903,8 @@ impl App {
                             check(tr("光标闪烁", "Blink cursor"), f.blink, Toggle::Blink)
                         ]
                         .spacing(24),
+                        rule(LINE),
+                        self.software_update(),
                         text(if cfg!(target_os = "macos") {
                             tr(
                                 "⌘ C / V 复制粘贴     ⌘ F 查找     F11 专注",
@@ -1916,16 +2055,19 @@ impl App {
                     Close::Others(_) => tr("关闭其他标签", "Close other tabs"),
                     Close::All => tr("关闭全部标签", "Close all tabs"),
                     Close::Quit => tr("退出", "Quit"),
+                    Close::Install => updates::install_label(),
                 };
-                (
-                    tr("确认操作", "Confirm"),
-                    action,
-                    text(crate::trf!(
-                        "{reason}，是否{action}？",
-                        "{reason}. {action} anyway?"
-                    ))
-                    .into(),
-                )
+                let question = if matches!(target, Close::Install) {
+                    let mut notice = updates::install_notice(!self.sessions.is_empty());
+                    if !reason.is_empty() {
+                        notice.push_str("\n\n");
+                        notice.push_str(reason);
+                    }
+                    notice
+                } else {
+                    crate::trf!("{reason}，是否{action}？", "{reason}. {action} anyway?")
+                };
+                (tr("确认操作", "Confirm"), action, text(question).into())
             }
             Prompt::Flush(e) => (
                 tr("无法确认保存结果", "Save status unknown"),
