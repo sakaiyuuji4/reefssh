@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod components;
 mod connection;
@@ -74,11 +74,17 @@ fn document() -> String {
 }
 
 fn run() -> Result<()> {
+    // macOS app bundles can be read-only and may be moved between launches.
+    #[cfg(target_os = "macos")]
+    let dir = dirs::data_local_dir()
+        .context("找不到本地应用支持目录")?
+        .join("ReefSSH");
+    #[cfg(not(target_os = "macos"))]
     let dir = std::env::current_exe()?
         .parent()
         .context("程序路径无效")?
         .join("HarborData");
-    std::fs::create_dir_all(&dir).context("请将软件放在可写的文件夹")?;
+    std::fs::create_dir_all(&dir).context("无法创建 ReefSSH 数据目录，请检查写入权限")?;
     let store = Arc::new(Mutex::new(store::Store::load(
         dir.join("connections.json"),
     )?));

@@ -1,0 +1,86 @@
+name: Package ReefSSH
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: ${{ github.workspace }}/.build/target
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare Rust and the loopback SSH fixture
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+          if ($LASTEXITCODE) { throw 'Rust toolchain installation failed' }
+          "RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu" >> $env:GITHUB_ENV
+          "RUSTFLAGS=-C link-self-contained=yes" >> $env:GITHUB_ENV
+          foreach ($bin in @('C:\mingw64\bin','C:\msys64\mingw64\bin')) {
+            if (Test-Path -LiteralPath "$bin\windres.exe") { $bin >> $env:GITHUB_PATH; break }
+          }
+          npm install --prefix .build --no-audit --no-fund --ignore-scripts --no-save ssh2@1.17.0
+      - name: Build, test and package the portable client
+        shell: pwsh
+        run: |
+          .\build-windows.ps1
+          $env:PATH = "$PWD\dist;$env:PATH"
+          cargo test --release --locked -- --include-ignored
+          if ($LASTEXITCODE) { throw 'Tests failed' }
+          $files = 'ReefSSH.exe','WebView2Loader.dll','LICENSE','THIRD-PARTY-NOTICES.txt'
+          Push-Location dist
+          foreach ($name in $files) {
+            if (!(Test-Path -LiteralPath $name -PathType Leaf)) { throw "Missing $name" }
+          }
+          Compress-Archive -LiteralPath $files -DestinationPath ReefSSH-Windows-x64.zip
+          Pop-Location
+      - name: Upload Windows ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/ReefSSH-Windows-x64.zip
+          archive: false
+          if-no-files-found: error
+
+  macos:
+    name: macOS Universal (Apple Silicon + Intel)
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare both Apple targets and the loopback SSH fixture
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          npm install --prefix .build --no-audit --no-fund --ignore-scripts --no-save ssh2@1.17.0
+      - name: Test on Apple Silicon
+        run: cargo test --release --locked --target aarch64-apple-darwin -- --include-ignored
+      - name: Build, sign and verify universal app
+        run: bash ./build-macos.sh
+      - name: Upload macOS ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/ReefSSH-macOS-universal.zip
+          archive: false
+          if-no-files-found: error

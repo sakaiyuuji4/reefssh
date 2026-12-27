@@ -4,3 +4,5 @@
 *.rgba binary
 *.ps1 text eol=crlf
 *.rc text eol=crlf
+*.sh text eol=lf
+*.yml text eol=lf
