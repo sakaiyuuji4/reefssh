@@ -57,7 +57,8 @@ function grid(el, cols, sort, items, min, values, { reset = false, kind, session
             if (kind === 'file' && k === 4) style = 'mono';
             if (kind === 'net' && k === 1) style = 'down';
             if (kind === 'net' && k === 2) style = 'up';
-            return `<span class="${style}" title="${esc(text)}">${prefix}<span>${esc(text)}</span></span>`;
+            const filename = kind === 'file' && k === 0 ? ' class="fileName"' : '';
+            return `<span class="${style}" title="${esc(text)}">${prefix}<span${filename}>${esc(text)}</span></span>`;
           })
           .join('');
         return `<div class="grid${chosen ? ' chosen' : ''}${current ? ' current' : ''}" data-index="${j + index}">${cells}</div>`;
@@ -125,13 +126,14 @@ function touchTree(s, path) {
   return true;
 }
 function forgetTree(s, path) {
+  s.treePartial?.delete(path);
   if (!s.tree.has(path)) return;
   s.treeNames -= s.tree.get(path).length;
   s.treeUnits -= s.treeCosts.get(path) || 0;
   s.treeCosts.delete(path);
   s.tree.delete(path);
 }
-function cacheTree(s, path, names) {
+function cacheTree(s, path, names, complete = true) {
   s.treeCosts ??= new Map();
   s.treeNames ??= 0;
   s.treeUnits ??= 0;
@@ -144,6 +146,8 @@ function cacheTree(s, path, names) {
     units += name.length;
   }
   s.tree.set(path, kept);
+  // Pending parent lookups and first pages are not confirmed empty folders.
+  if (!complete || kept.length < names.length) (s.treePartial ??= new Set()).add(path);
   s.treeNames += kept.length;
   s.treeUnits += units;
   s.treeCosts.set(path, units);
@@ -193,14 +197,14 @@ function gotFiles(s, m) {
     }
   }
   s.pendingPos = null;
-  cacheTree(s, m.path, s.entries.filter((e) => e.dir).map((e) => e.name));
+  cacheTree(s, m.path, s.entries.filter((e) => e.dir).map((e) => e.name), done && !m.partial);
   let cur = m.path;
   for (let depth = 0; depth < 36; depth++) {
     s.expanded.add(cur);
     if (cur === '/') break;
     cur = parentPath(cur);
     if (!touchTree(s, cur) && depth < 8 && !options.lowLoad) {
-      cacheTree(s, cur, []);
+      cacheTree(s, cur, [], false);
       send(s, { op: 'tree', path: cur });
     } else if (!s.tree.has(cur)) break;
   }
@@ -214,15 +218,25 @@ function renderTree(s) {
   const html = [];
   s.nodes = [];
   function item(path, name, level) {
-    const open = s.expanded.has(path),
-      idx = s.nodes.push(path) - 1;
+    const idx = s.nodes.push(path) - 1;
+    const cached = s.tree.get(path);
+    const expandable = !!cached?.length;
+    const unloaded = !cached || (!expandable && s.treePartial?.has(path));
+    const base = path === '/' ? '/' : path + '/';
+    const ancestor = s.path.startsWith(base) && s.path !== path;
+    // Keep the route to the active path visible even when an ancestor was
+    // evicted, denied by SFTP or truncated. It isn't proof of a loaded tree.
+    const open = expandable ? s.expanded.has(path) : ancestor;
+    const classes = [path === s.path && 'active', unloaded && 'unloaded'].filter(Boolean).join(' ');
+    const arrow = expandable
+      ? icon(open ? 'ChevronDown' : 'ChevronRight')
+      : '<span class="treeSpacer" aria-hidden="true"></span>';
     html.push(
-      `<button data-node="${idx}" title="${esc(path)}" class="${path === s.path ? 'active' : ''}" style="padding-left:${7 + level * 14}px">${icon(open ? 'ChevronDown' : 'ChevronRight')}${path === '/' ? icon('HardDrive') : folderIcon(open)}<label>${esc(name)}</label></button>`,
+      `<button data-node="${idx}" title="${esc(path)}" class="${classes}"${expandable ? ` aria-expanded="${open}"` : ''} style="padding-left:${7 + level * 14}px">${arrow}${path === '/' ? icon('HardDrive') : folderIcon(open)}<label>${esc(name)}</label></button>`,
     );
     if (!open || level > 36 || html.length > 1600) return;
-    const names = new Set(s.tree.get(path) || []);
-    const base = path === '/' ? '/' : path + '/';
-    if (s.path.startsWith(base) && s.path !== path) names.add(s.path.slice(base.length).split('/')[0]);
+    const names = new Set(cached);
+    if (ancestor) names.add(s.path.slice(base.length).split('/')[0]);
     for (const n of [...names].sort(byName.compare)) {
       if (html.length > 1600) break;
       item(joinPath(path, n), n, level + 1);
@@ -363,6 +377,134 @@ function uploadFiles(folders, s = active, path = s.path) {
   if (path && s === active && s.path === path && s.phase === 'ready')
     send(s, { op: 'upload', path, folders });
 }
+
+function renameFileInline(s, item) {
+  if (!item || !filesVisible(s) || s.phase !== 'ready' || modal.open) return;
+  if (s.fileSelection.size !== 1 || s.selected !== item.name) return;
+  const list = $('listing');
+  const index = s.visible.indexOf(item);
+  if (index < 0 || list.querySelector('.inlineRename')) return;
+  // F2 also works when a selected row was scrolled out of the virtual grid.
+  const findLabel = () => list.querySelector(`[data-index="${index}"] .fileName`);
+  if (!findLabel()) {
+    list.scrollTop = index * parseInt(getComputedStyle(list).getPropertyValue('--row'));
+    list.onscroll?.();
+  }
+  const label = findLabel();
+  if (!label || /[\r\n]/.test(item.name)) return fileDialog(s, 'rename', joinPath(s.path, item.name), item);
+  const dir = s.path;
+  const input = document.createElement('input');
+  input.className = 'inlineRename';
+  input.setAttribute('aria-label', '重命名');
+  input.spellcheck = false;
+  input.autocomplete = 'off';
+  input.value = item.name;
+  label.replaceWith(input);
+  const finish = (save, focus) => {
+    if (!input.isConnected) return;
+    input.onblur = null;
+    input.replaceWith(label);
+    if (focus) list.focus({ preventScroll: true });
+    if (save && input.value !== item.name && filesVisible(s) && s.path === dir &&
+        s.phase === 'ready' && s.visible[index] === item) {
+      submitRename(s, joinPath(dir, item.name), input.value);
+    }
+  };
+  input.onkeydown = (e) => {
+    if (e.isComposing || !['Enter', 'Escape'].includes(e.key)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    finish(e.key === 'Enter', true);
+  };
+  input.onblur = () => finish(true, false);
+  input.focus();
+  const dot = item.name.lastIndexOf('.');
+  input.setSelectionRange(0, !item.dir && dot > 0 ? dot : item.name.length);
+}
+
+function fileContextMenu(e, s, item, treePath = '') {
+  e.preventDefault();
+  const base = s.path;
+  const path = treePath || (item ? joinPath(base, item.name) : base);
+  if (!path || s.phase !== 'ready') return;
+  const selected = !!item && !treePath;
+  const count = selected ? s.fileSelection.size : 0;
+  const single = item && count <= 1;
+  const folder = single && item.dir ? path : base;
+  const run = (fn) => () => {
+    if (filesVisible(s) && s.path === base && s.phase === 'ready' &&
+        (!selected || (s.fileSelection.size === count && s.fileSelection.has(item.name)))) fn();
+  };
+  const actions = [];
+  if (single) {
+    actions.push([item.dir ? '打开文件夹' : '打开编辑器', item.dir ? 'FolderOpen' : 'Pencil',
+      run(() => treePath ? navigate(path) : fileAction('open'))]);
+  }
+  actions.push(
+    ['刷新', 'RefreshCw', run(() => {
+      if (!treePath || treePath === base) return navigate(base);
+      s.expanded.add(treePath);
+      send(s, { op: 'tree', path: treePath });
+    })],
+    ['复制路径', 'Copy', run(() => selected ? fileAction('copy') : copy(path))],
+  );
+  if (selected) {
+    actions.push([count > 1 ? `下载 ${count} 项到本机` : '下载到本机', 'Download', run(() => fileAction('download'))]);
+  }
+  if (single && path !== '/') {
+    actions.push(
+      ['重命名', 'SquarePen', run(() => treePath ? fileDialog(s, 'rename', path, item) : renameFileInline(s, item))],
+      ['文件权限', 'ShieldCheck', run(() => fileDialog(s, 'chmod', path, item))],
+    );
+  }
+  actions.push(['新建', 'Plus']);
+  menu({ x: e.clientX, y: e.clientY }, actions);
+  const box = $('popover');
+  const branch = box.lastElementChild;
+  branch.setAttribute('aria-haspopup', 'true');
+  branch.setAttribute('aria-expanded', 'false');
+  branch.insertAdjacentHTML('beforeend', icon('ChevronRight'));
+  const sub = document.createElement('div');
+  sub.className = 'fileSubmenu';
+  sub.hidden = true;
+  sub.innerHTML = `<button data-create="mkdir">${icon('FolderPlus')}新建文件夹</button>
+    <button data-create="createFile">${icon('FileText')}新建文件</button>`;
+  const toggle = (open) => {
+    sub.hidden = !open;
+    branch.setAttribute('aria-expanded', String(open));
+    if (!open) return;
+    const rect = box.getBoundingClientRect();
+    const x = rect.right + sub.offsetWidth < innerWidth ? rect.right - 2 : rect.left - sub.offsetWidth + 2;
+    sub.style.left = Math.max(4, x) + 'px';
+    sub.style.top = Math.max(4, Math.min(branch.getBoundingClientRect().top - 4, innerHeight - sub.offsetHeight - 4)) + 'px';
+  };
+  for (const button of box.children) {
+    button.onmouseenter = button.onfocus = () => toggle(button === branch);
+  }
+  box.append(sub);
+  branch.onclick = (event) => {
+    event.stopPropagation();
+    toggle(true);
+    sub.firstElementChild.focus();
+  };
+  branch.onkeydown = (event) => {
+    if (event.key === 'ArrowRight') branch.click();
+  };
+  sub.onkeydown = (event) => {
+    if (event.key === 'ArrowLeft') {
+      branch.focus();
+      toggle(false);
+    }
+  };
+  sub.onclick = (event) => {
+    event.stopPropagation();
+    const action = event.target.closest('[data-create]');
+    if (!action) return;
+    box.hidden = true;
+    run(() => fileDialog(s, action.dataset.create, folder))();
+  };
+}
+
 function initExplorer() {
   $('back').onclick = () => navigate(active.trail[active.pos - 1], active.pos - 1);
   $('forward').onclick = () => navigate(active.trail[active.pos + 1], active.pos + 1);
@@ -392,36 +534,35 @@ function initExplorer() {
       paths.map((p) => [p, 'Folder', () => navigate(p)]),
     );
   };
-  $('mkdir').onclick = () => {
-    dialog(
-      '新建文件夹',
-      'FolderPlus',
-      '<label>文件夹名称<input class="entry" id="folderName" required autofocus autocomplete="off"></label>',
-      '创建',
-      () => {
-        const name = $('folderName').value;
-        if (!name.trim() || name === '.' || name === '..' || /[\/\x00-\x1f]/.test(name))
-          return error('请输入有效的文件夹名称');
-        closeDialog();
-        send(active, { op: 'mkdir', path: joinPath(active.path, name) });
-      },
-    );
+  $('mkdir').onclick = () => fileDialog(active, 'mkdir', active.path);
+  $('tree').oncontextmenu = (e) => {
+    if (!active) return;
+    const node = e.target.closest('[data-node]');
+    const path = node && active.nodes[node.dataset.node];
+    const item = path ? { dir: true, name: path.split('/').at(-1) || '/' } : null;
+    fileContextMenu(e, active, item, path);
   };
   $('tree').onclick = (e) => {
     const btn = e.target.closest('[data-node]');
-    if (!btn) return;
+    if (!btn || !active || e.detail > 1) return;
     const p = active.nodes[btn.dataset.node];
-    if (e.target.closest('svg.ico:first-child')) {
+    if (!p) return;
+    if (btn.hasAttribute('aria-expanded') && e.target.closest('svg.ico:first-child')) {
+      touchTree(active, p);
       if (active.expanded.has(p)) active.expanded.delete(p);
-      else {
+      else active.expanded.add(p);
+      return renderTree(active);
+    }
+    if (active.fileBatch?.path === p) return;
+    if (active.path === p && !active.treePartial?.has(p) && touchTree(active, p)) {
+      if (!active.expanded.has(p) && active.tree.get(p).length) {
         active.expanded.add(p);
-        if (!touchTree(active, p)) {
-          cacheTree(active, p, []);
-          send(active, { op: 'tree', path: p });
-        }
+        renderTree(active);
       }
-      renderTree(active);
-    } else navigate(p);
+      return;
+    }
+    // A single list reply populates the files pane and the tree together.
+    navigate(p);
   };
   $('crumbs').onclick = (e) => {
     const b = e.target.closest('[data-crumb]');
@@ -440,8 +581,16 @@ function initExplorer() {
     if (e.key === 'Escape') e.target.blur();
   };
   const list = $('listing');
-  const entry = (e) => active.visible[e.target.closest('[data-index]')?.dataset.index];
+  const entry = (e) => active?.visible?.[e.target.closest('[data-index]')?.dataset.index];
+  let renameTimer;
+  const cancelRename = () => clearTimeout(renameTimer);
+  list.closest('.explorer').addEventListener('filedragstart', cancelRename);
+  list.addEventListener('pointerdown', cancelRename);
+  list.addEventListener('blur', cancelRename);
+  list.addEventListener('scroll', cancelRename);
   list.onclick = (e) => {
+    cancelRename();
+    if (!active || e.target.closest('.inlineRename')) return;
     const sort = e.target.closest('[data-sort]');
     if (sort) {
       changeSort(active.fileSort, sort.dataset.sort);
@@ -449,10 +598,25 @@ function initExplorer() {
       return;
     }
     list.focus({ preventScroll: true });
-    selectFile(active, entry(e)?.name, e);
+    const s = active;
+    const item = entry(e);
+    const plain = !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey;
+    const now = performance.now();
+    // A slow second click on the name edits it. Never intercept the first
+    // click of a double-click on a previously selected row.
+    if (plain && item && e.detail === 1 && e.target.closest('.fileName') &&
+        s.selected === item.name && s.fileSelection.size === 1 &&
+        now - (s.fileClickAt ?? -Infinity) >= 500) {
+      renameTimer = setTimeout(() => {
+        if (document.activeElement === list && $('popover').hidden) renameFileInline(s, item);
+      }, 500);
+    }
+    s.fileClickAt = now;
+    selectFile(s, item?.name, e);
   };
   list.ondblclick = (e) => {
-    if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+    cancelRename();
+    if (e.shiftKey || e.ctrlKey || e.metaKey || e.target.closest('.inlineRename')) return;
     const item = entry(e);
     if (item) {
       selectFile(active, item.name);
@@ -460,35 +624,24 @@ function initExplorer() {
     }
   };
   list.oncontextmenu = (e) => {
-    e.preventDefault();
+    cancelRename();
+    if (!active || e.target.closest('.inlineRename')) return;
     const item = entry(e);
-    if (!item) return;
     list.focus({ preventScroll: true });
     const s = active;
-    if (!s.fileSelection.has(item.name)) selectFile(s, item.name);
-    const count = s.fileSelection.size;
-    const path = s.path;
-    const action = (op) => () => {
-      if (s === active && s.path === path && s.fileSelection.has(item.name)) fileAction(op);
-    };
-    const actions = [];
-    if (count === 1)
-      actions.push([
-        item.dir ? '打开文件夹' : '打开编辑器',
-        item.dir ? 'FolderOpen' : 'Pencil',
-        action('open'),
-      ]);
-    actions.push(
-      ['复制路径', 'Copy', action('copy')],
-      [count > 1 ? `下载 ${count} 项到本机` : '下载到本机', 'Download', action('download')],
-    );
-    menu({ x: e.clientX, y: e.clientY }, actions);
+    if (!item || !s.fileSelection.has(item.name)) selectFile(s, item?.name);
+    fileContextMenu(e, s, item);
   };
   list.onkeydown = (e) => {
     if (e.isComposing || e.target !== list) return;
+    cancelRename();
     $('popover').hidden = true;
     const s = active;
     const key = e.key.toLowerCase();
+    if (key === 'f2' && s.fileSelection.size === 1) {
+      e.preventDefault();
+      return renameFileInline(s, s.visible.find((f) => f.name === s.selected));
+    }
     if ((e.ctrlKey || e.metaKey) && (key === 'a' || key === 'c')) {
       e.preventDefault();
       if (key === 'c') return fileAction('copy');

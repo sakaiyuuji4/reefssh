@@ -21,7 +21,10 @@ function bytes(n, compact = false) {
 function bridge(op, data = {}) {
   window.ipc.postMessage(JSON.stringify({ op, ...data }));
 }
-const panelRequests = new Set(['list', 'tree', 'open', 'mkdir', 'upload', 'download', 'component', 'processView']);
+const panelRequests = new Set([
+  'list', 'tree', 'open', 'mkdir', 'move', 'rename', 'createFile', 'permissions', 'chmod',
+  'upload', 'download', 'component', 'processView',
+]);
 function send(s, message) {
   if (options.lowLoad && panelRequests.has(message.op)) return;
   if (message.op === 'input') activityInput(s, message.data);
@@ -889,6 +892,9 @@ function receive(m) {
       break;
     case 'closed':
       s.phase = 'closed';
+      if (s.moving) moveResult(s, { text: '连接已断开，移动结果未确认。请重新连接后检查两处目录。' });
+      if (s.fileChange) fileChangeResult(s, { text: '连接已断开，请重新连接后核对结果。' });
+      receivePermissions(s, m);
       s.needSecret = false;
       if (modal.dataset.credential === String(s.id)) closeDialog();
       s.fileBatch = null;
@@ -924,7 +930,30 @@ function receive(m) {
     case 'saved':
       editResult(s, m);
       break;
+    case 'moved':
+      moveResult(s, m);
+      break;
+    case 'permissions':
+    case 'chmod':
+      receivePermissions(s, m);
+      break;
+    case 'created':
+    case 'renamed':
+      fileChangeResult(s, m);
+      break;
     case 'fileError':
+      if (m.op === 'permissions' || m.op === 'chmod') {
+        receivePermissions(s, m);
+        break;
+      }
+      if (s.fileChange && s.fileChange.op === m.op) {
+        fileChangeResult(s, m);
+        break;
+      }
+      if (m.op === 'move') {
+        moveResult(s, m);
+        break;
+      }
       if (m.op === 'tree') {
         forgetTree(s, m.path);
         s.expanded.delete(m.path);
@@ -1047,6 +1076,7 @@ function wire() {
   initTransfers();
   document.querySelectorAll('[data-i]').forEach((e) => (e.innerHTML = icon(e.dataset.i)));
   initExplorer();
+  initFileMoves();
   initMonitor();
   $('quickNew').onclick = () => login();
   $('quickRows').onclick = (e) => {

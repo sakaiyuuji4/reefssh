@@ -87,6 +87,7 @@ function requestDisconnect(target) {
       }
     }
     const reasons = [];
+    if (ready.some((s) => s.moving)) reasons.push('正在移动文件');
     if (ready.some((s) => running(s) || s.activity.submitted)) reasons.push('有前台程序正在运行');
     if (directions.size) {
       const verb = directions.size > 1 ? '上传和下载' : directions.has('upload') ? '上传' : '下载';
@@ -97,7 +98,7 @@ function requestDisconnect(target) {
     confirmBox(target ? '关闭会话' : '退出 ReefSSH', `${reasons.join('，同时')}，是否${action}？`, action, close);
   };
   const ready = live();
-  if (ready.some((s) => transferring(s) || running(s))) return finish();
+  if (ready.some((s) => transferring(s) || running(s) || s.moving)) return finish();
   const uncertain = ready.filter((s) => s.activity.submitted);
   if (!uncertain.length) return finish();
   checkingClose = true;

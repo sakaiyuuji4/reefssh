@@ -309,10 +309,14 @@ impl Connection {
                 .transfers
                 .try_send(cmd)
                 .map_err(|_| anyhow::anyhow!("传输管理器未连接或队列已满"))?,
-            "list" | "tree" | "open" | "mkdir" if self.settings.borrow().low_load => {
+            "list" | "tree" | "open" | "mkdir" | "move" | "rename" | "createFile"
+            | "permissions" | "chmod"
+                if self.settings.borrow().low_load =>
+            {
                 bail!("请先退出低负载模式再浏览文件")
             }
-            "list" | "tree" | "open" | "save" | "mkdir" => self
+            "list" | "tree" | "open" | "save" | "mkdir" | "move" | "rename" | "createFile"
+            | "permissions" | "chmod" => self
                 .file
                 .try_send(cmd)
                 .map_err(|_| anyhow::anyhow!("SFTP 不可用或队列已满"))?,

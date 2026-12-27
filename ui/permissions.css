@@ -1,0 +1,84 @@
+dialog.permissions {
+  width: min(420px, 95vw);
+}
+.permissions .content {
+  gap: 8px;
+}
+.permissionPath {
+  font: 13px/1.55 var(--mono);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+  max-height: 65px;
+  overflow: auto;
+}
+#permissionOwner {
+  user-select: text;
+}
+#permissionValues {
+  margin: 5px 0 0;
+  border: 0;
+  padding: 0;
+  min-width: 0;
+}
+#permissionGrid {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-spacing: 0;
+  border-radius: 6px;
+  overflow: hidden;
+  table-layout: fixed;
+}
+#permissionGrid th {
+  padding: 7px 0;
+  font-weight: 500;
+}
+#permissionGrid thead {
+  background: var(--soft);
+  color: #526781;
+}
+#permissionGrid th:first-child {
+  text-align: left;
+  padding-left: 13px;
+}
+#permissionGrid tbody :is(th, td) {
+  border-top: 1px solid var(--faint);
+}
+#permissionGrid td {
+  padding: 0;
+}
+#permissionGrid label {
+  place-items: center;
+  height: 36px;
+  cursor: pointer;
+}
+#permissionGrid input {
+  margin: 0;
+  width: 15px;
+  height: 15px;
+  cursor: inherit;
+}
+.permissionModeRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 14px 0 9px;
+}
+.permissions .permissionModeRow label {
+  flex: none;
+}
+#permissionMode {
+  width: 80px;
+  text-align: center;
+  letter-spacing: 1px;
+}
+#permissionMode[aria-invalid='true'] {
+  border-color: #c2342e;
+}
+#permissionBits {
+  margin-left: auto;
+  color: var(--blue);
+  letter-spacing: 1px;
+  user-select: text;
+}

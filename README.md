@@ -57,6 +57,9 @@ Double-click folders to browse. Press Alt+D to enter a path. Double-click a UTF-
 
 | Action | How it works |
 | --- | --- |
+| Browse | Dimmed folders have not been read. Click a folder to load it. Only folders with known subfolders have an arrow. |
+| Move | Drag between the tree and list, or within either pane. Check the destination and confirm. A conflict stops the batch without undoing earlier moves. Cross-filesystem moves may be refused. |
+| Manage | Right-click to create files or folders, copy paths, refresh, rename or edit permissions. In the list, press F2 or click a selected name again after a pause. Permission changes apply only to the selected item and preserve special bits. |
 | Download | Select files and folders together with Ctrl or Command, or select a range with Shift. The default folder is `ReefSSH` under the system Downloads directory. Choose another folder under **设置 → 下载目录**. New items receive numbered names on conflicts. On macOS the destination must support hard links. |
 | Upload | Navigate to the destination, then use **上传** for files or its dropdown for folders. Existing remote files and folders are never silently replaced or merged. |
 | Limit speed | Set a default in KiB/s or change a running batch in the transfer manager using KiB/s or MiB/s. Each download batch has an independent limit. Zero means unlimited. Uploads are unaffected. |

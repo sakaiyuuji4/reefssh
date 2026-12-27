@@ -36,14 +36,31 @@ async function nativeSize() {
   const script = `
     $ErrorActionPreference = 'Stop'
     Add-Type -AssemblyName UIAutomationClient
-    $handle = (Get-Process -Id ${child.pid}).MainWindowHandle
-    if ($handle -eq [IntPtr]::Zero) { throw 'No test window' }
-    $bounds = [System.Windows.Automation.AutomationElement]::FromHandle($handle).Current.BoundingRectangle
-    if ($bounds.Width -le 0 -or $bounds.Height -le 0) { throw 'Invalid test window bounds' }
-    "$($bounds.Width)x$($bounds.Height)"`;
+    $owner = Get-Process -Id ${child.pid}
+    if ($owner.Path -ne $env:REEFSSH_TEST_EXE) { throw 'Unexpected test executable' }
+    # UI Automation can briefly report an empty rectangle during a redraw.
+    # Retry only unavailable measurements, never a valid but changed size.
+    for ($i = 0; $i -lt 40; $i++) {
+      if ($i) { Start-Sleep -Milliseconds 100 }
+      $owner.Refresh()
+      if ($owner.HasExited) { throw 'Test process exited' }
+      $handle = $owner.MainWindowHandle
+      if ($handle -eq [IntPtr]::Zero) { continue }
+      try {
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle).Current
+        if ($window.ProcessId -ne $owner.Id) { throw 'Unexpected window owner' }
+        $bounds = $window.BoundingRectangle
+      } catch [System.Windows.Automation.ElementNotAvailableException] { continue }
+      if ($bounds.Width -gt 0 -and $bounds.Height -gt 0) {
+        "$($bounds.Width)x$($bounds.Height)"
+        return
+      }
+    }
+    throw 'Invalid test window bounds after 40 attempts'`;
   const shell = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const { stdout } = await runFile(shell, ['-NoProfile', '-NonInteractive', '-Command', script], {
     windowsHide: true, encoding: 'utf8', timeout: 12000,
+    env: { ...process.env, REEFSSH_TEST_EXE: join(dir, 'ReefSSH.exe') },
   });
   return stdout.trim();
 }
@@ -254,6 +271,177 @@ async function testBusyTerminal() {
   } finally {
     await frame.dispose();
   }
+}
+const fileRow = (name) =>
+  page.locator('#listing [data-index]').filter({
+    has: page.getByTitle(name, { exact: true }),
+  });
+async function testFileMoves() {
+  const tree = (name) => page.locator(`#tree button[title="/home/dev/${name}"]`);
+  const source = fileRow('app.toml');
+  const scripts = tree('scripts');
+  await source.waitFor();
+  await scripts.waitFor();
+  assert(await scripts.evaluate((el) => el.classList.contains('unloaded')));
+  assert.equal(await scripts.getAttribute('aria-expanded'), null);
+  const labelColor = () => scripts.locator('label').evaluate((el) => getComputedStyle(el).color);
+  const unloadedColor = await labelColor();
+
+  // Observe only move requests, forwarding them through the real IPC bridge.
+  const probe = await page.evaluateHandle(() => {
+    const original = bridge;
+    let count = 0;
+    bridge = (op, data) => {
+      if (op === 'move') count++;
+      return original(op, data);
+    };
+    return { count: () => count, restore: () => { bridge = original; } };
+  });
+  const moves = () => probe.evaluate((p) => p.count());
+  async function dragTo(target, folder) {
+    const before = await moves();
+    await target.evaluate((el) => el.scrollIntoView({ block: 'center', inline: 'nearest' }));
+    await source.scrollIntoViewIfNeeded();
+    const point = (locator) => locator.evaluate((el) => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      const p = { x: x + Math.min(80, width / 2), y: y + height / 2 };
+      if (!el.contains(document.elementFromPoint(p.x, p.y))) throw Error('Drag target is obscured');
+      return p;
+    });
+    const from = await point(source), to = await point(target);
+    await page.mouse.move(from.x, from.y);
+    await page.mouse.down();
+    try {
+      await page.mouse.move(to.x, to.y, { steps: 12 });
+      // Highlighting runs on the next animation frame, after pointermove.
+      await target.and(page.locator('.move-over')).waitFor();
+    } finally {
+      await page.mouse.up();
+    }
+    await page.locator('#dialog[open] #confirm').waitFor();
+    assert.equal(await text('#confirm'), '移动');
+    const prompt = await text('#dialog');
+    assert(prompt.includes('app.toml') && prompt.includes('/home/dev/' + folder));
+    assert.equal(await moves(), before, 'Move sent before confirmation');
+    assert.equal(await page.locator('.move-over').count(), 0);
+  }
+  try {
+    await dragTo(fileRow('scripts'), 'scripts');
+    await click('#cancel');
+    assert.equal(await moves(), 0);
+    assert(await source.isVisible());
+
+    await dragTo(tree('logs'), 'logs');
+    await click('#confirm');
+    await wait(() => $('dialogError')?.textContent.includes('同名'));
+    assert.equal(await moves(), 1);
+    await click('#cancel');
+    assert(await source.isVisible());
+
+    await dragTo(scripts, 'scripts');
+    await click('#confirm');
+    await page.locator('#dialog').waitFor({ state: 'hidden' });
+    await wait(() => active.path === '/home/dev' && !active.entries.some((e) => e.name === 'app.toml'));
+    assert.equal(await moves(), 2);
+    await scripts.locator('label').click();
+    await wait(() => active.path === '/home/dev/scripts');
+    await source.waitFor();
+    // A directory containing only files is loaded but has no disclosure arrow.
+    assert.equal(await scripts.getAttribute('aria-expanded'), null);
+    await click('#home');
+    await wait(() => active.path === '/home/dev');
+    assert(!(await scripts.evaluate((el) => el.classList.contains('unloaded'))));
+    assert.notEqual(await labelColor(), unloadedColor);
+  } finally {
+    await probe.evaluate((p) => p.restore());
+    await probe.dispose();
+  }
+
+  const projects = tree('Projects');
+  await projects.locator('label').click();
+  await wait(() => active.path === '/home/dev/Projects');
+  const arrow = projects.locator('svg.ico:first-child');
+  await tree('Projects/demo').waitFor();
+  await arrow.click();
+  assert.equal(await projects.getAttribute('aria-expanded'), 'false');
+  assert.equal(await tree('Projects/demo').count(), 0);
+  await arrow.click();
+  await tree('Projects/demo').waitFor();
+  assert.equal(await projects.getAttribute('aria-expanded'), 'true');
+  await click('#home');
+  await wait(() => active.path === '/home/dev');
+  console.log('OK directory read state, tree arrows, drag confirmation, cancel, conflict and move');
+}
+async function testFileChanges() {
+  // Only operate inside the disposable folder populated by testFileMoves.
+  const folder = page.locator('#tree button[title="/home/dev/scripts"]');
+  await folder.locator('label').click();
+  await wait(() => active.path === '/home/dev/scripts');
+  const file = fileRow('app.toml');
+  const otherRead = '#permissionGrid input[data-bit="4"]';
+  async function permissions(expected) {
+    await file.click({ button: 'right' });
+    await page.locator('#popover > button').filter({ hasText: '文件权限' }).click();
+    await page.locator('#permissionMode:enabled').waitFor();
+    assert.equal(await page.inputValue('#permissionMode'), expected);
+    assert.equal(await page.locator('#permissionGrid input[type=checkbox]').count(), 9);
+    assert(await page.isDisabled('#confirm'));
+  }
+  await permissions('644');
+  assert(await page.isChecked(otherRead));
+  await fill('#permissionMode', '888');
+  assert(await page.isDisabled('#confirm'));
+  await fill('#permissionMode', '644');
+  await page.uncheck(otherRead);
+  assert.equal(await page.inputValue('#permissionMode'), '640');
+  assert.equal(await text('#permissionBits'), 'rw-r-----');
+  await click('#confirm');
+  await wait(() => active.entries.some((e) => e.name === 'app.toml' && e.mode === '-rw-r-----'));
+  await permissions('640');
+  assert(!(await page.isChecked(otherRead)));
+  await click('#cancel');
+
+  async function create(target, action, field, name) {
+    await target.click({ button: 'right' });
+    await click('#popover > button[aria-haspopup="true"]');
+    await click(`#popover .fileSubmenu [data-create="${action}"]`);
+    await fill(field, name);
+    await click('#confirm');
+    await page.locator('#dialog').waitFor({ state: 'hidden' });
+    await fileRow(name).waitFor();
+  }
+  await create(folder, 'mkdir', '#folderName', '新建 目录');
+  await page.locator('#tree button[title="/home/dev/scripts/新建 目录"]').waitFor();
+  await create(file, 'createFile', '#newName', 'draft.txt');
+  assert(await page.evaluate(() => active.entries.some((e) => e.name === 'draft.txt' && !e.dir && e.size === 0)));
+
+  const inline = page.locator('#listing input.inlineRename');
+  const label = (name) => fileRow(name).locator('.fileName');
+  await label('draft.txt').click();
+  await page.keyboard.press('F2');
+  assert.equal(await inline.inputValue(), 'draft.txt');
+  await inline.fill('cancelled.txt');
+  await inline.press('Escape');
+  assert(await label('draft.txt').isVisible());
+  await page.keyboard.press('F2');
+  await inline.fill('keyboard.txt');
+  await inline.press('Enter');
+  await label('keyboard.txt').waitFor();
+  assert.equal(await fileRow('draft.txt').count(), 0);
+
+  // Separate the clicks by more than the shell's 500 ms double-click guard.
+  await page.press('#listing', 'Escape');
+  await label('keyboard.txt').click();
+  await sleep(650);
+  await label('keyboard.txt').click();
+  assert.equal(await inline.inputValue(), 'keyboard.txt');
+  await inline.fill('慢点 改名.txt');
+  await inline.press('Enter');
+  await label('慢点 改名.txt').waitFor();
+  assert.equal(await fileRow('keyboard.txt').count(), 0);
+  await click('#home');
+  await wait(() => active.path === '/home/dev');
+  console.log('OK read/write permissions, context menu creation, F2, cancel and slow-click rename');
 }
 async function testTransfers() {
   // Stop before any download if this build did not load our disposable directory.
@@ -563,6 +751,8 @@ async function main() {
   await sleep(3600);
   await shot('files');
   await testTransfers();
+  await testFileMoves();
+  await testFileChanges();
   await page.locator('#listing [data-index]').filter({ hasText: '资料' }).first().dblclick();
   await wait(() => active.path === '/home/dev/资料');
   await page.locator('#listing [data-index]').filter({ hasText: '中文 文件.txt' }).first().dblclick();

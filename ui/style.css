@@ -812,6 +812,31 @@ h3 > i svg {
 #popover svg {
   color: #6281a2;
 }
+#popover .fileSubmenu {
+  position: fixed;
+  z-index: 23;
+  min-width: 150px;
+  padding: 4px;
+  background: #fff;
+  border: 1px solid #c3cfdd;
+  border-radius: 7px;
+  box-shadow: 0 7px 26px #10223828;
+}
+#popover button[aria-haspopup] > svg:last-child {
+  margin-left: auto;
+  width: 13px;
+}
+#listing input.inlineRename {
+  min-width: 0;
+  flex: 1;
+  height: calc(var(--row) - 4px);
+  border: 1px solid #187add;
+  border-radius: 3px;
+  background: white;
+  padding: 0 5px;
+  user-select: text;
+  -webkit-user-select: text;
+}
 #split {
   width: auto;
   height: 5px;
@@ -1025,6 +1050,57 @@ nav [data-pane].active {
 #tree .active {
   background: #deedff;
   color: #0c62bd;
+}
+#tree .unloaded label {
+  color: #8996a8;
+}
+#tree .treeSpacer {
+  flex: 0 0 13px;
+}
+.explorer {
+  user-select: none;
+  -webkit-user-select: none;
+}
+#tree button.move-over,
+#listing .grid.move-over,
+#listing.move-over {
+  background: #ddecff;
+  outline: 2px solid #458cef;
+  outline-offset: -2px;
+}
+#tree .move-over label {
+  color: #084caa;
+}
+.move-tag {
+  position: fixed;
+  z-index: 100;
+  pointer-events: none;
+  background: #fff;
+  color: #145db3;
+  max-width: min(275px, 45vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 5px 10px;
+  box-shadow: 0 3px 13px #11325024;
+  border: 1px solid #a4c7f4;
+  border-radius: 5px;
+}
+.move-names {
+  max-height: 25vh;
+  overflow: auto;
+  background: #f5f8fc;
+  border-radius: 5px;
+  padding: 8px 12px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.move-dialog .content {
+  grid-template-columns: minmax(0, 1fr);
+}
+.move-dialog .formError {
+  overflow-wrap: anywhere;
 }
 #tree label {
   cursor: pointer;

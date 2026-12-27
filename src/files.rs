@@ -1,8 +1,8 @@
 //! One SFTP worker per connection. All paths sent over SFTP use POSIX separators.
 use anyhow::{Context, Result, bail, ensure};
 use russh_sftp::{
-    client::{SftpSession, fs::File as RemoteFile},
-    protocol::{FileAttributes, OpenFlags},
+    client::{SftpSession, error::Error as SftpError, fs::File as RemoteFile},
+    protocol::{FileAttributes, OpenFlags, StatusCode},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,7 +34,7 @@ pub(crate) fn child(dir: &str, name: &str) -> Result<String> {
     Ok(format!("{}/{name}", dir.trim_end_matches('/')))
 }
 
-fn parent(path: &str) -> &str {
+pub(crate) fn parent(path: &str) -> &str {
     path.trim_end_matches('/')
         .rsplit_once('/')
         .map(|(p, _)| p)
@@ -396,11 +396,211 @@ pub(crate) struct Queue {
     pub folders: usize,
 }
 
-fn remote_path(path: &str) -> bool {
+pub(crate) fn remote_path(path: &str) -> bool {
     path.len() <= MAX_PATH_BYTES
         && path
             .strip_prefix('/')
             .is_some_and(|rest| rest.split('/').all(valid_name))
+}
+
+fn move_destination(path: &str, target: &str) -> Result<String> {
+    ensure!(path != "/", "不能移动根目录");
+    ensure!(remote_path(path), "源路径必须是规范的绝对路径");
+    ensure!(
+        target == "/" || remote_path(target),
+        "目标目录必须是规范的绝对路径"
+    );
+    ensure!(target != parent(path), "源项目已在同一目录中");
+    ensure!(
+        target != path
+            && !target
+                .strip_prefix(path)
+                .is_some_and(|suffix| suffix.starts_with('/')),
+        "不能移动到自身或其子目录"
+    );
+    let name = path.rsplit('/').next().context("无效的源文件名")?;
+    let destination = child(target, name)?;
+    ensure!(destination.len() <= MAX_PATH_BYTES, "移动后的路径过长");
+    Ok(destination)
+}
+
+fn rename_destination(path: &str, name: &str) -> Result<String> {
+    ensure!(path != "/", "不能重命名根目录");
+    ensure!(remote_path(path), "源路径必须是规范的绝对路径");
+    ensure!(valid_name(name), "新名称必须是单个有效的文件名");
+    let destination = child(parent(path), name)?;
+    ensure!(destination != path, "新名称不能与原名称相同");
+    ensure!(destination.len() <= MAX_PATH_BYTES, "重命名后的路径过长");
+    Ok(destination)
+}
+
+#[derive(Debug)]
+struct UnconfirmedMutation(&'static str);
+
+impl std::fmt::Display for UnconfirmedMutation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}结果未知，请先刷新相关目录核对，勿重复操作", self.0)
+    }
+}
+
+async fn file_request<T>(
+    request: impl Future<Output = Result<T, SftpError>>,
+) -> Result<T, SftpError> {
+    timeout(SAVE_IDLE, request)
+        .await
+        .unwrap_or(Err(SftpError::Timeout))
+}
+
+fn file_error(action: &str, error: SftpError) -> anyhow::Error {
+    let reason = match &error {
+        SftpError::Timeout => "等待服务器确认超时",
+        SftpError::Status(status) => match status.status_code {
+            StatusCode::PermissionDenied => "权限不足，请检查相关目录的访问与写入权限",
+            StatusCode::NoSuchFile => "文件或目录不存在，请刷新后重试",
+            StatusCode::OpUnsupported => "服务器不支持此操作",
+            StatusCode::Failure => {
+                let detail = status.error_message.to_ascii_lowercase();
+                if [
+                    "cross-device",
+                    "cross device",
+                    "exdev",
+                    "different file system",
+                    "different filesystem",
+                ]
+                .iter()
+                .any(|s| detail.contains(s))
+                {
+                    "服务器不支持跨文件系统移动，请选择同一文件系统内的目录"
+                } else if detail.contains("file exists") || detail.contains("already exists") {
+                    "目标目录已有同名项目，不会覆盖"
+                } else if action == "移动" {
+                    "请检查目录权限、同名冲突或是否跨文件系统"
+                } else {
+                    "请检查目录权限、名称和同名冲突"
+                }
+            }
+            _ => "服务器未能完成请求",
+        },
+        _ => "请检查 SFTP 连接",
+    };
+    anyhow::Error::new(error).context(format!("{action}失败，{reason}"))
+}
+
+async fn mutate<T>(
+    action: &'static str,
+    request: impl Future<Output = Result<T, SftpError>>,
+) -> Result<T> {
+    file_request(request).await.map_err(|err| {
+        let rejected = matches!(&err, SftpError::Status(s) if matches!(s.status_code,
+            StatusCode::PermissionDenied | StatusCode::NoSuchFile | StatusCode::OpUnsupported | StatusCode::Failure));
+        let error = file_error(action, err);
+        if rejected { error } else { error.context(UnconfirmedMutation(action)) }
+    })
+}
+
+async fn require_directory(sftp: &SftpSession, dir: &str) -> Result<()> {
+    let real = file_request(sftp.canonicalize(dir))
+        .await
+        .map_err(|e| file_error("检查目录", e))?;
+    ensure!(
+        real == dir,
+        "目录路径经过符号链接或已改变，请打开真实目录后重试"
+    );
+    let folder = file_request(sftp.symlink_metadata(dir))
+        .await
+        .map_err(|e| file_error("检查目录", e))?;
+    ensure!(folder.file_type().is_dir(), "所选位置必须是文件夹");
+    Ok(())
+}
+
+async fn require_absent(sftp: &SftpSession, destination: &str) -> Result<()> {
+    match file_request(sftp.symlink_metadata(destination)).await {
+        Ok(_) => bail!("目标目录已有同名项目，不会覆盖"),
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(()),
+        Err(e) => Err(file_error("检查目标冲突", e)),
+    }
+}
+
+async fn create_remote(sftp: &SftpSession, path: &str, directory: bool) -> Result<()> {
+    ensure!(remote_path(path), "新建项目必须使用规范的绝对路径");
+    require_directory(sftp, parent(path)).await?;
+    require_absent(sftp, path).await?;
+    let action = if directory {
+        "新建文件夹"
+    } else {
+        "新建文件"
+    };
+    if directory {
+        mutate(action, sftp.create_dir(path)).await?;
+    } else {
+        // CREATE|EXCLUDE protects against a name appearing between LSTAT and OPEN.
+        let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
+        let mut attrs = FileAttributes::empty();
+        attrs.permissions = Some(0o600);
+        let file = mutate(
+            action,
+            sftp.open_with_flags_and_attributes(path, flags, attrs),
+        )
+        .await?;
+        timeout(SAVE_IDLE, file.close())
+            .await
+            .context("等待关闭文件超时")
+            .and_then(|r| r.context("服务器未确认关闭新文件"))
+            .context(UnconfirmedMutation(action))?;
+    }
+    let attrs = file_request(sftp.symlink_metadata(path))
+        .await
+        .map_err(|e| file_error("核对新建项目", e))
+        .context(UnconfirmedMutation(action))?;
+    let verified = if directory {
+        attrs.file_type().is_dir()
+    } else {
+        attrs.file_type().is_file() && attrs.size == Some(0)
+    };
+    if !verified {
+        return Err(anyhow::anyhow!("新建项目已变化").context(UnconfirmedMutation(action)));
+    }
+    Ok(())
+}
+
+async fn relocate(sftp: &SftpSession, path: &str, destination: &str) -> Result<()> {
+    let target = parent(destination);
+    let action = if target == parent(path) {
+        "重命名"
+    } else {
+        "移动"
+    };
+    // Canonicalize the containing directories only. LSTAT and RENAME operate
+    // on the link itself, including a dangling link, never its referent.
+    require_directory(sftp, parent(path)).await?;
+    if target != parent(path) {
+        require_directory(sftp, target).await?;
+    }
+    let source = file_request(sftp.symlink_metadata(path))
+        .await
+        .map_err(|e| file_error("检查源项目", e))?;
+    let kind = source.file_type();
+    ensure!(!kind.is_other(), "只支持普通文件、目录或符号链接");
+    require_absent(sftp, destination).await?;
+
+    // SFTP v3 RENAME rejects existing names. Never use the overwriting
+    // posix-rename extension or fall back to copying and unlinking.
+    mutate(action, sftp.rename(path, destination)).await?;
+    let verify: Result<()> = async {
+        let moved = file_request(sftp.symlink_metadata(destination))
+            .await
+            .map_err(|e| file_error("核对目标项目", e))?;
+        ensure!(moved.file_type() == kind, "目标项目类型已变化");
+        match file_request(sftp.symlink_metadata(path)).await {
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                Ok(())
+            }
+            Err(e) => Err(file_error("核对源路径", e)),
+            Ok(_) => bail!("源路径仍存在项目"),
+        }
+    }
+    .await;
+    verify.context(UnconfirmedMutation(action))
 }
 
 fn local_name(path: &Path) -> Result<&str> {
@@ -953,21 +1153,59 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
                     let token = save(sftp, path, field(&cmd, "text")?, field(&cmd, "token")?).await?;
                     emit(json!({"type":"saved","path":path,"token":token}));
                 }
-                "mkdir" => {
-                    ensure!(valid_name(path.rsplit('/').next().unwrap_or_default()), "目录名无效");
-                    sftp.create_dir(path).await.context("无法创建文件夹，请检查权限或是否存在重名")?;
-                    cwd = list(sftp, parent(path), &emit).await.context("目录已创建，刷新失败")?;
+                "move" | "rename" => {
+                    let destination = if op == "move" {
+                        move_destination(path, field(&cmd, "target")?)?
+                    } else {
+                        rename_destination(path, field(&cmd, "name")?)?
+                    };
+                    relocate(sftp, path, &destination).await?;
+                    if let Some(suffix) = cwd.strip_prefix(path)
+                        && (suffix.is_empty() || suffix.starts_with('/'))
+                    {
+                        cwd = format!("{destination}{suffix}");
+                    }
+                    if op == "move" {
+                        emit(json!({"type":"moved","path":path,"target":cmd["target"],"destination":destination}));
+                    } else {
+                        emit(json!({"type":"renamed","path":path,"destination":destination}));
+                    }
                 }
+                "createFile" | "mkdir" => {
+                    create_remote(sftp, path, op == "mkdir").await?;
+                    if op == "mkdir" && cmd["manualRefresh"] != true {
+                        cwd = list(sftp, parent(path), &emit).await.context("目录已创建，刷新失败")?;
+                    } else {
+                        emit(json!({"type":"created","op":op,"path":path}));
+                    }
+                }
+                "permissions" | "chmod" => emit(crate::permissions::handle(sftp, &cmd).await?),
                 _ => bail!("未知的文件操作"),
             }
             Ok(())
         }.await;
         if let Err(err) = result {
-            let unconfirmed = err.is::<UnconfirmedSave>();
-            emit(json!({
+            let unconfirmed = err.is::<UnconfirmedSave>()
+                || err.is::<UnconfirmedMutation>()
+                || err.is::<crate::permissions::Unconfirmed>();
+            let denied = matches!(err.downcast_ref::<SftpError>(),
+                Some(SftpError::Status(status)) if status.status_code == StatusCode::PermissionDenied)
+                || err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+            let text = if denied && matches!(op, "list" | "open" | "tree") {
+                "权限不足，无法访问该文件或目录，请检查当前登录账号的读取和目录访问权限".to_owned()
+            } else {
+                format!("{err:#}")
+            };
+            let mut message = json!({
                 "type":"fileError", "op":op, "path":cmd["path"],
-                "unconfirmed":unconfirmed, "text":format!("{err:#}")
-            }));
+                "unconfirmed":unconfirmed, "text":text
+            });
+            if op == "move" {
+                message["target"] = cmd["target"].clone();
+            }
+            emit(message);
             // Quarantine the failed channel. Keep the current directory and
             // queued requests, and reopen lazily for the next operation.
             if (unconfirmed || crate::stream::retryable(&err))
@@ -986,6 +1224,51 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moves_retain_the_basename_and_reject_ambiguous_paths() {
+        assert_eq!(
+            move_destination("/tmp/中文 名.txt", "/").unwrap(),
+            "/中文 名.txt"
+        );
+        assert_eq!(move_destination("/tmp/a", "/tmp/ab").unwrap(), "/tmp/ab/a");
+        for (path, target) in [
+            ("/", "/tmp"),
+            ("/bin", "/"),
+            ("/tmp/a", "/tmp"),
+            ("/tmp/a", "/tmp/a"),
+            ("/tmp/a", "/tmp/a/sub"),
+            ("tmp/a", "/dst"),
+            ("/tmp/../a", "/dst"),
+            ("/tmp/a/", "/dst"),
+            ("/tmp/a", "dst"),
+            ("/tmp/a", "/dst/.."),
+            ("/tmp/a", "/dst/."),
+            ("/tmp/a", "//dst"),
+            ("/tmp/a", "/dst\0"),
+        ] {
+            assert!(
+                move_destination(path, target).is_err(),
+                "{path} -> {target}"
+            );
+        }
+        let long = format!("/{}", "a".repeat(MAX_PATH_BYTES - 1));
+        assert!(move_destination("/tmp/file", &long).is_err());
+    }
+
+    #[test]
+    fn rename_stays_in_the_source_directory() {
+        assert_eq!(
+            rename_destination("/a/old", "新名字.md").unwrap(),
+            "/a/新名字.md"
+        );
+        assert_eq!(rename_destination("/old", ".new").unwrap(), "/.new");
+        for name in ["", ".", "..", "x/y", "/x", "../x", "x\0", "old"] {
+            assert!(rename_destination("/a/old", name).is_err());
+        }
+        assert!(rename_destination("/", "new").is_err());
+        assert!(rename_destination("/a/../old", "new").is_err());
+    }
 
     #[test]
     fn names_are_not_paths() {

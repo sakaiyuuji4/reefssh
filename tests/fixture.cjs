@@ -41,7 +41,9 @@ put('Projects/README.md', '# Demo\n\nLinux SSH local test\n');
 put('Projects/demo/main.rs', 'fn main() {}\n');
 put('资料/中文 文件.txt', '测试内容\n');
 put('logs/access.log', '200 OK\n'.repeat(324));
+put('logs/app.toml', '[server]\nport = 9000\n');
 put('app.toml', '[server]\nport = 8080\n');
+put('.config/readonly.txt', 'protected\n');
 put('.bashrc', 'export LANG=C.UTF-8\n');
 put('data.bin', Buffer.from([0xff, 0x00, 0x07, 0x08, 0x09]));
 put('/etc/hostname', 'lab\n');
@@ -53,6 +55,11 @@ put('/tmp/mixed/..\\outside.txt', 'one component');
 put('/tmp/mixed/link', '../secret').mode = 0o120777;
 put('/tmp/mixed/pipe', '').mode = 0o10644;
 put('/tmp/upload');
+put('/tmp/move');
+put('/tmp/move/other-volume');
+put('/tmp/move/alias', '/home/dev/scripts').mode = 0o120777;
+put('/tmp/move/timeout.txt', 'moved once\n');
+const lostMode = put('/tmp/move/mode-timeout.txt', 'unchanged\n');
 // Keep open handles valid while another writer changes the path or link.
 const replacedFile = put('/tmp/editor-replaced', 'base\n');
 const lostWrite = put('/tmp/editor-timeout', 'base\n');
@@ -60,7 +67,11 @@ const linkSource = put('/tmp/editor-source', 'base\n');
 put('/tmp/editor-other', 'draft contents\n');
 put('/tmp/editor-link', 'editor-source').mode = 0o120777;
 let linkTarget = '/tmp/editor-source';
-const follow = (name) => (resolve(name) === '/tmp/editor-link' ? linkTarget : resolve(name));
+const follow = (name) => {
+  const path = resolve(name);
+  if (path === '/tmp/move/alias') return '/home/dev/scripts';
+  return path === '/tmp/editor-link' ? linkTarget : path;
+};
 const binary = Buffer.alloc(512 * 1024);
 for (let i = 0; i < binary.length; i++) binary[i] = i % 251;
 put('/tmp/paced.bin', binary);
@@ -93,6 +104,8 @@ function sftpServer(s) {
   const status = (id, code = S.OK) => s.status(id, code);
   const missing = (id) => status(id, S.NO_SUCH_FILE);
   const fail = (id) => status(id, S.FAILURE);
+  const denied = (id) => s.status(id, S.PERMISSION_DENIED, 'Permission denied');
+  const readOnly = (name) => name === '/home/dev/.config' || name.startsWith('/home/dev/.config/');
   function handle(id, name, flags) {
     // Preserve the original four-byte rollover at 128, then exercise
     // variable-length handles containing NULs and non-UTF-8 octets.
@@ -110,6 +123,17 @@ function sftpServer(s) {
   };
   const set = (id, file, a) => {
     if (!file) return missing(id);
+    if (a.mode !== undefined) {
+      // A chmod request should send permission bits only, not file type,
+      // size, timestamps or owner information copied from an earlier stat.
+      if (a.mode > 0o7777 || [a.size, a.mtime, a.atime, a.uid, a.gid].some((v) => v !== undefined))
+        return fail(id);
+      file.mode = (attrs(file).mode & 0o170000) | a.mode;
+      if (file === lostMode && !file.dropped) {
+        file.dropped = true;
+        return; // Apply the mode but lose the SETSTAT reply.
+      }
+    }
     if (a.size !== undefined && !resize(file, a.size)) return fail(id);
     if (a.mtime !== undefined) file.mtime = a.mtime;
     status(id);
@@ -122,7 +146,11 @@ function sftpServer(s) {
   });
   s.on('STAT', (id, name) => stat(id, follow(name))).on('LSTAT', stat);
   s.on('FSTAT', (id, h) => (get(h) ? s.attrs(id, attrs(get(h).file)) : fail(id)));
-  s.on('SETSTAT', (id, name, a) => set(id, files.get(resolve(name)), a));
+  s.on('SETSTAT', (id, name, a) => {
+    const n = follow(name);
+    if (readOnly(n)) return denied(id);
+    set(id, files.get(n), a);
+  });
   s.on('FSETSTAT', (id, h, a) => set(id, get(h)?.file, a));
   s.on('OPENDIR', (id, name) => {
     const n = resolve(name);
@@ -168,8 +196,12 @@ function sftpServer(s) {
   });
   s.on('OPEN', (id, name, flags, requested) => {
     const n = follow(name);
+    if (readOnly(n) && flags & (F.WRITE | F.CREAT | F.TRUNC | F.APPEND)) return denied(id);
     let file = files.get(n);
-    if (file?.dir || (file && flags & F.EXCL && flags & F.CREAT)) return fail(id);
+    // A competing writer creates this file between the client's stat and OPEN.
+    if (!file && n === '/tmp/move/create-race.txt' && flags & F.CREAT) file = put(n, 'other writer\n');
+    if (file && flags & F.EXCL && flags & F.CREAT) return s.status(id, S.FAILURE, 'File exists');
+    if (file?.dir) return fail(id);
     if (!file) {
       if (!(flags & F.CREAT) || !files.get(posix.dirname(n))?.dir) return missing(id);
       file = put(n, '');
@@ -226,21 +258,32 @@ function sftpServer(s) {
   });
   s.on('MKDIR', (id, name) => {
     const n = resolve(name);
+    if (readOnly(n)) return denied(id);
     if (files.has(n) || !files.get(posix.dirname(n))?.dir) return fail(id);
     put(n);
     status(id);
   });
   s.on('REMOVE', (id, name) => {
     const n = resolve(name);
+    if (readOnly(n)) return denied(id);
     if (files.get(n)?.dir || !files.delete(n)) return fail(id);
     status(id);
   });
   s.on('RENAME', (id, from, to) => {
     const a = resolve(from),
-      b = resolve(to);
-    if (!files.has(a) || files.get(a).dir || files.has(b)) return fail(id);
-    files.set(b, files.get(a));
-    files.delete(a);
+      b = resolve(to),
+      parent = posix.dirname(b);
+    if (!files.has(a) || !files.get(parent)?.dir) return missing(id);
+    if (a === '/' || files.has(b) || b.startsWith(a + '/')) return fail(id);
+    if (readOnly(a) || readOnly(b)) return denied(id);
+    if (parent === '/tmp/move/other-volume') return s.status(id, S.FAILURE, 'Invalid cross-device link');
+    // SFTP v3 RENAME preserves the source object and any directory descendants.
+    for (const [name, file] of [...files]) {
+      if (name !== a && !name.startsWith(a + '/')) continue;
+      files.set(b + name.slice(a.length), file);
+      files.delete(name);
+    }
+    if (a === '/tmp/move/timeout.txt') return; // Successful rename, missing acknowledgement.
     status(id);
   });
   s.on('error', (err) => console.error('sftp', err.message));

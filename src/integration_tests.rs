@@ -207,6 +207,22 @@ impl Harness {
         self.event(kind).await
     }
 
+    async fn requests(&mut self) -> Value {
+        self.child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"requests\n")
+            .await
+            .unwrap();
+        let line = timeout(WAIT, self.control.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
     async fn transfer_until(&mut self, state: &str, min_done: u64) -> Value {
         self.transfer_event("download", state, min_done).await
     }
@@ -444,20 +460,224 @@ async fn sftp_lost_write_ack_unblocks_editor_and_reopens_browser() {
     assert_eq!(h.event("editor").await["text"], "draft contents\n");
     let parent = h.request(json!({"op":"list","path":".."}), "files").await;
     assert_eq!(parent["path"], "/");
-    h.child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(b"requests\n")
-        .await
-        .unwrap();
-    let line = timeout(WAIT, h.control.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["sftp"], 2);
+    assert_eq!(h.requests().await["sftp"], 2);
     h.shell("whoami", "dev").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn sftp_move_validates_paths_and_never_overwrites() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    h.event("files").await;
+    let source = "/home/dev/app.toml";
+    let scripts = "/home/dev/scripts";
+    let open = |path: &str| json!({"op":"open","path":path});
+    let relocate = |path: &str, target: &str| json!({"op":"move","path":path,"target":target});
+    for (path, target, reason) in [
+        (source, "/home/dev/logs", "同名"),
+        (source, "/home/dev/.config", "权限"),
+        (source, "/tmp/move/other-volume", "跨文件系统"),
+        (source, "/home/dev", "同一目录"),
+        ("/home/dev/Projects", "/home/dev/Projects/demo", "子目录"),
+        (source, "/home/dev/missing", "不存在"),
+        (source, "/home/dev/note.txt", "文件夹"),
+        (source, "/tmp/move/alias", "符号链接"),
+        (source, "scripts", "绝对路径"),
+        (source, "/home/dev/../dev/scripts", "绝对路径"),
+        (source, "/home/dev//scripts", "绝对路径"),
+        ("app.toml", scripts, "绝对路径"),
+        ("/", scripts, "根目录"),
+    ] {
+        let error = h.request(relocate(path, target), "fileError").await;
+        assert_eq!(error["op"], "move");
+        assert_eq!(error["path"], path);
+        assert_eq!(error["target"], target);
+        assert_eq!(error["unconfirmed"], false, "{error}");
+        assert!(error["text"].as_str().unwrap().contains(reason), "{error}");
+    }
+    let original = "[server]\nport = 8080\n";
+    assert_eq!(h.request(open(source), "editor").await["text"], original);
+    let conflict = h.request(open("/home/dev/logs/app.toml"), "editor").await;
+    assert_eq!(conflict["text"], "[server]\nport = 9000\n");
+    let moved = h.request(relocate(source, scripts), "moved").await;
+    assert_eq!(moved["path"], source);
+    assert_eq!(moved["target"], scripts);
+    assert_eq!(moved["destination"], "/home/dev/scripts/app.toml");
+    h.request(open(source), "fileError").await;
+    let doc = h
+        .request(open("/home/dev/scripts/app.toml"), "editor")
+        .await;
+    assert_eq!(doc["text"], original);
+
+    // Moving a directory preserves its children. A dangling link moves as a
+    // link, without reading or requiring the existence of its referent.
+    h.request(relocate("/home/dev/资料", scripts), "moved")
+        .await;
+    let file = open("/home/dev/scripts/资料/中文 文件.txt");
+    assert_eq!(h.request(file, "editor").await["text"], "测试内容\n");
+    h.request(open("/home/dev/资料"), "fileError").await;
+    h.request(relocate("/tmp/mixed/link", scripts), "moved")
+        .await;
+    let listing = h
+        .request(json!({"op":"list","path":scripts}), "files")
+        .await;
+    assert!(
+        listing["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "link" && item["link"] == true)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn sftp_move_lost_ack_has_unknown_result_and_reopens_channel() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    h.event("files").await;
+    let path = "/tmp/move/timeout.txt";
+    let target = "/home/dev/scripts";
+    h.send(json!({"op":"move","path":path,"target":target}));
+    h.send(json!({"op":"open","path":"/home/dev/scripts/timeout.txt"}));
+    let error = timeout(Duration::from_secs(6), h.event("fileError"))
+        .await
+        .expect("missing RENAME acknowledgement blocked file browsing");
+    assert_eq!(error["op"], "move");
+    assert_eq!(error["path"], path);
+    assert_eq!(error["target"], target);
+    assert_eq!(error["unconfirmed"], true, "{error}");
+    assert_eq!(h.event("editor").await["text"], "moved once\n");
+    assert_eq!(h.requests().await["sftp"], 2);
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn sftp_create_and_rename_are_exclusive_and_preserve_contents() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    h.event("files").await;
+    let path = "/home/dev/新建 文档.txt";
+    let create = |path: &str| json!({"op":"createFile","path":path});
+    let open = |path: &str| json!({"op":"open","path":path});
+    let rename = |path: &str, name: &str| json!({"op":"rename","path":path,"name":name});
+    assert_eq!(h.request(create(path), "created").await["path"], path);
+    let doc = h.request(open(path), "editor").await;
+    assert_eq!(doc["text"], "");
+    let mode = h
+        .request(json!({"op":"permissions","path":path}), "permissions")
+        .await;
+    assert_eq!(mode["mode"], 0o600);
+    h.request(
+        json!({"op":"save","path":path,"text":"保留内容","token":doc["token"]}),
+        "saved",
+    )
+    .await;
+    let race = "/tmp/move/create-race.txt";
+    for (cmd, reason) in [
+        (create(path), "同名"),
+        (create(race), "同名"),
+        (create("/home/dev/.config/blocked.txt"), "权限"),
+        (rename(path, "app.toml"), "同名"),
+        (rename(path, "scripts/other.txt"), "文件名"),
+        (rename(path, "../other.txt"), "文件名"),
+        (
+            rename("/home/dev/.config/readonly.txt", "blocked.txt"),
+            "权限",
+        ),
+    ] {
+        let error = h.request(cmd.clone(), "fileError").await;
+        assert_eq!(error["op"], cmd["op"]);
+        assert_eq!(error["path"], cmd["path"]);
+        assert_eq!(error["unconfirmed"], false, "{error}");
+        assert!(error["text"].as_str().unwrap().contains(reason), "{error}");
+    }
+    assert_eq!(
+        h.request(open(race), "editor").await["text"],
+        "other writer\n"
+    );
+    let conflict = h.request(open("/home/dev/app.toml"), "editor").await;
+    assert_eq!(conflict["text"], "[server]\nport = 8080\n");
+    let done = h.request(rename(path, "完成 文档.txt"), "renamed").await;
+    let new = "/home/dev/完成 文档.txt";
+    assert_eq!(done["path"], path);
+    assert_eq!(done["destination"], new);
+    h.request(open(path), "fileError").await;
+    assert_eq!(h.request(open(new), "editor").await["text"], "保留内容");
+
+    // Relative navigation must follow the new path of a renamed ancestor.
+    h.request(open("/home/dev/Projects/demo"), "files").await;
+    h.request(rename("/home/dev/Projects", "项目"), "renamed")
+        .await;
+    let parent = h.request(json!({"op":"list","path":".."}), "files").await;
+    assert_eq!(parent["path"], "/home/dev/项目");
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn sftp_permissions_preserve_file_type_check_previous_and_reject_links() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    h.event("files").await;
+    let read = |path: &str| json!({"op":"permissions","path":path});
+    let change = |path: &str, previous: u32, mode: u32| json!({"op":"chmod","path":path,"previous":previous,"mode":mode});
+    let path = "/home/dev/app.toml";
+    let folder = "/home/dev/scripts";
+    for (item, old, new) in [(path, 0o644, 0o640), (folder, 0o755, 0o2750)] {
+        let initial = h.request(read(item), "permissions").await;
+        assert_eq!(initial["mode"], old);
+        let changed = h.request(change(item, old, new), "chmod").await;
+        assert_eq!(changed["path"], item);
+        assert_eq!(changed["uid"], 1000);
+        assert_eq!(changed["gid"], 1000);
+        assert_eq!(changed["mode"], new);
+        assert_eq!(h.request(read(item), "permissions").await["mode"], new);
+    }
+    let denied = "/home/dev/.config/readonly.txt";
+    for (cmd, reason) in [
+        (change(path, 0o644, 0o600), "权限已变化"),
+        (change(path, 0o640, 0o10000), "权限值"),
+        (change(denied, 0o644, 0o600), "权限不足"),
+        (change("/tmp/editor-link", 0o777, 0o600), "符号链接"),
+        (read("/tmp/move/alias"), "符号链接"),
+        (read("/tmp/move/alias/app.toml"), "符号链接"),
+    ] {
+        let error = h.request(cmd.clone(), "fileError").await;
+        assert_eq!(error["op"], cmd["op"]);
+        assert_eq!(error["path"], cmd["path"]);
+        assert_eq!(error["unconfirmed"], false, "{error}");
+        assert!(error["text"].as_str().unwrap().contains(reason), "{error}");
+    }
+    assert_eq!(h.request(read(path), "permissions").await["mode"], 0o640);
+    assert_eq!(h.request(read(denied), "permissions").await["mode"], 0o644);
+    let listing = h
+        .request(json!({"op":"list","path":"/home/dev"}), "files")
+        .await;
+    for (name, expected) in [("app.toml", "-rw-r-----"), ("scripts", "drwxr-s---")] {
+        let entry = listing["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == name)
+            .unwrap();
+        assert_eq!(entry["mode"], expected);
+    }
+
+    let lost = "/tmp/move/mode-timeout.txt";
+    let error = timeout(
+        Duration::from_secs(6),
+        h.request(change(lost, 0o644, 0o600), "fileError"),
+    )
+    .await
+    .expect("missing SETSTAT acknowledgement blocked file browsing");
+    assert_eq!(error["op"], "chmod");
+    assert_eq!(error["unconfirmed"], true, "{error}");
+    assert_eq!(h.request(read(lost), "permissions").await["mode"], 0o600);
 }
 
 #[tokio::test]
@@ -906,22 +1126,6 @@ async fn download_retries_read_error_from_partial_offset() {
 #[tokio::test]
 #[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
 async fn low_load_defers_files_and_ignores_monitor_churn() {
-    async fn requests(h: &mut Harness) -> Value {
-        h.child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(b"requests\n")
-            .await
-            .unwrap();
-        let reply = timeout(WAIT, h.control.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        serde_json::from_str(&reply).unwrap()
-    }
-
     let mut h = Harness::new().await;
     h.send(json!({"op":"options","options":{"lowLoad":true}}));
     h.connect(PASSWORD, false);
@@ -936,20 +1140,20 @@ async fn low_load_defers_files_and_ignores_monitor_churn() {
     h.send(json!({"op":"options","options":{"lowLoad":true}}));
     h.shell("whoami", "dev").await;
     tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(requests(&mut h).await, json!({"light":1,"full":0,"sftp":0}));
+    assert_eq!(h.requests().await, json!({"light":1,"full":0,"sftp":0}));
 
     h.send(json!({"op":"options","options":{"lowLoad":false}}));
     let normal = h.event("metrics").await;
     assert_eq!(normal["data"]["detailed"], false);
     assert!(normal["data"]["processes"].is_array());
     h.event("files").await;
-    let before = requests(&mut h).await;
+    let before = h.requests().await;
     assert_eq!(before["sftp"], 1);
     assert!(before["full"].as_u64().unwrap() >= 1);
     h.send(json!({"op":"options","options":{"lowLoad":true}}));
     h.shell("pwd", "/home/dev").await;
     tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(requests(&mut h).await, before);
+    assert_eq!(h.requests().await, before);
 }
 
 #[tokio::test]

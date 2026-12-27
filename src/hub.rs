@@ -155,7 +155,8 @@ impl Hub {
             }
             let kind = match op.as_str() {
                 "connect" => "closed",
-                "list" | "open" | "save" | "mkdir" | "download" | "upload" => "fileError",
+                "list" | "open" | "save" | "mkdir" | "move" | "rename" | "createFile"
+                | "permissions" | "chmod" | "download" | "upload" => "fileError",
                 _ => "notice",
             };
             (self.emit)(json!({"type":kind,"id":id,"op":op,"text":format!("{e:#}")}));

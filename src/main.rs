@@ -9,6 +9,7 @@ mod integration_tests;
 mod metrics;
 #[cfg(test)]
 mod perf_tests;
+mod permissions;
 mod store;
 mod stream;
 mod transfer;
@@ -40,6 +41,8 @@ fn document() -> String {
         "\n",
         include_str!("../ui/style.css"),
         "\n",
+        include_str!("../ui/permissions.css"),
+        "\n",
         include_str!("../ui/processes.css"),
         "\n",
         include_str!("../ui/commands.css"),
@@ -59,6 +62,9 @@ fn document() -> String {
         include_str!("../ui/vendor/icons.js"),
         include_str!("../ui/monitor.js"),
         include_str!("../ui/explorer.js"),
+        include_str!("../ui/file-move.js"),
+        include_str!("../ui/file-actions.js"),
+        include_str!("../ui/permissions.js"),
         include_str!("../ui/processes.js"),
         include_str!("../ui/commands.js"),
         include_str!("../ui/components.js"),
