@@ -642,6 +642,7 @@ h3 > i svg {
 #terminal {
   flex: 1;
   min-height: 0;
+  container: terminal / size;
   background: radial-gradient(ellipse 88% 130% at 44% 25%, #214864 0%, #17364f 50%, #10273c 100%);
   position: relative;
   isolation: isolate;
@@ -698,6 +699,55 @@ h3 > i svg {
   transform: translateX(-50%);
   width: min(84%, 1130px);
   padding: 0 7px 0 12px;
+}
+.terminalPanel {
+  --panel-bottom: 60px;
+  position: absolute;
+  right: 12px;
+  bottom: var(--panel-bottom);
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  width: min(376px, calc(100% - 24px));
+  max-height: min(408px, calc(100% - var(--panel-bottom) - 8px));
+  border: 1px solid #c3cfdd;
+  border-radius: 9px;
+  box-shadow: 0 5px 24px #10223826, 0 1px 3px #10223813;
+  background: white;
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.panelHeading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  background: #f6f9fd;
+  padding: 5px 8px 5px 13px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.panelHeading b {
+  font-size: 14px;
+}
+.panelHeading > svg {
+  color: var(--blue);
+}
+/* Use the space beside the centered command bar only when it fits. */
+@container terminal (min-width: 1710px) {
+  .terminalPanel {
+    --panel-bottom: 12px;
+    width: min(376px, calc((100% - 1130px) / 2 - 20px));
+  }
+}
+@container terminal (max-height: 240px) {
+  .terminalPanel {
+    display: block;
+    overflow-y: auto;
+  }
+  .terminalPanel :is(#transferList, .componentChoices) {
+    overflow: visible;
+  }
 }
 #cmdBar > i svg {
   color: #7bcefe;
@@ -859,6 +909,7 @@ h3 > i svg {
 }
 #bottom {
   height: var(--bottom);
+  max-height: calc(100dvh - 210px);
   flex: none;
   background: white;
 }

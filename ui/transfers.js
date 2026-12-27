@@ -28,28 +28,6 @@ function initTransfers() {
     btn.setAttribute('aria-expanded', 'false');
     btn.onclick = () => showTransfers(btn);
   }
-  document.addEventListener('pointerdown', (e) => {
-    if ($('transferPanel') && !e.target.closest('#transferPanel, #transfers, #lowTransfers, #progress'))
-      closeTransfers();
-  }, true);
-  document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape' || e.isComposing || !$('transferPanel')) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    closeTransfers(true);
-  }, true);
-}
-
-function closeTransfers(restoreFocus = false) {
-  const panel = $('transferPanel');
-  if (!panel) return;
-  panel.remove();
-  for (const id of transferTriggers) $(id).setAttribute('aria-expanded', 'false');
-  if (restoreFocus) {
-    const trigger = panel.trigger === $('progress') && !$('progress').textContent
-      ? $('transfers') : panel.trigger;
-    trigger.focus({ preventScroll: true });
-  }
 }
 
 function receiveTransfer(s, m) {
@@ -147,15 +125,10 @@ function syncTransfers(s, changedKey) {
 }
 
 function showTransfers(trigger = $('transfers')) {
-  if ($('transferPanel')) return closeTransfers();
+  if ($('transferPanel')) return closeTerminalPanel();
   if (!active || modal.open) return;
-  closeQuickPicker();
-  $('popover').hidden = $('recent').hidden = true;
-  const panel = document.createElement('section');
-  panel.id = 'transferPanel';
-  panel.trigger = trigger;
-  panel.setAttribute('aria-label', '传输管理器');
-  panel.innerHTML = `<div class="transferSummary">
+  const panel = openTerminalPanel('transferPanel', '传输管理器', trigger, transferTriggers.map($));
+  panel.innerHTML = `<div class="panelHeading">
       ${icon('ArrowRightLeft')}<b>传输</b><span id="transferHost" class="dim"></span>
       <button type="button" class="push" id="transferDownloads" title="打开下载目录" aria-label="打开下载目录">${icon('FolderOpen')}</button>
       <button type="button" id="closeTransfers" title="收起" aria-label="收起传输管理器">${icon('ChevronDown')}</button>
@@ -166,9 +139,7 @@ function showTransfers(trigger = $('transfers')) {
       <span id="transferCount" class="dim"></span>
       <button type="button" class="push" id="clearTransfers">清除已完成</button>
     </div>`;
-  document.body.append(panel);
-  for (const id of transferTriggers) $(id).setAttribute('aria-expanded', 'true');
-  $('closeTransfers').onclick = () => closeTransfers(true);
+  $('closeTransfers').onclick = () => closeTerminalPanel(true);
   $('transferDownloads').onclick = () => openDownloads();
   $('clearTransfers').onclick = () => {
     const s = $('transferList').session;
@@ -198,10 +169,12 @@ function createTransferRow(s, key) {
     <div class="transferDetails">
       <div class="transferStats">
         <div><b class="transferPercent"></b><span class="transferBytes"></span><span class="transferSpeed"></span></div>
-        <small class="transferItems"></small>
+        <div class="transferItemLine">
+          <small class="transferItems"></small>
+          <button type="button" class="push" data-action="toggleLimit" aria-expanded="false">${icon('Gauge')}限速</button>
+        </div>
       </div>
-      <div class="transferLimit">
-        <span>限速</span>
+      <div class="transferLimit" hidden>
         <input type="number" min="0" step="any" aria-label="下载限速" title="输入 0 不限速" />
         <select aria-label="限速单位"><option value="KiB">KiB/s</option><option value="MiB">MiB/s</option></select>
         <button type="button" data-action="limit">应用</button>
@@ -216,8 +189,12 @@ function createTransferRow(s, key) {
   const input = row.querySelector('input');
   const unit = row.querySelector('select');
   const prompt = row.querySelector('.transferConfirm');
-  input.oninput = unit.onchange = () => {
-    row.editingLimit = true;
+  const editor = row.querySelector('.transferLimit');
+  const toggle = row.querySelector('[data-action="toggleLimit"]');
+  const collapseLimit = () => {
+    editor.hidden = true;
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.focus({ preventScroll: true });
   };
   input.onkeydown = (e) => {
     if (e.key !== 'Enter' || e.isComposing) return;
@@ -237,12 +214,25 @@ function createTransferRow(s, key) {
       return;
     }
     if (s.phase !== 'ready' || task.state === 'complete') return;
+    if (action === 'toggleLimit' && task.direction === 'download') {
+      if (!editor.hidden) return collapseLimit();
+      const limit = task.limit || 0;
+      unit.value = limit && limit % 1024 === 0 ? 'MiB' : 'KiB';
+      input.value = unit.value === 'MiB' ? limit / 1024 : limit;
+      prompt.hidden = true;
+      toggle.setAttribute('aria-expanded', 'true');
+      editor.hidden = false;
+      input.focus();
+      input.select();
+      return;
+    }
     if (action === 'forget') {
+      if (!editor.hidden) collapseLimit();
       prompt.hidden = false;
       prompt.querySelector('[data-action="cancel"]').focus();
       return;
     }
-    if (action === 'limit') {
+    if (action === 'limit' && !editor.hidden && task.direction === 'download') {
       const factor = unit.value === 'MiB' ? 1024 : 1;
       const amount = input.valueAsNumber * factor;
       if (!Number.isFinite(amount) || (amount !== 0 && amount < 1) || amount > 1048576) {
@@ -250,9 +240,8 @@ function createTransferRow(s, key) {
         return toast('请输入 1 KiB/s 至 1024 MiB/s 之间的速度，或填 0 不限速');
       }
       const limit = Math.round(amount);
-      row.editingLimit = false;
-      input.value = limit / factor;
       send(s, { op: 'transferControl', key, action, limit });
+      collapseLimit();
     } else if (action === 'confirmForget' && !transferBusy(task)) {
       prompt.hidden = true;
       send(s, { op: 'transferControl', key, action: 'forget' });
@@ -307,13 +296,11 @@ function updateTransferRow(row, t, connected) {
     if (!connected || busy || complete) get('.transferConfirm').hidden = true;
     for (const el of row.querySelectorAll('button:not([data-action="clear"]), input, select'))
       el.disabled = !connected;
-    get('.transferLimit').hidden = !download || complete;
-  }
-  // A progress tick must never replace an input or overwrite a draft speed.
-  if (download && row.lastLimit !== t.limit && !row.editingLimit) {
-    const unit = get('select');
-    if (row.lastLimit === undefined) unit.value = t.limit && t.limit % 1024 === 0 ? 'MiB' : 'KiB';
-    row.lastLimit = t.limit;
-    get('input').value = t.limit / (unit.value === 'MiB' ? 1024 : 1);
+    const toggle = get('[data-action="toggleLimit"]');
+    toggle.hidden = !download || complete;
+    if (toggle.hidden || !connected) {
+      toggle.setAttribute('aria-expanded', 'false');
+      get('.transferLimit').hidden = true;
+    }
   }
 }

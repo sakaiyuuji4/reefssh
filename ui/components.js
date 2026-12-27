@@ -21,6 +21,7 @@ window.installLocalPlugin = (meta, css, install) => {
 function pluginDirectoryUpdated(m) {
   pluginDirectory = m.path || '';
   if (!m.interactive) return;
+  if ($('componentPanel')) closeTerminalPanel();
   if (m.changed) {
     loadedPlugins.clear();
     for (const id of Object.keys(componentCatalog)) delete componentCatalog[id];
@@ -35,7 +36,7 @@ function pluginDirectoryUpdated(m) {
     return;
   }
   initComponents();
-  if (!modal.open && active) pickComponents();
+  if (!modal.open && active && !options.lowLoad) pickComponents();
   else toast('已加载 ' + loadedPlugins.size + ' 个插件');
 }
 function receiveComponent(s,m) {
@@ -86,11 +87,15 @@ function renderComponentTabs() {
 }
 
 function pickComponents() {
+  if ($('componentPanel')) return closeTerminalPanel();
+  if (!active || modal.open || options.lowLoad) return;
+  const trigger = $('addComponent');
+  const panel = openTerminalPanel('componentPanel', '添加组件', trigger, [trigger]);
   const choices = Object.entries(componentCatalog).map(([pane, [name, glyph, label, , hint]]) => {
     const installed = options.components.includes(pane);
     return `<div class="componentChoice">
       <button type="button" data-${installed ? 'open' : 'pick'}="${pane}">${icon(glyph)}
-        <span><b>${esc(name)} ${esc(label)}</b><small>${esc(hint)}</small></span></button>
+        <span title="${esc(hint)}"><b>${esc(name)}</b> ${esc(label)}</span></button>
       ${
         installed
           ? `<button type="button" data-remove="${pane}" title="从底栏移除，不删除数据">${icon('X')}移除</button>`
@@ -98,28 +103,22 @@ function pickComponents() {
       }
     </div>`;
   });
-  dialog(
-    '添加组件',
-    'LayoutGrid',
-    choices.join('') + `<p class="dim">${pluginDirectory ? esc(pluginDirectory) : '未加载插件'}</p>
-      <div class="pluginActions"><button type="button" id="choosePlugins">${icon('FolderOpen')}选择插件目录</button>
-      ${pluginDirectory ? '<button type="button" id="removePlugins">断开目录</button>' : ''}</div>`,
-    null,
-    null,
-    null,
-    'componentPicker',
-  );
-  $('cancel').textContent = '完成';
-  modal.querySelector('.content').onclick = (e) => {
-    const action = e.target.closest('button')?.dataset;
-    if (!action) return;
-    const id=e.target.closest('button').id;
-    if(id==='choosePlugins' || id==='removePlugins'){
-      closeDialog();
-      bridge(id);
-      return;
-    }
-    closeDialog();
+  panel.innerHTML = `<div class="panelHeading">
+      ${icon('LayoutGrid')}<b>添加组件</b>
+      <button type="button" class="push" id="closeComponents" title="收起" aria-label="收起组件列表">${icon('ChevronDown')}</button>
+    </div>
+    <div class="componentChoices">${choices.join('') || '<p class="dim">未加载插件</p>'}</div>
+    <div class="pluginActions">
+      <button type="button" id="choosePlugins" title="${esc(pluginDirectory || '选择插件目录')}">${icon('FolderOpen')}选择插件目录</button>
+      ${pluginDirectory ? '<button type="button" class="push" id="removePlugins">断开目录</button>' : ''}
+    </div>`;
+  panel.onclick = (e) => {
+    const button = e.target.closest('button');
+    if (!button) return;
+    const { id, dataset: action } = button;
+    closeTerminalPanel(true);
+    if (id === 'closeComponents') return;
+    if (id === 'choosePlugins' || id === 'removePlugins') return bridge(id);
     if (action.open) return showPane(action.open);
     const add = action.add || action.pick;
     if (add) options.components.push(add);
@@ -135,6 +134,7 @@ function pickComponents() {
     renderComponentTabs();
     if (add) showPane(add);
   };
+  $('closeComponents').focus({ preventScroll: true });
 }
 
 function componentState(s, tool) {

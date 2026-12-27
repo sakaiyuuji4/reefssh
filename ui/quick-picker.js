@@ -10,7 +10,7 @@ function closeQuickPicker() {
 }
 
 function dismissPickerOutside(e) {
-  if (e.target.closest('#quickPicker, #manage')) return;
+  if (e.target.closest('#quickPicker, #manage, #showMonitor, #sidebarSizer')) return;
   closeQuickPicker();
 }
 
@@ -46,7 +46,7 @@ function showHosts() {
 }
 
 function manager() {
-  closeTransfers();
+  closeTerminalPanel();
   if ($('quickPicker')) return closeQuickPicker();
   const picker = document.createElement('section');
   picker.id = 'quickPicker';
@@ -59,7 +59,7 @@ function manager() {
     <label class="filter">${icon('Search')}<input type="search" id="hostSearch" autocomplete="off"
       placeholder="搜索名称、地址或账号" aria-label="搜索连接" spellcheck="false"></label>
     <div id="hosts"></div>`;
-  document.body.append(picker);
+  $('manage').parentElement.append(picker);
   $('manage').setAttribute('aria-expanded', 'true');
   const search = $('hostSearch');
   const list = $('hosts');

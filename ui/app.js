@@ -79,6 +79,33 @@ let downloadPath = '', customDownload = false;
 let modalCancel = null,
   edit = null;
 const modal = $('dialog');
+let terminalPanel = null;
+function openTerminalPanel(id, label, trigger, controls) {
+  closeTerminalPanel();
+  closeQuickPicker();
+  $('popover').hidden = $('recent').hidden = true;
+  const panel = document.createElement('section');
+  panel.id = id;
+  panel.className = 'terminalPanel';
+  panel.setAttribute('aria-label', label);
+  panel.trigger = trigger;
+  panel.controls = controls;
+  for (const button of controls) button.setAttribute('aria-expanded', 'true');
+  $('terminal').append(panel);
+  terminalPanel = panel;
+  return panel;
+}
+function closeTerminalPanel(restoreFocus = false) {
+  if (!terminalPanel) return;
+  const { trigger, controls } = terminalPanel;
+  for (const button of controls) button.setAttribute('aria-expanded', 'false');
+  terminalPanel.remove();
+  terminalPanel = null;
+  if (restoreFocus) {
+    const target = trigger === $('progress') && !trigger.textContent ? $('transfers') : trigger;
+    target.focus({ preventScroll: true });
+  }
+}
 const profileId = (p) => p.user + '@[' + p.host.toLowerCase() + ']:' + p.port;
 function closeDialog() {
   closePreview();
@@ -105,7 +132,7 @@ modal.oncancel = (e) => {
   cancelDialog();
 };
 function dialog(title, glyph, html, action, submit, cancel, size = '') {
-  closeTransfers();
+  closeTerminalPanel();
   closeQuickPicker();
   $('popover').hidden = true;
   if (modal.open) closeDialog();
@@ -335,7 +362,8 @@ function nextPending() {
   }
 }
 function openEditor(s, m) {
-  closeTransfers();
+  closeTerminalPanel();
+  closeQuickPicker();
   modal.className = 'edit';
   modal.innerHTML = `<div class="dialogTitle">${icon('FileText')}<span id="editorTitle"></span><button id="close" class="push">${icon('X')}</button></div>
     <div class="codeBox"><div id="lineNumbers" aria-hidden="true"></div><textarea id="editText" spellcheck="false" wrap="off" autocomplete="off"></textarea></div>
@@ -483,7 +511,7 @@ function displayLowLoad() {
   setLanding(!active);
 }
 function toggleLowLoad() {
-  closeTransfers();
+  closeTerminalPanel();
   options.lowLoad = !options.lowLoad;
   bridge('options', { options });
   displayLowLoad();
@@ -513,7 +541,7 @@ function toggleLowLoad() {
   active.term.focus();
 }
 function showStart(page = addPage()) {
-  closeTransfers();
+  closeTerminalPanel();
   currentPage = page;
   const last = active;
   if (last) last.draft = $('cmd').value;
@@ -723,7 +751,7 @@ function renderTabs() {
 }
 function activate(s) {
   if (!s) return;
-  if (active !== s) closeTransfers();
+  if (active !== s) closeTerminalPanel();
   currentPage = s.page;
   setLanding(false);
   const last = active;
@@ -787,7 +815,7 @@ function updateStatus(s) {
 function removeSession(id, fallback = true, restoreStart = false) {
   const s = sessions.get(id);
   if (!s) return;
-  if (active === s) closeTransfers();
+  if (active === s) closeTerminalPanel();
   send(s, { op: 'close' });
   s.term.dispose();
   s.root.remove();
@@ -1190,6 +1218,7 @@ function wire() {
   };
   $('grow').onclick = () => $('desktop').classList.toggle('tall');
   $('full').onclick = () => {
+    closeTerminalPanel();
     const d = $('desktop');
     if (d.dataset.full) restoreLayout();
     else {
@@ -1295,6 +1324,9 @@ function wire() {
     Math.max(104, Math.min(430, e.clientX - $('tree').getBoundingClientRect().left)),
   );
   document.addEventListener('pointerdown', (e) => {
+    if (terminalPanel && !terminalPanel.contains(e.target) &&
+        !terminalPanel.controls.some((button) => button.contains(e.target)) &&
+        !e.target.closest('#split, #sidebarSizer, #grow, #showMonitor')) closeTerminalPanel();
     if (!e.target.closest('#popover')) $('popover').hidden = true;
     if (!e.target.closest('#recent,#history')) $('recent').hidden = true;
   });
@@ -1324,6 +1356,12 @@ function wire() {
     'keydown',
     (e) => {
       if (modal.open || e.isComposing) return;
+      if (terminalPanel && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        closeTerminalPanel(true);
+        return;
+      }
       if (!active) {
         if (e.key === 'Escape') $('popover').hidden = true;
         if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'o') {
@@ -1357,6 +1395,7 @@ function wire() {
       if (action) {
         e.preventDefault();
         e.stopPropagation();
+        closeTerminalPanel();
         action();
       }
     },

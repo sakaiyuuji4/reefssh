@@ -68,6 +68,27 @@ async function checkSize(step) {
   assert.equal(await nativeSize(), initialSize, 'Desktop window resized during ' + step);
   assert.deepEqual(await page.evaluate(() => window.testResizes), [], 'WebView resized during ' + step);
 }
+async function checkFlyout(selector) {
+  await page.locator(selector).waitFor();
+  assert.equal(await page.locator('#dialog[open], dialog:modal').count(), 0);
+  assert.equal(await page.locator('#quickPicker:visible, #componentPanel:visible, #transferPanel:visible').count(), 1);
+  await page.waitForFunction((selector) => {
+    const bounds = (q) => document.querySelector(q).getBoundingClientRect();
+    const panel = bounds(selector);
+    if (selector === '#quickPicker') {
+      const folder = bounds('#manage');
+      return Math.abs(panel.left - folder.left) <= 12 && panel.top >= folder.bottom &&
+        panel.top <= folder.bottom + 24 && panel.right <= innerWidth && panel.bottom <= innerHeight;
+    }
+    // The terminal ends above the file pane, even with the bottom pane enlarged.
+    const terminal = bounds('#terminal');
+    const command = bounds('#cmdBar');
+    return panel.left >= terminal.left && panel.top >= terminal.top &&
+      panel.right <= terminal.right && panel.right >= terminal.right - 24 &&
+      panel.bottom <= terminal.bottom && panel.bottom >= terminal.bottom - 80 &&
+      (panel.bottom <= command.top || panel.left >= command.right);
+  }, selector);
+}
 async function start() {
   const file = join(data, 'WebView', 'EBWebView', 'DevToolsActivePort');
   if (fs.existsSync(file)) fs.unlinkSync(file);
@@ -208,14 +229,9 @@ async function testTerminalTabs() {
   try {
     const picker = page.locator('#quickPicker');
     await click('#manage');
-    await picker.waitFor();
+    await checkFlyout('#quickPicker');
     assert.equal(await page.locator('#hosts [data-id]').count(), 3);
     await shot('host-picker');
-    assert.equal(await page.locator('dialog:modal').count(), 0);
-    assert(await picker.evaluate((el) => {
-      const rect = el.getBoundingClientRect();
-      return rect.top < innerHeight / 2 && rect.right > innerWidth / 2;
-    }));
     await click('#manage');
     await picker.waitFor({ state: 'hidden' });
     assert.equal(await tabs().count(), 1);
@@ -482,6 +498,43 @@ async function testFilePreview() {
   await fill('#fileQuery', '');
   console.log('OK read-only preview, head/tail pagination and live append from last 20 lines');
 }
+async function testPanelSwitching() {
+  const picker = page.locator('#componentPanel');
+  await click('#addComponent');
+  await checkFlyout('#componentPanel');
+  await picker.locator('#choosePlugins').waitFor();
+  assert.equal(await page.locator('.componentChoice').count(), 0);
+  await shot('picker');
+  await click('#addComponent');
+  await picker.waitFor({ state: 'hidden' });
+  await click('#addComponent');
+  await click('#grow');
+  await checkFlyout('#componentPanel');
+  await click('#transfers');
+  await checkFlyout('#transferPanel');
+  await click('#grow');
+  await checkFlyout('#transferPanel');
+  await click('#manage');
+  await checkFlyout('#quickPicker');
+  await click('#showMonitor');
+  await checkFlyout('#quickPicker');
+  await click('#showMonitor');
+  await checkFlyout('#quickPicker');
+  await click('#addComponent');
+  await checkFlyout('#componentPanel');
+  await page.keyboard.press('Escape');
+  await picker.waitFor({ state: 'hidden' });
+  await click('#addComponent');
+  await click('#closeComponents');
+  await picker.waitFor({ state: 'hidden' });
+  await click('#addComponent');
+  await checkFlyout('#componentPanel');
+  await click('[data-pane=files]');
+  await picker.waitFor({ state: 'hidden' });
+  await page.locator('#files').waitFor();
+  assert.equal(await page.locator('.componentTab').count(), 0);
+  console.log('OK non-modal flyout placement, switching, dismissal and empty plugin list');
+}
 async function testTransfers() {
   // Stop before any download if this build did not load our disposable directory.
   const target = await page.evaluate(() => downloadPath);
@@ -492,14 +545,7 @@ async function testTransfers() {
     await collapsed();
     await click(trigger);
     await panel.locator('#closeTransfers').waitFor();
-    assert.equal(await page.locator('#dialog[open], dialog:modal').count(), 0);
-    // Allow a small margin for the status bar, borders and different DPI.
-    await page.waitForFunction(() => {
-      const r = document.querySelector('#transferPanel').getBoundingClientRect();
-      return r.left > 0 && r.top > 0 &&
-        r.right >= innerWidth * 0.9 && r.right <= innerWidth + 1 &&
-        r.bottom >= innerHeight * 0.85 && r.bottom <= innerHeight + 1;
-    });
+    await checkFlyout('#transferPanel');
   }
   const entry = (name) => page.locator('#listing [data-index]').filter({ hasText: name }).first();
   await click('#uploadMore');
@@ -572,6 +618,12 @@ async function testTransfers() {
   await expand('#transfers');
   const speed = '#transferList .transferLimit input';
   const control = (action) => click('#transferList [data-action="' + action + '"]');
+  assert(await page.locator(speed).isHidden());
+  await control('toggleLimit');
+  await fill(speed, '32');
+  await control('toggleLimit');
+  assert(await page.locator(speed).isHidden());
+  await control('toggleLimit');
   assert.equal(await page.inputValue(speed), '64');
   await page.selectOption('#transferList .transferLimit select', 'MiB');
   await fill(speed, '0.125');
@@ -582,6 +634,7 @@ async function testTransfers() {
     await page.evaluate(() => document.activeElement === document.querySelector('.transferLimit input')),
   );
   await control('limit');
+  assert(await page.locator(speed).isHidden());
   await wait(() => [...active.transferTasks.values()].some((t) => t.limit === 128));
   await control('pause');
   await page.locator('#transferList [data-state="paused"]').waitFor();
@@ -614,8 +667,11 @@ async function testTransfers() {
   await wait(
     () => active.progress && [...active.transferTasks.values()].some((t) => t.state === 'working'),
   );
+  await control('toggleLimit');
+  assert.equal(await page.inputValue(speed), '128');
   await fill(speed, '0');
   await page.press(speed, 'Enter');
+  assert(await page.locator(speed).isHidden());
   await wait(
     () =>
       !active.progress &&
@@ -818,14 +874,7 @@ async function main() {
   await page.mouse.move(120, 80);
   await sleep(3600);
   await shot('groups');
-  await click('#addComponent');
-  await page.locator('#choosePlugins').waitFor();
-  assert.equal(await page.locator('.componentChoice').count(), 0);
-  await shot('picker');
-  await click('#cancel');
-  assert.equal(await page.locator('.componentTab').count(), 0);
-  await click('[data-pane=files]');
-  console.log('OK empty plugin picker, no bundled plugins');
+  await testPanelSwitching();
   await sleep(3600);
   await shot('files');
   await testTransfers();

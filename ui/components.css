@@ -28,18 +28,23 @@
     display: none;
   }
 }
-.componentPicker .content {
-  gap: 0;
-  padding: 7px 14px;
+#addComponent[aria-expanded='true'] {
+  background: #dfedff;
+}
+.componentChoices {
+  min-height: 0;
+  padding: 0 9px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .componentChoice,
 .componentChoice > button:first-child {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 7px;
 }
 .componentChoice {
-  padding: 5px 4px;
+  padding: 4px 1px;
 }
 .componentChoice + .componentChoice {
   border-top: 1px solid var(--faint);
@@ -47,29 +52,48 @@
 .componentChoice > button:first-child {
   justify-content: flex-start;
   flex: 1;
-  height: 60px;
-  padding: 0 10px;
+  min-width: 0;
+  height: 34px;
+  padding: 0 6px;
   text-align: left;
 }
 .componentChoice > button:first-child svg {
-  width: 22px;
-  height: 22px;
+  width: 17px;
+  height: 17px;
   color: var(--blue);
 }
-.componentChoice small {
-  display: block;
-  margin-top: 3px;
+.componentChoice span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .componentChoice > button:last-child {
-  padding: 0 10px;
+  flex: none;
+  padding: 0 7px;
+  font-size: 12px;
   color: var(--blue);
   border: 1px solid #cbd9eb;
 }
 .componentChoice > button[data-remove] {
   color: var(--dim);
 }
-.componentPicker .content p {
-  padding: 7px 12px;
+.componentChoices p {
+  padding: 16px 4px;
+  text-align: center;
+}
+.pluginActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-top: 1px solid var(--faint);
+}
+.pluginActions button {
+  padding: 0 7px;
+  color: var(--blue);
+  font-size: 12px;
+}
+#removePlugins {
+  color: var(--dim);
 }
 #componentDesk {
   container-type: inline-size;
@@ -129,5 +153,3 @@
     display: none;
   }
 }
-.pluginActions {display:flex; gap:10px; padding:8px;}
-.pluginActions button {padding: 0 12px; border:1px solid var(--line); color:var(--blue);}

@@ -26,20 +26,7 @@
   background: #dfedff;
 }
 #transferPanel {
-  position: fixed;
-  right: 12px;
-  bottom: 32px;
-  z-index: 20;
-  display: flex;
-  flex-direction: column;
-  width: min(408px, calc(100vw - 24px));
-  max-height: min(440px, 55vh);
-  border-radius: 9px;
-  border: 1px solid #c3cfdd;
-  box-shadow: 0 5px 24px #10223826, 0 1px 3px #10223813;
-  background: #fff;
-  overflow: hidden;
-  color: var(--ink);
+  container: transfers / inline-size;
 }
 #transferPanel button {
   font-size: 12px;
@@ -53,7 +40,6 @@
 #transferPanel #closeTransfers svg {
   width: 16px;
 }
-.transferSummary,
 .transferFooter,
 .transferHeading,
 .transferKind,
@@ -64,16 +50,6 @@
   display: flex;
   align-items: center;
   gap: 7px;
-}
-.transferSummary {
-  flex: none;
-  background: #f6f9fd;
-  padding: 5px 8px 5px 13px;
-  border-bottom: 1px solid var(--line);
-  white-space: nowrap;
-}
-.transferSummary b {
-  font-size: 14px;
 }
 .transferFooter {
   flex: none;
@@ -86,7 +62,6 @@
 #transferEmpty:not([hidden]) + .transferFooter {
   display: none;
 }
-.transferSummary > svg,
 #transferDownloads svg {
   color: var(--blue);
 }
@@ -217,23 +192,31 @@
   white-space: nowrap;
   flex-wrap: wrap;
 }
+.transferStats .transferItemLine {
+  flex-wrap: nowrap;
+  margin-top: 3px;
+}
+[data-action='toggleLimit'] {
+  flex: none;
+  height: 23px;
+  color: var(--blue);
+}
+[data-action='toggleLimit'][aria-expanded='true'] {
+  background: var(--pale);
+}
 .transferSpeed {
   margin-left: auto;
 }
 .transferItems {
   display: block;
-  margin-top: 2px;
   color: var(--dim);
   font-size: 11.5px;
 }
 .transferLimit {
   flex: none;
+  justify-content: flex-end;
   font-size: 12px;
   gap: 0;
-}
-.transferLimit > span {
-  margin-right: 8px;
-  color: #526880;
 }
 .transferLimit input,
 .transferLimit select,
@@ -283,12 +266,16 @@
   background: white;
   border: 1px solid #efd0ca;
 }
-@media (max-width: 390px) {
+@container transfers (max-width: 340px) {
+  .transferRow {
+    padding-inline: 8px;
+  }
   .transferHeading,
   .transferFooter {
     gap: 3px;
   }
   .transferState { margin-right: 0; }
   #transferPanel button { padding-inline: 3px; }
+  .transferLimit input { width: 70px; }
   #transferCount { font-size: 11px; }
 }
