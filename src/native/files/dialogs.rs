@@ -231,6 +231,7 @@ pub(super) struct Preview {
     pub more: bool,
     pub follow: bool,
     pub offset: f32,
+    pub min_width: f32,
     pub rows: VecDeque<String>,
     // Head/live drop the oldest rows; reverse pages drop rows nearest EOF.
     pub dropped_rows: u64,
@@ -261,6 +262,7 @@ impl Preview {
             more: false,
             follow: true,
             offset: 0.,
+            min_width: 0.,
             rows: VecDeque::new(),
             dropped_rows: 0,
             edit: None,
@@ -275,6 +277,22 @@ impl Preview {
             size: 0,
             burst: None,
         }
+    }
+
+    pub fn initial_scroll(&mut self, dialog: Option<&Dialog>) -> Value {
+        if let Some(Dialog::Preview(old)) = dialog
+            && old.path == self.path
+            && old.stream.is_some() == self.stream.is_some()
+        {
+            self.min_width = old.min_width;
+            self.scroll_vertical()
+        } else {
+            scroll(PREVIEW, 0.)
+        }
+    }
+
+    pub fn scroll_vertical(&self) -> Value {
+        json!({"op":"fileScroll","widget":PREVIEW,"y":self.offset,"verticalOnly":true})
     }
 
     pub fn request(&mut self, start: bool) -> Vec<Value> {
@@ -444,7 +462,7 @@ impl Preview {
         } else if !first {
             return vec![];
         }
-        vec![scroll(PREVIEW, self.offset)]
+        vec![self.scroll_vertical()]
     }
 
     fn height(&self) -> f32 {
@@ -653,9 +671,17 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
     let first = top.saturating_sub(MARGIN).min(p.rows.len());
     let end = (top + (p.height() / LINE).ceil() as usize + 1 + MARGIN).min(p.rows.len());
     let mut lines = column![space().height(first as f32 * LINE)];
+    // Stream titles can also end in ".log", but they are not file paths.
+    let is_log = p.stream.is_none()
+        && p.path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("log"));
     for line in p.rows.range(first..end) {
+        let line = displayed_line(line);
+        let color = if is_log { log::line_color(&line) } else { None };
         lines = lines.push(
-            text(displayed_line(line))
+            text(line)
+                .color_maybe(color)
                 .size(14)
                 .font(mono_font())
                 .height(LINE)
@@ -664,9 +690,17 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
         );
     }
     lines = lines.push(space().height((p.rows.len() - end) as f32 * LINE));
-    let body = scrollable_text(lines, Some(p.height()))
+    let body = scrollable_text(lines, Some(p.height()), p.min_width)
         .id(PREVIEW)
-        .on_scroll(|v| Msg::PreviewScroll(v.absolute_offset().y, v.absolute_offset_reversed().y));
+        .on_scroll(|v| {
+            let offset = v.absolute_offset();
+            Msg::PreviewScroll {
+                x: offset.x,
+                y: offset.y,
+                rest: v.absolute_offset_reversed().y,
+                width: v.content_bounds().width,
+            }
+        });
     // The scrollable does not notify again if its offset no longer changes.
     // Handle the unconsumed wheel at either edge, even for a short first page.
     let body = mouse_area(body).on_scroll(|delta| match delta {

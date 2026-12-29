@@ -17,6 +17,7 @@ mod events;
 mod export;
 mod highlight;
 mod incoming;
+mod log;
 mod model;
 #[cfg(test)]
 mod tests;
@@ -70,7 +71,12 @@ pub enum Msg {
     StreamLines(u64),
     More,
     Follow,
-    PreviewScroll(f32, f32),
+    PreviewScroll {
+        x: f32,
+        y: f32,
+        rest: f32,
+        width: f32,
+    },
     PreviewWheel(f32),
     EditSegment,
     EditExternal,
@@ -88,7 +94,7 @@ impl Msg {
                 | Self::Hover(_)
                 | Self::AbortDrag
                 | Self::Mouse(_)
-                | Self::PreviewScroll(..)
+                | Self::PreviewScroll { .. }
                 | Self::PreviewWheel(..)
         )
     }
@@ -277,9 +283,10 @@ impl Files {
         p.checked = true;
         p.pending = true;
         p.stream = Some(request.clone());
+        let position = p.initial_scroll(self.dialog.as_ref());
         self.dialog = Some(Dialog::Preview(p));
         self.error.clear();
-        vec![request, scroll(PREVIEW, 0.)]
+        vec![request, position]
     }
 
     pub fn pause_stream(&mut self) -> Vec<Value> {

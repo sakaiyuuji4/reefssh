@@ -257,7 +257,7 @@ impl Files {
         p.checked =
             matches!(&self.dialog, Some(Dialog::Preview(old)) if old.checked && old.path == p.path);
         let mut out = p.request(true);
-        out.push(scroll(PREVIEW, 0.));
+        out.push(p.initial_scroll(self.dialog.as_ref()));
         self.dialog = Some(Dialog::Preview(p));
         out
     }
@@ -285,9 +285,9 @@ impl Files {
                 Msg::Follow => {
                     p.follow = true;
                     p.offset = p.max_scroll();
-                    return vec![scroll(PREVIEW, p.offset)];
+                    return vec![p.scroll_vertical()];
                 }
-                Msg::Export | Msg::PreviewScroll(..) => {}
+                Msg::Export | Msg::PreviewScroll { .. } => {}
                 _ => return vec![],
             }
         }
@@ -295,7 +295,7 @@ impl Files {
             && !matches!(
                 &msg,
                 Msg::Preview(_)
-                    | Msg::PreviewScroll(..)
+                    | Msg::PreviewScroll { .. }
                     | Msg::PreviewWheel(_)
                     | Msg::More
                     | Msg::Follow
@@ -479,7 +479,7 @@ impl Files {
                     self.error.clear();
                     if let Some(Dialog::Preview(p)) = &mut self.dialog {
                         p.edit = None;
-                        return vec![scroll(PREVIEW, p.offset)];
+                        return vec![p.scroll_vertical()];
                     }
                     self.dialog = None;
                 }
@@ -518,7 +518,7 @@ impl Files {
                     p.sync = Some(SyncState::Opening);
                     let mut out = vec![json!({"op":"externalEdit","token":p.token,"path":p.path})];
                     if restore {
-                        out.push(scroll(PREVIEW, p.offset));
+                        out.push(p.scroll_vertical());
                     }
                     return out;
                 }
@@ -568,12 +568,15 @@ impl Files {
                     return out;
                 }
             }
-            Msg::PreviewScroll(y, rest) => {
+            Msg::PreviewScroll { x, y, rest, width } => {
                 if let Some(Dialog::Preview(p)) = &mut self.dialog
                     && p.edit.is_none()
                 {
                     let old = p.offset;
                     p.offset = y;
+                    // A wide row can leave the virtualized window on append.
+                    // Keep its scroll range until the reader returns to the left edge.
+                    p.min_width = if x > 0. { width } else { 0. };
                     p.follow = rest <= 1.;
                     if (p.mode == "tail" && y <= 1. && y < old)
                         || (p.mode == "head" && rest <= 1. && y > old)
@@ -595,7 +598,7 @@ impl Files {
                 {
                     p.edit = None;
                     self.error.clear();
-                    return vec![scroll(PREVIEW, p.offset)];
+                    return vec![p.scroll_vertical()];
                 }
                 self.dismiss();
             }

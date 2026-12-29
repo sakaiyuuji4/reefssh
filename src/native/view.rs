@@ -138,6 +138,7 @@ pub(super) fn rail() -> scrollable::Scrollbar {
 pub(super) fn scrollable_text<'a, M: 'a>(
     lines: iced::widget::Column<'a, M>,
     visible_height: Option<f32>,
+    min_width: f32,
 ) -> scrollable::Scrollable<'a, M> {
     use iced::advanced::{Layout, Widget, layout, renderer, widget::Tree};
 
@@ -147,16 +148,19 @@ pub(super) fn scrollable_text<'a, M: 'a>(
         bottom: GUTTER,
         ..Padding::ZERO
     };
-    struct Lines<'a, M>(iced::widget::Column<'a, M>);
+    struct Lines<'a, M> {
+        column: iced::widget::Column<'a, M>,
+        min_width: f32,
+    }
     impl<M> Widget<M, Theme, iced::Renderer> for Lines<'_, M> {
         fn children(&self) -> Vec<Tree> {
-            self.0.children()
+            self.column.children()
         }
         fn diff(&self, tree: &mut Tree) {
-            self.0.diff(tree)
+            self.column.diff(tree)
         }
         fn size(&self) -> Size<Length> {
-            self.0.size()
+            self.column.size()
         }
         fn layout(
             &mut self,
@@ -164,7 +168,8 @@ pub(super) fn scrollable_text<'a, M: 'a>(
             r: &iced::Renderer,
             limits: &layout::Limits,
         ) -> layout::Node {
-            self.0.layout(tree, r, limits)
+            self.column
+                .layout(tree, r, &limits.min_width(self.min_width))
         }
         fn operate(
             &mut self,
@@ -173,7 +178,7 @@ pub(super) fn scrollable_text<'a, M: 'a>(
             r: &iced::Renderer,
             operation: &mut dyn iced::advanced::widget::Operation,
         ) {
-            self.0.operate(tree, layout, r, operation)
+            self.column.operate(tree, layout, r, operation)
         }
         fn draw(
             &self,
@@ -185,7 +190,7 @@ pub(super) fn scrollable_text<'a, M: 'a>(
             cursor: mouse::Cursor,
             viewport: &iced::Rectangle,
         ) {
-            self.0.draw(
+            self.column.draw(
                 tree,
                 r,
                 theme,
@@ -197,14 +202,17 @@ pub(super) fn scrollable_text<'a, M: 'a>(
         }
     }
 
-    scrollable(Element::new(Lines(lines.padding(INSET))))
-        .width(Fill)
-        .height(visible_height.map_or(Fill, |h| Length::Fixed(h + GUTTER)))
-        .direction(scrollable::Direction::Both {
-            vertical: rail(),
-            horizontal: rail(),
-        })
-        .style(rails)
+    scrollable(Element::new(Lines {
+        column: lines.padding(INSET),
+        min_width,
+    }))
+    .width(Fill)
+    .height(visible_height.map_or(Fill, |h| Length::Fixed(h + GUTTER)))
+    .direction(scrollable::Direction::Both {
+        vertical: rail(),
+        horizontal: rail(),
+    })
+    .style(rails)
 }
 
 pub(super) fn rails(theme: &Theme, status: scrollable::Status) -> scrollable::Style {

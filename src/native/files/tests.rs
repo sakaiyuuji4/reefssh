@@ -120,7 +120,12 @@ fn streamed_logs_reuse_the_live_reader_without_file_io() {
     );
     f.receive(&chunk(&"row\n".repeat(2100)));
     assert!(matches!(&f.dialog, Some(Dialog::Preview(p)) if p.rows.len()==2000 && p.offset > 0.));
-    f.update(Msg::PreviewScroll(500., 300.));
+    f.update(Msg::PreviewScroll {
+        x: 0.,
+        y: 500.,
+        rest: 300.,
+        width: 0.,
+    });
     f.receive(&chunk("new\n"));
     assert!(matches!(&f.dialog, Some(Dialog::Preview(p)) if !p.follow && p.offset < 500.));
     assert_eq!(f.update(Msg::Follow)[0]["op"], "fileScroll");
@@ -249,7 +254,12 @@ fn wheel_continues_at_the_boundary_only_and_waits_for_the_reply() {
     let raw = "x\n".repeat(20);
     let (mut f, token) = open_preview("head", &raw, 0, true);
     assert!(f.update(Msg::PreviewWheel(-1.)).is_empty());
-    let out = f.update(Msg::PreviewScroll(63., 0.));
+    let out = f.update(Msg::PreviewScroll {
+        x: 0.,
+        y: 63.,
+        rest: 0.,
+        width: 0.,
+    });
     assert_eq!(out[0]["start"], false);
     assert!(f.update(Msg::PreviewWheel(-1.)).is_empty());
     f.receive(
@@ -265,6 +275,164 @@ fn wheel_continues_at_the_boundary_only_and_waits_for_the_reply() {
     assert_eq!(tail.update(Msg::PreviewWheel(1.))[0]["op"], "preview");
     let (mut end, _) = open_preview("head", "done\n", 0, false);
     assert!(end.update(Msg::PreviewWheel(-1.)).is_empty());
+}
+
+#[test]
+fn only_log_files_color_levels_after_removing_ansi() {
+    use iced::{Size, advanced::renderer::Style, mouse};
+    use iced_runtime::user_interface::{Cache, UserInterface};
+    use iced_tiny_skia::graphics::Text;
+
+    let mut r = iced::Renderer::new(crate::native::ui_font(), iced::Pixels(14.));
+    let raw = "\x1b[32m[ERROR]\x1b[0m 连接失败\n[WARN] retry\nplain\n";
+    for (mode, path, stream, colored) in [
+        ("head", "/srv/api.log", false, true),
+        ("tail", "/srv/API.LOG", false, true),
+        ("live", "/srv/api.log", false, true),
+        ("live", "Docker · api.log", true, false),
+        ("head", "/srv/api.log.1", false, false),
+        ("live", "/srv/api.log/config.txt", false, false),
+    ] {
+        let (mut f, _) = open_preview(mode, raw, 0, false);
+        let Some(Dialog::Preview(p)) = &mut f.dialog else {
+            unreachable!()
+        };
+        p.path = path.into();
+        p.stream = stream.then(|| json!({"lines":200}));
+        let mut ui = UserInterface::build(
+            f.overlay().unwrap(),
+            Size::new(900., 598.),
+            Cache::new(),
+            &mut r,
+        );
+        ui.draw(
+            &mut r,
+            &iced::Theme::Light,
+            &Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        let mut color_of = |line: &str| {
+            r.layers()
+                .iter()
+                .flat_map(|l| &l.text)
+                .flat_map(|g| g.as_slice())
+                .find_map(|item| {
+                    let Text::Paragraph {
+                        paragraph, color, ..
+                    } = item
+                    else {
+                        return None;
+                    };
+                    (paragraph.upgrade()?.buffer().lines[0].text() == line).then_some(*color)
+                })
+                .expect("visible log row")
+        };
+        for line in ["[ERROR] 连接失败", "[WARN] retry"] {
+            let expected = if colored {
+                log::line_color(line).unwrap()
+            } else {
+                color_of("plain")
+            };
+            assert_eq!(color_of(line), expected, "{path}");
+        }
+        drop(ui);
+        assert_eq!(exported(&mut f), "[ERROR] 连接失败\n[WARN] retry\nplain");
+    }
+}
+
+#[test]
+fn live_append_preserves_horizontal_scroll_even_when_long_rows_leave_the_view() {
+    use iced::{
+        Event, Size,
+        advanced::{
+            clipboard,
+            widget::operation::scrollable::{AbsoluteOffset, scroll_to},
+        },
+        futures::{FutureExt, StreamExt},
+        mouse, window,
+    };
+    use iced_runtime::{
+        Action, task,
+        user_interface::{Cache, UserInterface},
+    };
+
+    let (mut f, token) = open_preview("live", &format!("{}\n", "wide ".repeat(100)), 0, false);
+    let mut app = crate::native::App::new(std::sync::mpsc::channel().0);
+    let mut renderer = iced::Renderer::new(crate::native::ui_font(), iced::Pixels(14.));
+    let mut cache = Cache::new();
+    for batch in [
+        "",
+        &"short\n".repeat(60),
+        &"even wider ".repeat(100),
+        "rotated\n",
+    ] {
+        if !batch.is_empty() {
+            f.tick();
+            let effects = f.receive(&json!({
+                "type":"preview","path":"/srv/file.log","mode":"live","token":token,"text":batch,
+                "reset":batch == "rotated\n"
+            }));
+            app.dispatch(app.active, effects);
+        }
+        let mut ui = UserInterface::build(
+            f.overlay().unwrap(),
+            Size::new(900., 598.),
+            cache,
+            &mut renderer,
+        );
+        if batch.is_empty() {
+            ui.operate(
+                &renderer,
+                &mut scroll_to(
+                    PREVIEW.into(),
+                    AbsoluteOffset {
+                        x: Some(350.),
+                        y: None,
+                    },
+                ),
+            );
+        } else {
+            let mut effects = task::into_stream(app.tasks.pop().unwrap()).unwrap();
+            let Some(Some(Action::Widget(mut op))) = effects.next().now_or_never() else {
+                panic!("missing follow scroll");
+            };
+            ui.operate(&renderer, op.as_mut());
+        }
+        let mut messages = vec![];
+        let _ = ui.update(
+            &[Event::Window(
+                window::Event::RedrawRequested(Instant::now()),
+            )],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        cache = ui.into_cache();
+        let scroll = messages
+            .into_iter()
+            .find(|m| matches!(m, Msg::PreviewScroll { .. }))
+            .unwrap();
+        assert!(
+            matches!(
+                scroll,
+                Msg::PreviewScroll {
+                    x: 350.,
+                    rest: 0.,
+                    ..
+                }
+            ),
+            "{scroll:?}"
+        );
+        f.update(scroll);
+    }
+    let refresh = f.update(Msg::Preview("live"));
+    assert_eq!(refresh[1]["verticalOnly"], true);
+    assert!(matches!(&f.dialog, Some(Dialog::Preview(p)) if p.min_width > 900.));
+    f.dismiss();
+    let open = f.preview_log("/srv/other.log".into());
+    assert_ne!(open[1]["verticalOnly"], true);
+    assert!(matches!(&f.dialog, Some(Dialog::Preview(p)) if p.min_width == 0.));
 }
 
 #[test]
@@ -396,7 +564,12 @@ fn edit_selection_keeps_utf8_offsets_crlf_and_hidden_lines_out_of_the_patch() {
     let middle = "可见\r\n".repeat(17);
     let raw = format!("{prefix}{middle}不可见\n");
     let (mut f, token) = open_preview("head", &raw, 0, false);
-    f.update(Msg::PreviewScroll(42., 33.));
+    f.update(Msg::PreviewScroll {
+        x: 0.,
+        y: 42.,
+        rest: 33.,
+        width: 0.,
+    });
     assert_eq!(f.update(Msg::EditSegment)[0]["op"], "fileFocus");
     assert_eq!(f.update(Msg::CopyDraft)[0]["text"], middle);
     f.update(Msg::Edit(text_editor::Action::Edit(

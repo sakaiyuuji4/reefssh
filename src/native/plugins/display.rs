@@ -598,7 +598,7 @@ fn read(content: &str, page: usize, wrap: bool) -> Element<'static, Event> {
     let content = if wrap {
         scrollable(body).height(Fill).width(Fill).spacing(3)
     } else {
-        scrollable_text(column![body], None)
+        scrollable_text(column![body], None, 0.)
     };
     let mut result = column![
         container(content)

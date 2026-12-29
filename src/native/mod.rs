@@ -1137,8 +1137,8 @@ impl App {
                 "fileScroll" => self.tasks.push(operation::scroll_to(
                     widget::Id::from(val(&cmd, "widget")),
                     widget::scrollable::AbsoluteOffset {
-                        x: 0.,
-                        y: cmd["y"].as_f64().unwrap_or(0.) as f32,
+                        x: (cmd["verticalOnly"] != true).then_some(0.),
+                        y: Some(cmd["y"].as_f64().unwrap_or(0.) as f32),
                     },
                 )),
                 "showTransfers" if id == self.active => self.panel = Some(Panel::Transfers),
