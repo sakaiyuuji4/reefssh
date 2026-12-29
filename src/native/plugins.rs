@@ -92,6 +92,7 @@ pub enum Event {
     Block(Option<usize>),
     EditBlock(usize, usize, u64),
     EditText(iced::widget::text_editor::Action),
+    CompareBlock,
     SaveBlock,
     Source(bool),
     Copy,

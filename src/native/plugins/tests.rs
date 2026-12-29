@@ -114,6 +114,17 @@ fn block_save_targets_the_selected_sibling_and_refreshes_only_after_ack() {
             "server {listen 443 ssl;}".to_owned().into(),
         ))),
     );
+    assert!(event(&mut p, Event::CompareBlock).is_empty());
+    assert!(
+        board(&p)
+            .draft
+            .as_ref()
+            .unwrap()
+            .editor
+            .comparison
+            .is_some()
+    );
+    assert!(event(&mut p, Event::TextPage(1)).is_empty());
     let save = event(&mut p, Event::SaveBlock).pop().unwrap();
     assert_eq!(save["op"], "save");
     assert_eq!(

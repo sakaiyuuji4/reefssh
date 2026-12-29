@@ -370,6 +370,8 @@ impl Files {
                     | Msg::Save
                     | Msg::CancelSegment
                     | Msg::CopyDraft
+                    | Msg::Compare
+                    | Msg::DiffPage(_)
                     | Msg::Export
                     | Msg::Discard
             )
@@ -532,6 +534,24 @@ impl Files {
                 }
             }
             Msg::Export => return vec![json!({"op":"exportPreview"})],
+            Msg::Compare => {
+                if let Some(ed) = self.dialog.as_mut().and_then(Dialog::editor_mut) {
+                    let resume = ed.comparison.is_some() && !ed.pending;
+                    if let Some(message) = ed.compare(false) {
+                        return vec![message];
+                    }
+                    if resume {
+                        return vec![json!({"op":"fileFocus","widget":"sftp-editor"})];
+                    }
+                }
+            }
+            Msg::DiffPage(page) => {
+                if let Some(ed) = self.dialog.as_mut().and_then(Dialog::editor_mut)
+                    && let Some(diff) = &mut ed.comparison
+                {
+                    diff.set_page(page);
+                }
+            }
             Msg::CopyDraft => {
                 if let Some(ed) = self.dialog.as_ref().and_then(Dialog::editor) {
                     return vec![json!({"op":"copy","text":ed.content.text()})];

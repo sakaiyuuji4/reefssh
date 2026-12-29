@@ -341,10 +341,7 @@ impl Files {
                     && ed.pending
                     && !ed.as_copy
                 {
-                    ed.pending = false;
-                    ed.discard = false;
-                    ed.changed = false;
-                    ed.token = field(m, "token").into();
+                    ed.saved(field(m, "token"));
                     self.error.clear();
                     return self.reload(&[parent(path)]);
                 }

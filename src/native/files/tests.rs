@@ -738,6 +738,74 @@ fn preview_native_wheel_requests_one_page_even_without_a_scrollbar() {
 }
 
 #[test]
+fn segment_comparison_is_read_only_and_preserves_the_exact_patch() {
+    let raw = "\u{feff}a\r\nb\r\n";
+    let (mut f, token) = open_preview("head", raw, 0, false);
+    f.update(Msg::EditSegment);
+    let insert = || Msg::Edit(text_editor::Action::Edit(text_editor::Edit::Insert('新')));
+    f.update(insert());
+    assert!(f.update(Msg::Compare).is_empty());
+    assert!(f.overlay().is_some());
+    assert!(
+        f.dialog
+            .as_ref()
+            .unwrap()
+            .editor()
+            .unwrap()
+            .comparison
+            .is_some()
+    );
+    f.update(insert());
+    assert_eq!(f.update(Msg::CopyDraft)[0]["text"], "新a\r\nb\r\n");
+    assert_eq!(f.update(Msg::Compare)[0]["op"], "fileFocus");
+    assert!(
+        f.dialog
+            .as_ref()
+            .unwrap()
+            .editor()
+            .unwrap()
+            .comparison
+            .is_none()
+    );
+    f.update(Msg::Compare);
+    assert_eq!(
+        f.update(Msg::Save),
+        [json!({"op":"saveSegment","path":"/srv/file.log",
+        "token":token,"offset":0,"original":raw,"text":"新a\r\nb\r\n","progress":true})]
+    );
+}
+
+#[test]
+fn file_comparison_resets_on_confirmed_save_and_keeps_failed_drafts() {
+    let mut f = files();
+    f.select("file.log", false, false);
+    let id = f.update(Msg::Action("open"))[0]["openId"].clone();
+    f.receive(
+        &json!({"type":"editor","path":"/srv/file.log","openId":id,"token":"one","text":"a"}),
+    );
+    f.update(Msg::Edit(text_editor::Action::Edit(
+        text_editor::Edit::Insert('x'),
+    )));
+    assert!(f.update(Msg::Compare).is_empty());
+    assert_eq!(f.update(Msg::Save)[0]["text"], "xa");
+    f.receive(&json!({"type":"fileError","op":"save","path":"/srv/file.log","token":"one","text":"failed"}));
+    assert!(
+        f.dialog
+            .as_ref()
+            .unwrap()
+            .editor()
+            .unwrap()
+            .comparison
+            .is_some()
+    );
+    assert_eq!(f.update(Msg::Save)[0]["token"], "one");
+    f.receive(&json!({"type":"saved","path":"/srv/file.log","token":"two"}));
+    let ed = f.dialog.as_ref().unwrap().editor().unwrap();
+    assert!(ed.comparison.is_none() && !ed.changed);
+    assert_eq!(ed.token, "two");
+}
+
+#[test]
 fn edit_selection_keeps_utf8_offsets_crlf_and_hidden_lines_out_of_the_patch() {
     let prefix = "\u{feff}甲\r\n乙\r\n";
     let middle = "可见\r\n".repeat(17);

@@ -52,7 +52,6 @@ impl Dialog {
 struct Segment {
     token: u64,
     offset: u64,
-    original: String,
 }
 
 pub(super) struct Move {
@@ -110,11 +109,16 @@ pub(in crate::native) struct Editor {
     pub blocked: bool,
     pub as_copy: bool,
     pub phase: &'static str,
+    original: String,
+    pub comparison: Option<diff::Diff>,
     segment: Option<Segment>,
 }
 
 impl Editor {
     pub fn apply(&mut self, action: text_editor::Action, error: &mut String) -> Option<Value> {
+        if self.comparison.is_some() {
+            return None;
+        }
         if action.is_edit() {
             if self.pending || self.blocked {
                 return None;
@@ -161,8 +165,52 @@ impl Editor {
             blocked: false,
             as_copy: false,
             phase: "",
+            original: text.to_owned(),
+            comparison: None,
             segment: None,
         }
+    }
+
+    pub fn compare(&mut self, block: bool) -> Option<Value> {
+        if self.pending || !self.changed {
+            return None;
+        }
+        if self.comparison.take().is_some() {
+            return None;
+        }
+        let content = self.content.text();
+        if !Self::fits(&content, 0) {
+            return Some(toast(tr(
+                "草稿过大，无法对比",
+                "Draft is too large to compare",
+            )));
+        }
+        let original = if self.segment.as_ref().is_some_and(|s| s.offset == 0) {
+            self.original
+                .strip_prefix('\u{feff}')
+                .unwrap_or(&self.original)
+        } else {
+            &self.original
+        };
+        self.discard = false;
+        self.comparison = Some(diff::Diff::new(
+            original,
+            if block {
+                content.trim_ascii()
+            } else {
+                &content
+            },
+        ));
+        None
+    }
+
+    pub fn saved(&mut self, token: &str) {
+        self.original = self.content.text();
+        self.comparison = None;
+        self.pending = false;
+        self.discard = false;
+        self.changed = false;
+        self.token = token.into();
     }
 
     pub fn request(&mut self) -> Vec<Value> {
@@ -181,7 +229,7 @@ impl Editor {
         let mut request = if let Some(segment) = &self.segment {
             self.phase = "upload";
             json!({"op":"saveSegment","token":segment.token,"path":self.path,"progress":true,
-                "offset":segment.offset,"original":segment.original,"text":content})
+                "offset":segment.offset,"original":self.original,"text":content})
         } else {
             json!({"op":"save","token":self.token,"path":self.path,"text":content})
         };
@@ -634,10 +682,11 @@ impl Preview {
             blocked: false,
             as_copy: false,
             phase: "",
+            original,
+            comparison: None,
             segment: Some(Segment {
                 token: self.token,
                 offset,
-                original,
             }),
         }));
         vec![json!({"op":"fileFocus","widget":"sftp-editor"})]
@@ -1099,13 +1148,29 @@ impl Files {
                         highlight::language(&ed.path),
                         highlight::format,
                     );
-                panel = panel
-                    .push(title_action(
-                        "SquarePen",
-                        display(&ed.path),
-                        segment.then(|| external_button(None, !ed.pending && !self.disconnected)),
-                    ))
-                    .push(editor);
+                let mut tools = row![
+                    button(if ed.comparison.is_some() {
+                        tr("返回编辑", "Back to editor")
+                    } else {
+                        tr("查看差异", "View changes")
+                    })
+                    .style(crate::native::view::secondary_style)
+                    .on_press_maybe((ed.changed && !ed.pending).then_some(Msg::Compare))
+                ]
+                .spacing(7);
+                if segment && ed.comparison.is_none() {
+                    tools = tools.push(external_button(None, !ed.pending && !self.disconnected));
+                }
+                panel = panel.push(title_action(
+                    "SquarePen",
+                    display(&ed.path),
+                    Some(tools.into()),
+                ));
+                panel = if let Some(diff) = &ed.comparison {
+                    panel.push(diff.view(Some(335.), Msg::DiffPage))
+                } else {
+                    panel.push(editor)
+                };
                 let label = if ed.pending {
                     match ed.phase {
                         "upload" => tr("上传本段…", "Uploading edit…"),

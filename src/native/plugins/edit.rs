@@ -38,6 +38,12 @@ impl Board {
         let ed = &mut draft.editor;
         match event {
             Event::EditText(action) => return ed.apply(action, &mut self.error),
+            Event::CompareBlock => return ed.compare(true),
+            Event::TextPage(page) => {
+                if let Some(diff) = &mut ed.comparison {
+                    diff.set_page(page);
+                }
+            }
             Event::Cancel if !ed.pending => {
                 if ed.changed && !ed.discard {
                     ed.discard = true;

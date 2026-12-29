@@ -163,6 +163,15 @@ impl Board {
                 .clip(true),
                 &ed.path
             ),
+            line(
+                if ed.comparison.is_some() {
+                    tr("返回编辑", "Back to editor")
+                } else {
+                    tr("查看差异", "View changes")
+                },
+                Event::CompareBlock,
+                ed.changed && !ed.pending
+            ),
             line(cancel, Event::Cancel, !ed.pending),
             bar(
                 save,
@@ -180,6 +189,9 @@ impl Board {
             .height(Fill);
         if !self.error.is_empty() {
             panel = panel.push(text(&self.error).size(13).color(color!(0xbf3730)));
+        }
+        if let Some(diff) = &ed.comparison {
+            return panel.push(diff.view(None, Event::TextPage)).into();
         }
         panel
             .push(

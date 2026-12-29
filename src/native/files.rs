@@ -13,6 +13,7 @@ use std::{
 };
 
 mod dialogs;
+mod diff;
 mod events;
 mod export;
 mod highlight;
@@ -82,6 +83,8 @@ pub enum Msg {
     Save,
     CancelSegment,
     CopyDraft,
+    Compare,
+    DiffPage(usize),
     Export,
     Discard,
     Preview(&'static str),
