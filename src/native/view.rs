@@ -1284,6 +1284,10 @@ impl App {
         .spacing(1);
 
         let content = match s.pane.as_str() {
+            frp::TAB if self.plugins.frp_enabled() => s
+                .frp
+                .view(&self.init["frpTools"], &s.peer)
+                .map(move |m| Msg::Frp(id, m)),
             "commands" => s.commands.view().map(move |m| Msg::Commands(id, m)),
             "processes" | "network" => s
                 .monitor

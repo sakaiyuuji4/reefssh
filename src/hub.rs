@@ -162,6 +162,7 @@ impl Hub {
         let id = cmd["id"].as_u64().unwrap_or(0);
         let op = cmd["op"].as_str().unwrap_or_default().to_owned();
         let stream_id = cmd["streamId"].as_u64();
+        let mapping = cmd["mapping"].as_u64();
         let preview_token = matches!(
             op.as_str(),
             "preview" | "saveSegment" | "externalEdit" | "externalStop" | "fileTail"
@@ -182,6 +183,12 @@ impl Hub {
             ))
         .then(|| cmd["path"].clone());
         if let Err(e) = self.route(&op, id, &mut cmd) {
+            if op == "frp" {
+                (self.emit)(
+                    json!({"type":"frp","id":id,"mapping":mapping,"state":"error","error":e.to_string()}),
+                );
+                return;
+            }
             if let Some((request, token)) = block_edit {
                 (self.emit)(json!({"type":"fileError","id":id,"op":op,"path":path,
                     "blockEdit":request,"token":token,"text":format!("{e:#}")}));
@@ -256,6 +263,15 @@ impl Hub {
     fn route(&mut self, op: &str, id: u64, cmd: &mut Value) -> Result<()> {
         let emit = self.emit.clone();
         match op {
+            "chooseFrp" => {
+                let tool = cmd["tool"].as_str().unwrap_or_default().to_owned();
+                let storage = self.storage.clone();
+                self.rt.spawn_blocking(move || {
+                    if let Err(e) = crate::connection::frp::choose(&storage, &emit, &tool) {
+                        emit(json!({"type":"notice","text":e.to_string()}));
+                    }
+                });
+            }
             "choosePlugins" | "removePlugins" => {
                 let registry = self.plugins.clone();
                 let storage = self.storage.clone();
@@ -275,6 +291,7 @@ impl Hub {
                 let db = self.storage.lock().unwrap();
                 let init = json!({
                     "type":"init", "profiles":db.data.profiles, "options":db.data.options,
+                    "frpTools":db.data.frp_tools,
                     "savedPasswords":db.data.saved_passwords(),
                     "downloadPath":db.data.download_dir, "customDownload":db.data.download_dir.is_some(),
                     "commands":db.data.commands, "notes":db.data.notes, "groups":db.data.groups

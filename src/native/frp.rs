@@ -1,0 +1,926 @@
+//! Built-in FRP panel. Cards belong to one authenticated session. A reversal
+//! must wait for the old pair's shutdown acknowledgement before swapping roles.
+use super::{
+    icons::icon,
+    view::{bold, input_style, primary_style, rails, secondary_style},
+};
+use crate::i18n::tr;
+use iced::{
+    Alignment, Border, Color, Element, Fill, Point, Rectangle, Renderer, Theme, color, mouse,
+    widget::{
+        button, canvas, column, container, mouse_area, responsive, row, scrollable, space, text,
+        text_input, tooltip,
+    },
+};
+use serde_json::{Value, json};
+
+pub const TAB: &str = "extra-reef-frp";
+const BLUE: Color = color!(0x126cda);
+const GREEN: Color = color!(0x008274);
+const DIM: Color = color!(0x647991);
+const INK: Color = color!(0x16304c);
+const RED: Color = color!(0xbd3c40);
+type El<'a> = Element<'a, Msg>;
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Settings,
+    Pick(&'static str),
+    Detect,
+    Add(bool),
+    Local(String),
+    Remote(String),
+    Submit,
+    Cancel,
+    Grab(u64),
+    Drop(bool),
+    Copy(u64, bool),
+    Toggle(u64),
+    Remove(u64),
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum State {
+    Starting,
+    Running,
+    Stopping,
+    Reversing,
+    Stopped,
+    Error,
+}
+
+struct Card {
+    id: u64,
+    local: u16,
+    remote: u16,
+    to_server: bool,
+    state: State,
+    up: f64,
+    down: f64,
+    error: String,
+}
+
+fn address(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+impl Card {
+    fn start(&mut self) -> Value {
+        self.state = State::Starting;
+        self.up = 0.;
+        self.down = 0.;
+        self.error.clear();
+        json!({"op":"frp","action":"start","mapping":self.id,"local":self.local,
+            "remote":self.remote,"toServer":self.to_server})
+    }
+    fn stop(&mut self, reverse: bool) -> Value {
+        self.state = if reverse {
+            State::Reversing
+        } else {
+            State::Stopping
+        };
+        json!({"op":"frp","action":"stop","mapping":self.id})
+    }
+    fn inactive(&self) -> bool {
+        matches!(self.state, State::Stopped | State::Error)
+    }
+    fn stopping(&self) -> bool {
+        matches!(self.state, State::Stopping | State::Reversing)
+    }
+    fn endpoint(&self, local: bool, host: &str) -> String {
+        if local {
+            address("127.0.0.1", self.local)
+        } else {
+            address(host, self.remote)
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Panel {
+    pub attempted: bool,
+    tools: Value,
+    settings: bool,
+    error: String,
+    draft: Option<bool>,
+    local: String,
+    remote: String,
+    cards: Vec<Card>,
+    next: u64,
+    dragging: Option<u64>,
+    latency: Option<u64>,
+}
+
+impl Panel {
+    pub fn dragging(&self) -> bool {
+        self.dragging.is_some()
+    }
+    pub fn cancel_drag(&mut self) {
+        self.dragging = None;
+    }
+    pub fn disconnected(&mut self) {
+        self.cancel_drag();
+        self.latency = None;
+        for card in &mut self.cards {
+            card.state = State::Stopped;
+            card.error.clear();
+        }
+    }
+    pub fn receive(&mut self, event: &Value) -> Vec<Value> {
+        let state = event["state"].as_str().unwrap_or("");
+        match state {
+            "detected" => {
+                self.tools = event["tools"].clone();
+                self.error.clear();
+            }
+            "latency" => self.latency = event["ms"].as_u64(),
+            "error" if !event["mapping"].is_u64() => {
+                self.error = super::val(event, "error");
+                self.tools = json!({});
+            }
+            _ => {
+                let Some(card) = self.cards.iter_mut().find(|c| event["mapping"] == c.id) else {
+                    return vec![];
+                };
+                match state {
+                    "running" if card.state == State::Starting => card.state = State::Running,
+                    "traffic" if card.state == State::Running => {
+                        card.up = event["up"].as_f64().unwrap_or_default();
+                        card.down = event["down"].as_f64().unwrap_or_default();
+                    }
+                    "stopped" if card.state == State::Reversing => {
+                        card.to_server = !card.to_server;
+                        return vec![card.start()];
+                    }
+                    "stopped" if card.state == State::Stopping => card.state = State::Stopped,
+                    "error" => {
+                        card.state = State::Error;
+                        card.error = super::val(event, "error");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        vec![]
+    }
+
+    pub fn update(&mut self, msg: Msg, host: &str) -> Vec<Value> {
+        match msg {
+            Msg::Settings => self.settings = !self.settings,
+            Msg::Pick(tool) => return vec![json!({"op":"chooseFrp","tool":tool})],
+            Msg::Detect => {
+                self.tools = Value::Null;
+                self.error.clear();
+                return vec![json!({"op":"frp","action":"detect"})];
+            }
+            Msg::Add(direction) => {
+                self.draft = Some(direction);
+                self.local.clear();
+                self.remote.clear();
+                self.error.clear();
+                self.settings = false;
+            }
+            Msg::Cancel => {
+                self.draft = None;
+                self.error.clear();
+            }
+            Msg::Local(value) => self.local = value,
+            Msg::Remote(value) => self.remote = value,
+            Msg::Submit => {
+                let Some(to_server) = self.draft else {
+                    return vec![];
+                };
+                let port = |s: &str| s.trim().parse::<u16>().ok().filter(|n| *n > 0);
+                let (Some(local), Some(remote)) = (port(&self.local), port(&self.remote)) else {
+                    self.error = tr(
+                        "请输入 1–65535 的端口号",
+                        "Enter port numbers from 1 to 65535",
+                    )
+                    .into();
+                    return vec![];
+                };
+                if self
+                    .cards
+                    .iter()
+                    .any(|c| c.local == local && c.remote == remote)
+                {
+                    self.error = tr(
+                        "已有这组端口，可拖动卡片换向",
+                        "Ports already listed. Drag the card to reverse.",
+                    )
+                    .into();
+                    return vec![];
+                }
+                self.draft = None;
+                self.error.clear();
+                self.next += 1;
+                let mut card = Card {
+                    id: self.next,
+                    local,
+                    remote,
+                    to_server,
+                    state: State::Stopped,
+                    up: 0.,
+                    down: 0.,
+                    error: String::new(),
+                };
+                let cmd = card.start();
+                self.cards.push(card);
+                return vec![cmd];
+            }
+            Msg::Grab(id) => {
+                self.dragging = self
+                    .cards
+                    .iter()
+                    .find(|c| c.id == id && !c.stopping())
+                    .map(|c| c.id)
+            }
+            Msg::Drop(direction) => {
+                let Some(id) = self.dragging.take() else {
+                    return vec![];
+                };
+                if let Some(card) = self
+                    .cards
+                    .iter_mut()
+                    .find(|c| c.id == id && !c.stopping() && c.to_server != direction)
+                {
+                    if card.inactive() {
+                        card.to_server = direction;
+                        return vec![card.start()];
+                    }
+                    return vec![card.stop(true)];
+                }
+            }
+            Msg::Copy(id, local) => {
+                if let Some(card) = self.cards.iter().find(|c| c.id == id) {
+                    return vec![json!({"op":"copy","text":card.endpoint(local,host)})];
+                }
+            }
+            Msg::Toggle(id) => {
+                if let Some(card) = self.cards.iter_mut().find(|c| c.id == id && !c.stopping()) {
+                    return vec![if card.inactive() {
+                        card.start()
+                    } else {
+                        card.stop(false)
+                    }];
+                }
+            }
+            Msg::Remove(id) => self.cards.retain(|c| c.id != id || !c.inactive()),
+        }
+        vec![]
+    }
+}
+
+struct Arrows {
+    running: bool,
+    rates: [f64; 2],
+}
+#[derive(Default)]
+struct Motion {
+    last: Option<std::time::Instant>,
+    progress: [f32; 2],
+}
+impl canvas::Program<Msg> for Arrows {
+    type State = Motion;
+    fn update(
+        &self,
+        state: &mut Motion,
+        event: &canvas::Event,
+        _: Rectangle,
+        _: mouse::Cursor,
+    ) -> Option<canvas::Action<Msg>> {
+        let canvas::Event::Window(iced::window::Event::RedrawRequested(now)) = event else {
+            return None;
+        };
+        if !self.running || self.rates == [0., 0.] {
+            state.last = None;
+            return None;
+        }
+        let dt = state
+            .last
+            .replace(*now)
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32().min(0.1))
+            .unwrap_or(0.);
+        for (i, rate) in self.rates.iter().enumerate() {
+            let speed = 0.32 + (rate.log10().max(0.) as f32 * 0.22).min(1.2);
+            if *rate > 0. {
+                state.progress[i] = (state.progress[i] + speed * dt).fract();
+            }
+        }
+        Some(canvas::Action::request_redraw_at(
+            *now + std::time::Duration::from_millis(40),
+        ))
+    }
+    fn draw(
+        &self,
+        state: &Motion,
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut f = canvas::Frame::new(renderer, bounds.size());
+        let mid = bounds.width * 0.5;
+        let half = (mid - 3.).clamp(0., 73.);
+        for (i, (direction, y, tint)) in [(1., 4., BLUE), (-1., 13., GREEN)].into_iter().enumerate()
+        {
+            let tint = if self.running { tint } else { color!(0x9dabb9) };
+            let end = mid + half * direction;
+            let path = canvas::Path::new(|p| {
+                p.move_to(Point::new(mid - half * direction, y));
+                p.line_to(Point::new(end, y));
+                p.move_to(Point::new(end - 5. * direction, y - 3.));
+                p.line_to(Point::new(end, y));
+                p.line_to(Point::new(end - 5. * direction, y + 3.));
+            });
+            f.stroke(
+                &path,
+                canvas::Stroke::default().with_width(1.6).with_color(tint),
+            );
+            if self.running && self.rates[i] > 0. {
+                let dot = Point::new(mid + half * direction * (state.progress[i] * 2. - 1.), y);
+                f.fill(&canvas::Path::circle(dot, 3.9), tint.scale_alpha(0.18));
+                f.fill(&canvas::Path::circle(dot, 2.7), tint);
+            }
+        }
+        vec![f.into_geometry()]
+    }
+}
+
+fn small<'a>(name: &str, tint: Color, label: impl Into<String>, msg: Option<Msg>) -> El<'a> {
+    tooltip(
+        button(icon(name, 15, tint))
+            .padding([3, 5])
+            .style(button::text)
+            .on_press_maybe(msg),
+        text(label.into()).size(12),
+        tooltip::Position::Top,
+    )
+    .style(container::rounded_box)
+    .into()
+}
+
+impl Card {
+    fn port(&self, here: bool, host: &str) -> El<'static> {
+        let port = if here { self.local } else { self.remote };
+        column![
+            text(port.to_string())
+                .font(bold())
+                .size(21)
+                .color(if self.inactive() { DIM } else { INK }),
+            small(
+                "Copy",
+                if self.inactive() { DIM } else { BLUE },
+                format!("{} {}", tr("复制", "Copy"), self.endpoint(here, host)),
+                Some(Msg::Copy(self.id, here))
+            )
+        ]
+        .width(72)
+        .align_x(Alignment::Center)
+        .into()
+    }
+
+    fn view(&self, host: &str, latency: Option<u64>, dragging: bool) -> El<'_> {
+        let running = self.state == State::Running;
+        let rate = |n: f64| {
+            if running {
+                format!("{n:.1} kb/s")
+            } else {
+                "— kb/s".to_owned()
+            }
+        };
+        let traffic = column![
+            text(rate(self.up))
+                .color(if running { BLUE } else { DIM })
+                .size(11),
+            canvas(Arrows {
+                running,
+                rates: [self.up, self.down]
+            })
+            .width(Fill)
+            .height(17),
+            text(rate(self.down))
+                .color(if running { GREEN } else { DIM })
+                .size(11)
+        ]
+        .align_x(Alignment::Center)
+        .width(Fill);
+        let (label, tone) = match self.state {
+            State::Starting => (tr("启动中", "Starting"), BLUE),
+            State::Stopping => (tr("关闭中", "Stopping"), DIM),
+            State::Reversing => (tr("切换中", "Reversing"), BLUE),
+            State::Stopped => (tr("已暂停", "Paused"), DIM),
+            State::Error => (tr("失败", "Failed"), RED),
+            State::Running => (tr("已连接", "Active"), GREEN),
+        };
+        let start = self.inactive();
+        let time = if running {
+            latency
+                .map(|v| format!("SSH {v} ms"))
+                .unwrap_or_else(|| "SSH —".into())
+        } else {
+            String::new()
+        };
+        let mut actions = row![
+            text(label).size(12).color(tone),
+            text(time).size(11).color(DIM),
+            space().width(Fill),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(5);
+        if start {
+            actions = actions.push(small(
+                "Trash2",
+                DIM,
+                tr("移除", "Remove"),
+                Some(Msg::Remove(self.id)),
+            ));
+        }
+        // Keep the toggle under the pointer even as the remove action appears.
+        let actions = actions.push(small(
+            if start { "Play" } else { "Pause" },
+            if start { DIM } else { BLUE },
+            if start {
+                tr("启动", "Start")
+            } else {
+                tr("暂停", "Pause")
+            },
+            (!self.stopping()).then_some(Msg::Toggle(self.id)),
+        ));
+        let left = tr("本地", "Local");
+        let right = tr("服务器", "Server");
+        let tint = if !running {
+            DIM
+        } else if self.to_server {
+            BLUE
+        } else {
+            GREEN
+        };
+        let inactive = self.inactive();
+        let direction = row![
+            text(left).size(11).color(tint),
+            icon(
+                if self.to_server {
+                    "ArrowRight"
+                } else {
+                    "ArrowLeft"
+                },
+                17,
+                tint
+            ),
+            text(right).size(11).color(tint)
+        ]
+        .align_y(Alignment::Center)
+        .spacing(5);
+        let mut card = column![
+            actions,
+            row![self.port(true, host), traffic, self.port(false, host)]
+                .align_y(Alignment::Center)
+                .spacing(5),
+            container(direction).center_x(Fill)
+        ]
+        .spacing(1);
+        if !self.error.is_empty() {
+            card = card.push(text(&self.error).size(12).color(RED));
+        }
+        mouse_area(container(card).padding([3, 9]).width(Fill).style(move |_| {
+            container::Style::default()
+                .background(if dragging {
+                    color!(0xeaf4ff)
+                } else if inactive {
+                    color!(0xeff1f4)
+                } else {
+                    Color::WHITE
+                })
+                .border(Border::default().rounded(8).width(1).color(if dragging {
+                    BLUE
+                } else {
+                    color!(0xd4e1ef)
+                }))
+        }))
+        .on_press(Msg::Grab(self.id))
+        .interaction(if dragging {
+            mouse::Interaction::Grabbing
+        } else {
+            mouse::Interaction::Grab
+        })
+        .into()
+    }
+}
+
+impl Panel {
+    fn lane(&self, direction: bool, host: &str, height: f32) -> El<'_> {
+        let highlight = self
+            .dragging
+            .and_then(|id| self.cards.iter().find(|c| c.id == id))
+            .is_some_and(|c| c.to_server != direction);
+        let tint = if direction { BLUE } else { GREEN };
+        let label = if direction {
+            tr("本地 → 服务器", "Local → Server")
+        } else {
+            tr("服务器 → 本地", "Server → Local")
+        };
+        let cards: Vec<_> = self
+            .cards
+            .iter()
+            .filter(|c| c.to_server == direction)
+            .collect();
+        let head = row![
+            text(label).font(bold()).size(13).color(tint),
+            text(cards.len().to_string()).color(DIM).size(12),
+            space().width(Fill),
+            button(
+                row![
+                    icon("Plus", 14, tint),
+                    text(tr("添加映射", "Add")).size(12).color(tint)
+                ]
+                .spacing(3)
+                .align_y(Alignment::Center)
+            )
+            .style(button::text)
+            .padding([2, 6])
+            .on_press(Msg::Add(direction))
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center);
+        let mut body = column![].spacing(6);
+        if cards.is_empty() {
+            let hint = if highlight {
+                tr("松开后切换方向并启动", "Drop to reverse and start")
+            } else if direction {
+                tr(
+                    "将本机服务映射到服务器对外端口",
+                    "Expose a local service on the server",
+                )
+            } else {
+                tr(
+                    "通过本机回环地址访问服务器服务",
+                    "Access a server service on localhost",
+                )
+            };
+            body = body.push(
+                container(
+                    text(hint)
+                        .size(12)
+                        .color(if highlight { tint } else { DIM }),
+                )
+                .center_x(Fill)
+                .center_y(59)
+                .style(move |_| {
+                    container::Style::default()
+                        .background(color!(0xf7fafd))
+                        .border(
+                            Border::default()
+                                .rounded(7)
+                                .color(if highlight { tint } else { color!(0xdce6f2) })
+                                .width(1),
+                        )
+                }),
+            );
+        }
+        for pair in cards.chunks(2) {
+            let mut line = row![].spacing(9);
+            for card in pair {
+                line = line.push(card.view(host, self.latency, self.dragging == Some(card.id)));
+            }
+            if pair.len() == 1 {
+                line = line.push(space().width(Fill));
+            }
+            body = body.push(line);
+        }
+        // Each direction scrolls independently. The other drop target stays
+        // within reach even when one direction has many mappings.
+        let content = column![
+            head,
+            container(scrollable(body).style(rails).width(Fill)).max_height(height)
+        ]
+        .spacing(2);
+        mouse_area(
+            container(content)
+                .width(Fill)
+                .padding([1, 6])
+                .style(move |_| {
+                    container::Style::default()
+                        .background(if highlight {
+                            color!(0xdfedff)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .border(Border::default().rounded(9).width(1).color(if highlight {
+                            tint
+                        } else {
+                            Color::TRANSPARENT
+                        }))
+                }),
+        )
+        .on_release(Msg::Drop(direction))
+        .into()
+    }
+
+    pub fn view<'a>(&'a self, local: &'a Value, host: &'a str) -> El<'a> {
+        responsive(move |size| self.layout(local, host, ((size.height - 77.) / 2.).max(94.))).into()
+    }
+
+    fn layout<'a>(&'a self, local: &'a Value, host: &str, height: f32) -> El<'a> {
+        let count = |v: &Value| {
+            ["frpc", "frps"]
+                .iter()
+                .filter(|&&k| v[k].is_string())
+                .count()
+        };
+        let summary = if self.tools.is_null() {
+            tr("正在检测服务器…", "Detecting server tools…").to_owned()
+        } else {
+            format!(
+                "{} {}/2   ·   {} {}/2",
+                tr("本机", "Local"),
+                count(local),
+                tr("服务器", "Server"),
+                count(&self.tools)
+            )
+        };
+        let top = row![
+            icon("ArrowRightLeft", 16, BLUE),
+            text(summary).size(12).color(DIM),
+            small(
+                "RefreshCw",
+                DIM,
+                tr("重新检测", "Detect again"),
+                Some(Msg::Detect)
+            ),
+            space().width(Fill),
+            text(if self.dragging() {
+                tr("拖到另一排切换方向", "Drop in the other row to reverse")
+            } else {
+                tr(
+                    "TCP  ·  跨排拖动换向",
+                    "TCP  ·  Drag between rows to reverse",
+                )
+            })
+            .size(12)
+            .color(DIM),
+            button(
+                row![
+                    icon("Settings", 14, BLUE),
+                    text(tr("程序路径", "Tools")).size(12)
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center)
+            )
+            .style(secondary_style)
+            .padding([3, 7])
+            .on_press(Msg::Settings)
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        let mut area = column![container(top).padding([0, 7])].spacing(2);
+        if self.settings {
+            for tool in ["frpc", "frps"] {
+                let path = |v: &Value| {
+                    v[tool]
+                        .as_str()
+                        .unwrap_or(tr("未找到", "Not found"))
+                        .to_owned()
+                };
+                let lp = local[tool].as_str().unwrap_or(tr("点击选择", "Choose…"));
+                let rp = path(&self.tools);
+                area = area.push(
+                    row![
+                        text(tool).font(bold()).size(13).color(INK),
+                        button(text(format!("{}  {lp}", tr("本机", "Local"))).size(12))
+                            .style(secondary_style)
+                            .width(Fill)
+                            .on_press(Msg::Pick(tool)),
+                        text(format!("{}  {rp}", tr("服务器", "Server")))
+                            .width(Fill)
+                            .size(12)
+                            .color(DIM),
+                    ]
+                    .align_y(Alignment::Center)
+                    .padding([0, 7])
+                    .spacing(8),
+                );
+            }
+        }
+        if let Some(direction) = self.draft {
+            let hint = if direction {
+                tr("本机服务", "Local service")
+            } else {
+                tr("本地监听", "Local listener")
+            };
+            let remote = if direction {
+                tr("服务器对外端口", "Public server port")
+            } else {
+                tr("服务器服务", "Server service")
+            };
+            area = area.push(
+                row![
+                    text_input(hint, &self.local)
+                        .size(13)
+                        .style(input_style)
+                        .on_input(Msg::Local)
+                        .on_submit(Msg::Submit),
+                    icon(if direction { "ArrowRight" } else { "ArrowLeft" }, 17, BLUE),
+                    text_input(remote, &self.remote)
+                        .size(13)
+                        .style(input_style)
+                        .on_input(Msg::Remote)
+                        .on_submit(Msg::Submit),
+                    button(text(tr("启动", "Start")).size(13))
+                        .style(primary_style)
+                        .on_press(Msg::Submit),
+                    small("X", DIM, tr("取消", "Cancel"), Some(Msg::Cancel))
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .padding([0, 7]),
+            );
+        }
+        if !self.error.is_empty() {
+            area = area.push(text(&self.error).size(12).color(RED));
+        }
+        area = area
+            .push(self.lane(true, host, height))
+            .push(self.lane(false, host, height));
+        scrollable(
+            container(area)
+                .padding([2, 6])
+                .width(Fill)
+                .style(|_| container::Style::default().background(color!(0xf1f6fc))),
+        )
+        .style(rails)
+        .height(Fill)
+        .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const HOST: &str = "203.0.113.8";
+
+    fn add(p: &mut Panel, here: u16, there: u16, to_server: bool) -> Value {
+        p.update(Msg::Add(to_server), HOST);
+        p.update(Msg::Local(here.to_string()), HOST);
+        p.update(Msg::Remote(there.to_string()), HOST);
+        p.update(Msg::Submit, HOST).remove(0)
+    }
+
+    #[test]
+    fn frp_card_uses_one_toggle_and_waits_for_stop_before_reversing() {
+        let mut p = Panel::default();
+        assert_eq!(add(&mut p, 336, 99, true)["action"], "start");
+        p.receive(&json!({"state":"running","mapping":1}));
+        p.update(Msg::Grab(1), HOST);
+        assert!(p.update(Msg::Drop(true), HOST).is_empty());
+        p.update(Msg::Grab(1), HOST);
+        assert_eq!(
+            p.update(Msg::Drop(false), HOST),
+            [json!({"op":"frp","action":"stop","mapping":1})]
+        );
+        assert!(p.cards[0].to_server && p.cards[0].state == State::Reversing);
+        assert!(p.update(Msg::Toggle(1), HOST).is_empty());
+        assert!(
+            p.receive(&json!({"state":"running","mapping":1}))
+                .is_empty()
+        );
+        let next = p.receive(&json!({"state":"stopped","mapping":1}));
+        assert_eq!(
+            next,
+            [
+                json!({"op":"frp","action":"start","local":336,"remote":99,"mapping":1,"toServer":false})
+            ]
+        );
+        assert!(
+            p.receive(&json!({"state":"stopped","mapping":1}))
+                .is_empty()
+        );
+        assert_eq!(
+            p.update(Msg::Copy(1, true), HOST)[0]["text"],
+            "127.0.0.1:336"
+        );
+        assert_eq!(
+            p.update(Msg::Copy(1, false), HOST)[0]["text"],
+            "203.0.113.8:99"
+        );
+        assert_eq!(p.update(Msg::Copy(1, false), "::1")[0]["text"], "[::1]:99");
+        p.receive(&json!({"state":"running","mapping":1}));
+        assert_eq!(p.update(Msg::Toggle(1), HOST)[0]["action"], "stop");
+        assert!(
+            p.receive(&json!({"state":"stopped","mapping":1}))
+                .is_empty()
+        );
+        assert!(p.cards[0].state == State::Stopped);
+        assert_eq!(p.update(Msg::Toggle(1), HOST)[0]["action"], "start");
+        p.update(Msg::Grab(1), HOST);
+        p.update(Msg::Drop(true), HOST);
+        assert!(
+            p.receive(&json!({"state":"error","mapping":1,"error":"stop unconfirmed"}))
+                .is_empty()
+        );
+        assert!(!p.cards[0].to_server && p.cards[0].state == State::Error);
+        p.update(Msg::Remove(1), HOST);
+        assert!(p.cards.is_empty());
+    }
+
+    #[test]
+    fn frp_layout_and_mouse_drop_use_distinct_lanes() {
+        use iced::{
+            Event, Size,
+            advanced::{
+                clipboard,
+                renderer::{Headless, Style},
+            },
+            window,
+        };
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        let mut p = Panel::default();
+        let tools = json!({"frpc":"frpc","frps":"frps"});
+        p.tools = tools.clone();
+        p.latency = Some(32);
+        for (here, there, dir) in [
+            (336, 99, true),
+            (3000, 8080, true),
+            (8081, 3001, false),
+            (6380, 6379, false),
+        ] {
+            let id = add(&mut p, here, there, dir)["mapping"].as_u64().unwrap();
+            p.receive(&json!({"state":"running","mapping":id}));
+            p.receive(&json!({"state":"traffic","mapping":id,"up":17.5 * id as f64,"down":142.8 * id as f64}));
+        }
+        p.cards[1].state = State::Stopped;
+        let mut r = iced::Renderer::new(crate::native::ui_font(), iced::Pixels(14.));
+        let size = Size::new(1040., 310.);
+        let mut cache = Cache::new();
+        for (position, event) in [
+            (
+                Point::new(209., 99.),
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+            ),
+            (
+                Point::new(209., 225.),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ),
+        ] {
+            let mut ui = UserInterface::build(p.view(&tools, HOST), size, cache, &mut r);
+            let mut out = vec![];
+            let cursor = mouse::Cursor::Available(position);
+            let _ = ui.update(
+                &[
+                    Event::Window(window::Event::RedrawRequested(std::time::Instant::now())),
+                    Event::Mouse(mouse::Event::CursorMoved { position }),
+                    Event::Mouse(event),
+                ],
+                cursor,
+                &mut r,
+                &mut clipboard::Null,
+                &mut out,
+            );
+            ui.draw(&mut r, &Theme::Light, &Style::default(), cursor);
+            if !p.dragging()
+                && let Some(dir) = std::env::var_os("REEFSSH_RENDER_DIR")
+            {
+                std::fs::write(
+                    std::path::PathBuf::from(dir).join("frp.rgba"),
+                    r.screenshot(Size::new(1040, 310), 1., Color::WHITE),
+                )
+                .unwrap();
+            }
+            cache = ui.into_cache();
+            for msg in out {
+                p.update(msg, HOST);
+            }
+        }
+        assert!(p.cards[0].state == State::Reversing);
+        // Repeated clicks at one point must never land on Remove.
+        let position = Point::new(1006., 62.);
+        for (action, state) in [
+            ("start", "running"),
+            ("stop", "stopped"),
+            ("start", "running"),
+        ] {
+            let mut ui = UserInterface::build(p.view(&tools, HOST), size, cache, &mut r);
+            let mut out = vec![];
+            let _ = ui.update(
+                &[
+                    Event::Window(window::Event::RedrawRequested(std::time::Instant::now())),
+                    Event::Mouse(mouse::Event::CursorMoved { position }),
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                ],
+                mouse::Cursor::Available(position),
+                &mut r,
+                &mut clipboard::Null,
+                &mut out,
+            );
+            cache = ui.into_cache();
+            assert!(matches!(out.as_slice(), [Msg::Toggle(2)]), "{out:?}");
+            assert_eq!(p.update(out.pop().unwrap(), HOST)[0]["action"], action);
+            p.receive(&json!({"state":state,"mapping":2}));
+        }
+    }
+}

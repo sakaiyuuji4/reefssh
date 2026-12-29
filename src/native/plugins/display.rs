@@ -129,14 +129,17 @@ impl Plugins {
             .padding(12)
             .into();
         }
-        if self.catalog.is_empty() {
-            body = body.push(
-                text(tr("未加载插件", "No plugins loaded"))
-                    .size(13)
-                    .color(color!(0x627c99)),
-            );
-        }
-        for (key, p) in &self.catalog {
+        let frp = crate::native::frp::TAB.to_owned();
+        for (key, name, title) in std::iter::once((
+            &frp,
+            "FRP",
+            tr("双向端口映射 · 内置", "Two-way port mapping · Built in"),
+        ))
+        .chain(
+            self.catalog
+                .iter()
+                .map(|(key, p)| (key, p.name.as_str(), p.title.as_str())),
+        ) {
             let enabled = self.enabled.contains(key);
             let open = if enabled {
                 Msg::Select(key.clone())
@@ -152,8 +155,8 @@ impl Plugins {
                 row![
                     button(
                         column![
-                            text(&p.name).size(14),
-                            text(&p.title).size(12).color(color!(0x637b94))
+                            text(name).size(14),
+                            text(title).size(12).color(color!(0x637b94))
                         ]
                         .spacing(2)
                     )
@@ -198,7 +201,7 @@ impl Plugins {
         container(
             scrollable(body.push(tools).padding([11, 14]))
                 .style(rails)
-                .height(116. + (self.catalog.len().min(5) as f32 * 54.)),
+                .height(116. + ((self.catalog.len() + 1).min(5) as f32 * 54.)),
         )
         .width(Fill)
         .into()

@@ -1,6 +1,7 @@
 mod commands;
 mod files;
 mod fonts;
+mod frp;
 mod icons;
 mod monitor;
 mod plugin_terminal;
@@ -149,6 +150,8 @@ enum Phase {
 }
 
 struct Session {
+    frp: frp::Panel,
+    peer: String,
     profile: Profile,
     key: String,
     phase: Phase,
@@ -179,6 +182,8 @@ impl Session {
         let mut monitor = monitor::Monitor::default();
         monitor.configure(&key, o, &init["notes"]);
         Self {
+            frp: frp::Panel::default(),
+            peer: profile.host.clone(),
             profile,
             key,
             phase: Phase::Connecting,
@@ -303,6 +308,7 @@ enum Toggle {
 }
 #[derive(Clone)]
 enum Msg {
+    Frp(u64, frp::Msg),
     Events(Arc<Vec<Value>>),
     RenameAfter(u64, Instant),
     PreviewExported(Option<String>),
@@ -470,7 +476,7 @@ impl App {
             iced::Event::Window(window::Event::Resized(size)) => Some(Msg::Resize(size)),
             _ => None,
         })];
-        if self.drag.is_some() {
+        if self.drag.is_some() || self.current().is_some_and(|s| s.frp.dragging()) {
             subs.push(event::listen_with(|e, _, _| match e {
                 iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Msg::Drag(position))
@@ -487,7 +493,9 @@ impl App {
         } else if let Some(interval) = foreground.and_then(|s| s.files.live_interval()) {
             Some(interval)
         } else if self.toast.is_some()
-            || foreground.is_some_and(|s| !s.files.overlay_open() && s.pane.starts_with("extra-"))
+            || foreground.is_some_and(|s| {
+                !s.files.overlay_open() && s.pane.starts_with("extra-") && s.pane != frp::TAB
+            })
         {
             Some(Duration::from_secs(1))
         } else {
@@ -1217,6 +1225,7 @@ impl App {
             }
         }
         match kind {
+            "frpTools" => self.init["frpTools"] = m["frpTools"].clone(),
             "init" => {
                 Language::from_code(m["options"]["language"].as_str()).activate();
                 out.extend(self.plugins.receive(0, &m));
@@ -1357,6 +1366,7 @@ impl App {
                 let low = self.low();
                 let s = self.sessions.get_mut(&id).unwrap();
                 match kind {
+                    "frp" if s.phase == Phase::Ready => out.extend(s.frp.receive(&m)),
                     "cdOrigin" | "cdTarget" if low => {}
                     "streamData" => out.extend(s.files.receive(&m)),
                     "output" => {
@@ -1369,6 +1379,9 @@ impl App {
                         }
                     }
                     "ready" => {
+                        if let Some(address) = m["peer"].as_str() {
+                            s.peer = address.to_owned();
+                        }
                         s.phase = Phase::Ready;
                         out.extend(s.transfers.receive(&m));
                         let (cols, rows) = s.term.size();
@@ -1378,6 +1391,7 @@ impl App {
                         }
                     }
                     "closed" => {
+                        s.frp.disconnected();
                         s.phase = Phase::Closed;
                         if self
                             .plugin_terminal
@@ -1670,6 +1684,7 @@ impl App {
             return Task::none();
         }
         let sid = self.active;
+        let frp_enabled = self.plugins.frp_enabled();
         if self.prompt.is_none()
             && self.plugin_terminal.is_some()
             && !matches!(
@@ -1900,6 +1915,7 @@ impl App {
                 self.drag = None;
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     s.files.cancel_click();
+                    s.frp.cancel_drag();
                 }
             }
             Msg::Resize(sz) => self.size = sz,
@@ -1968,6 +1984,15 @@ impl App {
                     out = s.transfers.update(m)
                 }
             }
+            Msg::Frp(id, m) if sid == id && frp_enabled && self.bottom_visible() => {
+                if let Some(s) = self.sessions.get_mut(&id)
+                    && s.pane == frp::TAB
+                    && s.phase == Phase::Ready
+                {
+                    self.term_focus = false;
+                    out = s.frp.update(m, &s.peer);
+                }
+            }
             Msg::Plugin(id, m) if sid == id => {
                 self.term_focus = false;
                 out = self.plugins.update(id, m);
@@ -1975,6 +2000,26 @@ impl App {
             _ => {}
         }
         self.dispatch(sid, out);
+        let enabled = self.plugins.frp_enabled();
+        let low = self.low();
+        for (&id, s) in &mut self.sessions {
+            if id != self.active || s.pane != frp::TAB || low {
+                s.frp.cancel_drag();
+            }
+            if s.phase != Phase::Ready {
+                continue;
+            }
+            if frp_enabled && !enabled {
+                s.frp = frp::Panel::default();
+                if s.pane == frp::TAB {
+                    s.pane = "files".into();
+                }
+                let _ = self.tx.send(json!({"op":"frp","id":id,"action":"stopAll"}));
+            } else if enabled && !low && !s.frp.attempted {
+                s.frp.attempted = true;
+                let _ = self.tx.send(json!({"op":"frp","id":id,"action":"detect"}));
+            }
+        }
         if !self.prompts.is_empty() {
             self.next_prompt();
         }

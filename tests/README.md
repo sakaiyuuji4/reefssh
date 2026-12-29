@@ -33,6 +33,8 @@ sh tests/safe_save_test.sh
 
 ### SSH 和 SFTP 回环
 
+可选的 FRP 测试需将 `REEFSSH_TEST_FRP_DIR` 设为含有可信 `frpc` 和 `frps` 的绝对目录。运行 `cargo test --release --locked frp -- --include-ignored --nocapture` 检查两个方向的启动、数据往返、速率和关闭。测试服务把监听限定在回环地址，使用隔离配置，不读取用户的 frp 配置。未指定目录时跳过真实进程测试。
+
 回环测试服务器使用 Node.js 和 `ssh2`。macOS 将 `npm.cmd` 换成 `npm`，先用 `mkdir -p .build` 创建目录。
 
 ```powershell

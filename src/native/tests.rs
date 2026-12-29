@@ -390,6 +390,33 @@ fn draw(app: &mut App, r: &mut iced::Renderer, cache: &mut Cache, tag: &str) {
     }
 }
 #[test]
+fn frp_is_opt_in_and_detects_once_for_each_connected_server() {
+    let (mut app, rx) = client();
+    let id = connect(&mut app);
+    step(&mut app, Msg::Tick);
+    assert!(!rx.try_iter().any(|v| v["op"] == "frp"));
+    step(
+        &mut app,
+        Msg::Plugin(id, plugins::Msg::Enable(frp::TAB.into())),
+    );
+    assert_eq!(app.current().unwrap().pane, frp::TAB);
+    assert_eq!(rx.try_iter().filter(|v| v["action"] == "detect").count(), 1);
+    for _ in 0..3 {
+        step(&mut app, Msg::Tick);
+    }
+    assert!(!rx.try_iter().any(|v| v["op"] == "frp"));
+    step(
+        &mut app,
+        Msg::Plugin(id, plugins::Msg::Remove(frp::TAB.into())),
+    );
+    assert!(
+        rx.try_iter()
+            .any(|v| v["op"] == "frp" && v["action"] == "stopAll")
+    );
+    assert_eq!(app.current().unwrap().pane, "files");
+}
+
+#[test]
 fn binary_log_stays_closed_and_shows_a_notice_without_retrying() {
     let (mut app, rx) = client();
     let id = connect(&mut app);

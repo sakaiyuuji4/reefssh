@@ -163,6 +163,10 @@ fn open(pane: &str) -> Value {
 }
 
 impl Plugins {
+    pub fn frp_enabled(&self) -> bool {
+        self.enabled.iter().any(|key| key == super::frp::TAB)
+    }
+
     pub fn identify(&mut self, id: u64, host: &str, port: u16) {
         self.hosts.insert(id, (host.to_owned(), port));
     }
@@ -170,7 +174,13 @@ impl Plugins {
     pub fn tabs(&self) -> Vec<(String, String)> {
         self.enabled
             .iter()
-            .filter_map(|k| self.catalog.get(k).map(|p| (k.clone(), p.name.clone())))
+            .filter_map(|k| {
+                if k == super::frp::TAB {
+                    Some((k.clone(), "FRP".into()))
+                } else {
+                    self.catalog.get(k).map(|p| (k.clone(), p.name.clone()))
+                }
+            })
             .collect()
     }
 
@@ -229,7 +239,7 @@ impl Plugins {
             }
             Msg::Choose => vec![json!({"op":"choosePlugins"})],
             Msg::Disconnect => vec![json!({"op":"removePlugins"})],
-            Msg::Enable(key) if self.catalog.contains_key(&key) => {
+            Msg::Enable(key) if key == super::frp::TAB || self.catalog.contains_key(&key) => {
                 if !self.enabled.contains(&key) {
                     if self.enabled.len() >= 24 {
                         return vec![toast(tr(
@@ -280,6 +290,9 @@ impl Plugins {
         match m["type"].as_str().unwrap_or_default() {
             "localPlugin" if id == 0 => {
                 let meta = &m["meta"];
+                if format!("extra-{}", scalar(&meta["tab"])) == super::frp::TAB {
+                    return vec![];
+                }
                 let Ok(view) = serde_json::from_value::<View>(m["view"].clone()) else {
                     return vec![toast(tr("无法加载插件视图", "Could not load plugin view"))];
                 };
@@ -320,7 +333,9 @@ impl Plugins {
                     .filter_map(Value::as_str)
                     .take(24)
                 {
-                    if self.catalog.contains_key(key) && !self.enabled.iter().any(|k| k == key) {
+                    if (key == super::frp::TAB || self.catalog.contains_key(key))
+                        && !self.enabled.iter().any(|k| k == key)
+                    {
                         self.enabled.push(key.into());
                     }
                 }

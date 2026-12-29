@@ -708,6 +708,7 @@ function server(hostKey) {
     });
     client.on('ready', () => {
       const state = { cwd: HOME };
+      const frp = process.env.REEFSSH_TEST_FRP_DIR && require('./frp_fixture.cjs')(client, folder);
       client.on('session', (accept) => {
         const session = accept(),
           pty = { rows: 24, cols: 80 };
@@ -727,6 +728,7 @@ function server(hostKey) {
           sftpServer(ok());
         });
         session.on('exec', (ok, no, info) => {
+          if (frp && info.command.startsWith('# REEFSSH_FRP_')) return frp(ok(), info.command);
           if (info.command.startsWith('# REEFSSH_FILE_TAIL_V1\n')) {
             tailStarts++;
             if (rejectTail || info.command.includes(previewPath) ||

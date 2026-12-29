@@ -27,6 +27,7 @@ use tokio::{
 use zeroize::Zeroizing;
 
 mod agent;
+pub(crate) mod frp;
 mod interactive;
 mod plugin_terminal;
 mod stop_process;
@@ -74,6 +75,7 @@ impl MonitorOptions {
     }
 }
 pub struct Connection {
+    frp: mpsc::Sender<Value>,
     input: mpsc::Sender<Value>,
     file: mpsc::Sender<Value>,
     external: mpsc::Sender<Value>,
@@ -99,6 +101,7 @@ impl Drop for Connection {
 }
 
 pub(crate) struct Server {
+    forwards: frp::Forwards,
     verified: Arc<std::sync::OnceLock<String>>,
     endpoint: String,
     trust: Option<oneshot::Receiver<bool>>,
@@ -108,6 +111,21 @@ pub(crate) struct Server {
 
 impl client::Handler for Server {
     type Error = anyhow::Error;
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        address: &str,
+        port: u32,
+        origin: &str,
+        _: u32,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<()> {
+        self.forwards
+            .accept(channel, address, port, origin, reply)
+            .await;
+        Ok(())
+    }
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool> {
         let key = key.public_key();
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
@@ -167,6 +185,7 @@ impl client::Handler for Server {
 }
 
 struct Worker {
+    frp: mpsc::Receiver<Value>,
     emit: Emit,
     prompt: Option<SecretPrompt>,
     input: mpsc::Receiver<Value>,
@@ -194,6 +213,7 @@ impl Connection {
         cmd: &Value,
     ) -> Self {
         let (tx, rx) = mpsc::channel(512);
+        let (frp, frp_rx) = mpsc::channel(32);
         // A single live preview can have one unacknowledged frame and one
         // stop in flight. Reserve both slots even under heavy file activity.
         let (ftx, frx) = mpsc::channel(16 + 2);
@@ -225,6 +245,7 @@ impl Connection {
         let grant = (prompt.is_none() && cmd["rememberPassword"] == true && p.uses_password())
             .then(|| PasswordGrant::capture(&store, &p.id()));
         let server = Server {
+            forwards: Default::default(),
             verified: Default::default(),
             endpoint: p.endpoint(),
             trust: Some(check),
@@ -232,6 +253,7 @@ impl Connection {
             emit: emit.clone(),
         };
         let worker = Worker {
+            frp: frp_rx,
             emit: emit.clone(),
             prompt: prompt.clone(),
             input: rx,
@@ -257,6 +279,7 @@ impl Connection {
             emit(json!({"type":"closed","text":msg}));
         });
         Self {
+            frp,
             input: tx,
             file: ftx,
             external,
@@ -295,6 +318,9 @@ impl Connection {
     }
     pub fn dispatch(&mut self, mut cmd: Value) -> Result<()> {
         match cmd["op"].as_str().unwrap_or_default() {
+            "frp" => self.frp.try_send(cmd).map_err(|_| {
+                anyhow::anyhow!(tr("FRP 请求队列已满或已断开", "FRP disconnected or busy"))
+            })?,
             "checkForeground" => {
                 let probe = cmd["probe"].as_u64().unwrap_or_default();
                 if let Err(mpsc::error::TrySendError::Closed(_)) = self.foreground.try_send(probe) {
@@ -499,6 +525,7 @@ impl Worker {
         (cols, rows): (u32, u32),
     ) -> Result<()> {
         let Self {
+            frp,
             emit,
             prompt,
             mut input,
@@ -516,6 +543,8 @@ impl Worker {
             settings,
         } = self;
         let account = p.id();
+        let forwards = server.forwards.clone();
+        let frp_store = server.store.clone();
         let storage = server.store.clone();
         let verified = server.verified.clone();
         let transfers_root = server.store.lock().unwrap().transfer_dir();
@@ -534,6 +563,7 @@ impl Worker {
             "Could not connect. Check the host and port.",
         ))?;
         socket.set_nodelay(true)?;
+        let peer = socket.peer_addr()?.ip();
         let mut session = timeout(
             Duration::from_secs(125),
             client::connect_stream(Arc::new(config), socket, server),
@@ -762,7 +792,7 @@ impl Worker {
             credit.try_acquire()?.forget();
             emit(terminal_output(startup));
         }
-        emit(json!({"type":"ready"}));
+        emit(json!({"type":"ready","peer":peer}));
         let terminal_settings = settings.clone();
         let terminal = async {
             // Only throttle reading output. Even with all credits in use,
@@ -887,6 +917,7 @@ impl Worker {
         };
         tokio::select! {
             result=terminal=>result,
+            _=frp::serve(&session, frp, frp_store, forwards, &emit)=>Ok(()),
             _=foreground_loop=>Ok(()),
             _=stop_loop=>Ok(()),
             _=stream::serve(&session, streams, &emit)=>Ok(()),

@@ -221,6 +221,8 @@ impl CommandGroup {
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub frp_tools: BTreeMap<String, PathBuf>,
     pub plugin_source: Option<crate::components::Source>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub plugin_autoload_disabled: bool,

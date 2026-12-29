@@ -2355,3 +2355,85 @@ async fn saved_password_requires_opt_in_valid_login_matching_identity_and_host_k
         assert!(!sent.contains(secret), "credential exposed to the UI");
     }
 }
+
+#[tokio::test]
+#[ignore = "requires Node, ssh2 and REEFSSH_TEST_FRP_DIR with the official frpc and frps binaries"]
+async fn frp_live_bidirectional_tcp_over_loopback_ssh() {
+    use tokio::{
+        io::AsyncReadExt,
+        net::{TcpListener, TcpStream},
+    };
+    let Some(dir) = std::env::var_os("REEFSSH_TEST_FRP_DIR") else {
+        return;
+    };
+    let mut h = Harness::new().await;
+    for role in ["frpc", "frps"] {
+        let path = PathBuf::from(&dir).join(format!("{role}{}", std::env::consts::EXE_SUFFIX));
+        h.storage
+            .lock()
+            .unwrap()
+            .data
+            .frp_tools
+            .insert(role.into(), path);
+    }
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    let result = h
+        .request(json!({"op":"frp","action":"detect"}), "frp")
+        .await;
+    assert_eq!(result["tools"]["frpc"], "/test/frpc");
+    async fn wait_for(h: &mut Harness, status: &str) -> Value {
+        timeout(Duration::from_secs(24), async {
+            loop {
+                let reply = h.event("frp").await;
+                assert_ne!(reply["state"], "error", "{reply}");
+                if reply["state"] == status {
+                    return reply;
+                }
+            }
+        })
+        .await
+        .expect("FRP state timeout")
+    }
+    let addr = "127.0.0.1";
+    let a = TcpListener::bind((addr, 0)).await.unwrap();
+    let b = TcpListener::bind((addr, 0)).await.unwrap();
+    let local = a.local_addr().unwrap().port();
+    let remote = b.local_addr().unwrap().port();
+    drop((a, b));
+    for direction in [true, false] {
+        let (source, listener) = if direction {
+            (local, remote)
+        } else {
+            (remote, local)
+        };
+        let target = TcpListener::bind((addr, source)).await.unwrap();
+        h.send(json!({"op":"frp","action":"start","mapping":1,"local":local,"remote":remote,"toServer":direction}));
+        wait_for(&mut h, "running").await;
+        timeout(Duration::from_secs(5), async {
+            let mut user = TcpStream::connect((addr, listener)).await.unwrap();
+            let (mut service, _) = target.accept().await.unwrap();
+            let mut data = [0; 4096];
+            user.write_all(&[42; 4096]).await.unwrap();
+            service.read_exact(&mut data).await.unwrap();
+            assert_eq!(data, [42; 4096]);
+            service.write_all(b"response").await.unwrap();
+            user.read_exact(&mut data[..8]).await.unwrap();
+            assert_eq!(&data[..8], b"response");
+        })
+        .await
+        .expect("FRP TCP transfer timed out");
+        let sample = wait_for(&mut h, "traffic").await;
+        assert!(
+            sample["up"].as_f64().unwrap() > 0. && sample["down"].as_f64().unwrap() > 0.,
+            "{sample}"
+        );
+        eprintln!(
+            "FRP toServer={direction} measured {} / {} kb/s",
+            sample["up"], sample["down"]
+        );
+        h.send(json!({"op":"frp","action":"stop","mapping":1}));
+        wait_for(&mut h, "stopped").await;
+        assert!(TcpStream::connect((addr, listener)).await.is_err());
+    }
+}

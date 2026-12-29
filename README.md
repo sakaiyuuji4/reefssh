@@ -140,6 +140,21 @@ Choose **New group**, name it, and enter one or more commands. Use the folder op
 
 **Only send commands at an idle shell prompt.** The command bar, history, and saved groups block execution when a full-screen terminal app is detected. Other programs may still be waiting for input.
 
+## FRP port mapping
+
+Connect to a server and choose **+ → FRP → Add** in the lower pane. This optional component is built in. Install TOML-compatible [frp binaries](https://github.com/fatedier/frp/releases) separately. Select trusted local executables in **Tools**. ReefSSH remembers these paths and checks PATH and common installation locations on each connected server while the component is enabled.
+
+| Add a mapping in | Local tool | Server tool | Local port 336 and server port 99 |
+| --- | --- | --- | --- |
+| Top row · Local → Server | frpc | frps | Server listens on `0.0.0.0:99` for the local service on `127.0.0.1:336` |
+| Bottom row · Server → Local | frps | frpc | Local listener on `127.0.0.1:336` for the server service on `127.0.0.1:99` |
+
+**Top-row listeners can expose a service publicly.** Control access through your firewall and security groups. The component uses TCP and requires SSH exec and TCP forwarding in the chosen direction. It carries the control connection over SSH. Each mapping owns separate temporary configuration and processes. ReefSSH does not modify existing frp services, elevate privileges or change firewall rules.
+
+Copy the loopback or SSH peer address with its port below either number. The button at the top right toggles pause and start. Drag across rows to stop the original mapping, wait for shutdown and start the opposite direction with the same port numbers. An existing service may still occupy the new listening port. Pause a mapping to remove it. Switching tabs keeps it active. Removing FRP or disconnecting ends the mappings. They are scoped to the session.
+
+Blue shows upload and green shows download from the local machine. Rates are sampled once per second in kilobits per second, including frp protocol traffic. SSH latency is the session round-trip time. An active mapping indicates successful registration and does not check the availability of the source service.
+
 ## External plugins
 
 The terminal, monitors, file browser and commands are built in. The repository’s [plugins](plugins/) directory contains five optional plugins, distributed separately from the installers. Plugins can supply their own labels and messages.
