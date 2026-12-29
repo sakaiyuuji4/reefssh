@@ -443,6 +443,7 @@ impl Hub {
                     let language = Language::from_code(o["language"].as_str().or_else(|| db.options["language"].as_str()));
                     let retries = o["retries"].as_u64().unwrap_or(3).min(6);
                     db.options = json!({
+                        "autoReconnect":o["autoReconnect"] != false,
                         "language":language.code(),
                         "font":font,"scrollback":scrollback,"interval":interval,"keep":keep,
                         "blink":blink,"downloadLimit":download_limit,"retries":retries,"lowLoad":low_load

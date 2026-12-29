@@ -38,7 +38,9 @@ impl App {
         let session = self.sessions.get(&id);
         match action {
             TabAction::Duplicate => session.is_some(),
-            TabAction::Disconnect => session.is_some_and(|s| s.phase != Phase::Closed),
+            TabAction::Disconnect => {
+                session.is_some_and(|s| s.phase != Phase::Closed || s.retry.at.is_some())
+            }
             TabAction::Connect => session.is_some_and(|s| s.phase == Phase::Closed),
             TabAction::Close => session.is_some() || self.pages.len() > 1,
             TabAction::CloseOthers => self.pages.len() > 1,
@@ -92,6 +94,7 @@ impl App {
                     true,
                     false,
                     replace.then_some(id),
+                    0,
                 );
             }
             TabAction::Disconnect => self.request_close(Close::Disconnect(id)),

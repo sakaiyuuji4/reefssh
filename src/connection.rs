@@ -15,7 +15,10 @@ use russh::{
 use russh_sftp::client::SftpSession;
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -101,6 +104,7 @@ impl Drop for Connection {
 }
 
 pub(crate) struct Server {
+    peer_disconnect: Arc<AtomicBool>,
     forwards: frp::Forwards,
     verified: Arc<std::sync::OnceLock<String>>,
     endpoint: String,
@@ -111,6 +115,16 @@ pub(crate) struct Server {
 
 impl client::Handler for Server {
     type Error = anyhow::Error;
+    async fn disconnected(&mut self, reason: client::DisconnectReason<Self::Error>) -> Result<()> {
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => {
+                // SSH_MSG_DISCONNECT is a deliberate rejection, not a broken TCP stream.
+                self.peer_disconnect.store(true, Ordering::Release);
+                Ok(())
+            }
+            client::DisconnectReason::Error(e) => Err(e),
+        }
+    }
     async fn server_channel_open_forwarded_tcpip(
         &mut self,
         channel: russh::Channel<client::Msg>,
@@ -245,6 +259,7 @@ impl Connection {
         let grant = (prompt.is_none() && cmd["rememberPassword"] == true && p.uses_password())
             .then(|| PasswordGrant::capture(&store, &p.id()));
         let server = Server {
+            peer_disconnect: Default::default(),
             forwards: Default::default(),
             verified: Default::default(),
             endpoint: p.endpoint(),
@@ -272,11 +287,15 @@ impl Connection {
         };
         let size = dimensions(cmd);
         let task = rt.spawn(async move {
-            let msg = match worker.start(p, (password, grant), size).await {
+            let mut network_lost = false;
+            let msg = match worker
+                .start(p, (password, grant), size, &mut network_lost)
+                .await
+            {
                 Ok(()) => tr("会话已结束", "Session ended").to_owned(),
                 Err(e) => format!("{e:#}"),
             };
-            emit(json!({"type":"closed","text":msg}));
+            emit(json!({"type":"closed","text":msg,"networkLost":network_lost}));
         });
         Self {
             frp,
@@ -527,6 +546,7 @@ impl Worker {
         p: Profile,
         (secret, grant): LoginSecret,
         (cols, rows): (u32, u32),
+        network_lost: &mut bool,
     ) -> Result<()> {
         let Self {
             frp,
@@ -547,6 +567,7 @@ impl Worker {
             settings,
         } = self;
         let account = p.id();
+        let peer_disconnect = server.peer_disconnect.clone();
         let forwards = server.forwards.clone();
         let frp_store = server.store.clone();
         let storage = server.store.clone();
@@ -556,6 +577,8 @@ impl Worker {
         config.keepalive_interval = Some(Duration::from_secs(20));
         config.keepalive_max = 3;
         config.nodelay = true;
+        // TCP connection failures can extend a retry, never a first login.
+        *network_lost = true;
         let socket = timeout(
             WAIT,
             tokio::net::TcpStream::connect((p.host.as_str(), p.port)),
@@ -566,6 +589,7 @@ impl Worker {
             "无法连接到此主机，请检查地址和端口",
             "Could not connect. Check the host and port.",
         ))?;
+        *network_lost = false;
         socket.set_nodelay(true)?;
         let peer = socket.peer_addr()?.ip();
         let mut session = timeout(
@@ -835,7 +859,9 @@ impl Worker {
                     }
                     msg=shell.wait(), if pending.is_none()=>match msg {
                         Some(ChannelMsg::Data{data}) | Some(ChannelMsg::ExtendedData{data,..})=>pending=Some(data),
-                        None|Some(ChannelMsg::Close|ChannelMsg::Eof|ChannelMsg::ExitStatus{..})=>break,
+                        None if session.is_closed() => bail!(tr("网络连接中断", "Network connection lost")),
+                        None => break,
+                        Some(ChannelMsg::Close|ChannelMsg::Eof|ChannelMsg::ExitStatus{..}|ChannelMsg::ExitSignal{..})=>break,
                         _=>{}
                     }
                 }
@@ -927,7 +953,12 @@ impl Worker {
             }
         };
         tokio::select! {
-            result=terminal=>result,
+            result=terminal=>{
+                if result.is_err() && session.is_closed() && !peer_disconnect.load(Ordering::Acquire) {
+                    *network_lost = true;
+                }
+                result
+            },
             _=frp::serve(&session, frp, frp_store, &account, forwards, &emit)=>Ok(()),
             _=foreground_loop=>Ok(()),
             _=stop_loop=>Ok(()),

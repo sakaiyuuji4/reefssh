@@ -136,3 +136,161 @@ fn disconnect_and_group_close_check_foreground_before_acting() {
     step(&mut app, Msg::TabAction(first, TabAction::Close));
     assert_eq!(app.pages, [second]);
 }
+
+fn drop_network(app: &mut App, id: u64) {
+    app.receive(json!({"type":"closed","id":id,"networkLost":true}));
+}
+
+#[test]
+fn auto_reconnect_uses_a_new_transport_without_focus_or_command_replay() {
+    let (mut app, rx) = client();
+    app.init["savedPasswords"] = json!([app.profiles[0].id()]);
+    let old = connect(&mut app);
+    app.sessions.get_mut(&old).unwrap().line = "unsent".into();
+    step(&mut app, Msg::Plus);
+    let other = app.active;
+    rx.try_iter().for_each(drop);
+    drop_network(&mut app, old);
+    let due = app.sessions[&old].retry.at.unwrap();
+    app.retry_due(due - Duration::from_millis(1));
+    assert_eq!(app.pages, [old, other]);
+    app.retry_due(due);
+    let new = app.pages[0];
+    assert_ne!(new, old);
+    assert_eq!(app.active, other);
+    assert_eq!(app.sessions[&new].line, "unsent");
+    let commands: Vec<_> = rx.try_iter().collect();
+    let cmd = commands.iter().find(|cmd| cmd["op"] == "connect").unwrap();
+    assert_eq!(cmd["quick"], true);
+    assert_eq!(cmd["password"], "");
+    assert_eq!(cmd["rememberPassword"], false);
+    assert_eq!(cmd["monitor"], "background");
+    assert!(!commands.iter().any(|cmd| cmd["op"] == "input"));
+    app.receive(json!({"type":"ready","id":new}));
+    drop_network(&mut app, old);
+    assert_eq!(app.active, other);
+    assert!(app.sessions[&new].phase == Phase::Ready);
+}
+
+#[test]
+fn auto_reconnect_backs_off_across_short_lived_sessions_then_stops() {
+    let (mut app, _rx) = client();
+    app.profiles[0].auth_method = AuthMethod::Agent;
+    let mut id = connect(&mut app);
+    for delay in [2, 4, 8, 16, 30] {
+        let before = Instant::now();
+        drop_network(&mut app, id);
+        let due = app.sessions[&id].retry.at.unwrap();
+        assert!(due >= before + Duration::from_secs(delay));
+        assert!(due <= Instant::now() + Duration::from_secs(delay));
+        app.retry_due(due);
+        assert_ne!(id, app.active);
+        id = app.active;
+        if delay == 4 {
+            app.receive(json!({"type":"ready","id":id}));
+        }
+    }
+    drop_network(&mut app, id);
+    assert!(app.sessions[&id].retry.at.is_none());
+}
+
+#[test]
+fn auto_reconnect_skips_first_failure_logout_and_unavailable_credentials() {
+    let (mut app, _rx) = client();
+    let id = connect(&mut app);
+    drop_network(&mut app, id);
+    assert!(app.sessions[&id].retry.at.is_none());
+    app.init["savedPasswords"] = json!([app.profiles[0].id()]);
+    let id = connect(&mut app);
+    app.receive(json!({"type":"closed","id":id}));
+    assert!(app.sessions[&id].retry.at.is_none());
+    step(&mut app, Msg::Reconnect);
+    let id = app.active;
+    drop_network(&mut app, id);
+    assert!(app.sessions[&id].retry.at.is_none());
+    let id = connect(&mut app);
+    drop_network(&mut app, id);
+    let due = app.sessions[&id].retry.at.unwrap();
+    app.receive(json!({"type":"savedPasswords","savedPasswords":[]}));
+    app.retry_due(due);
+    assert_eq!(id, app.active);
+    assert!(app.sessions[&id].retry.at.is_none());
+}
+
+#[test]
+fn auto_reconnect_stops_on_authentication_or_host_key_change_without_prompts() {
+    for event in ["hostKey", "needSecret", "closed"] {
+        let (mut app, rx) = client();
+        app.profiles[0].auth_method = AuthMethod::PrivateKey;
+        app.profiles[0].key_path = "local-key".into();
+        let id = connect(&mut app);
+        drop_network(&mut app, id);
+        let due = app.sessions[&id].retry.at.unwrap();
+        app.retry_due(due);
+        let new = app.active;
+        rx.try_iter().for_each(drop);
+        app.receive(json!({"type":event,"id":new}));
+        assert!(app.sessions[&new].phase == Phase::Closed);
+        assert!(app.sessions[&new].retry.at.is_none());
+        assert!(app.prompt.is_none());
+        assert!(!rx.try_iter().any(|v| matches!(
+            v["op"].as_str(),
+            Some("provideSecret" | "trust" | "connect")
+        )));
+    }
+}
+
+#[test]
+fn auto_reconnect_keeps_unsaved_notes_and_honors_the_opt_out() {
+    let (mut app, _rx) = client();
+    app.profiles[0].auth_method = AuthMethod::Agent;
+    let id = connect(&mut app);
+    step(
+        &mut app,
+        Msg::Monitor(id, monitor::Msg::Select((120, 2, 31))),
+    );
+    step(
+        &mut app,
+        Msg::Monitor(id, monitor::Msg::Edit("pending".into())),
+    );
+    drop_network(&mut app, id);
+    assert!(app.sessions[&id].monitor.dirty());
+    assert!(app.sessions[&id].retry.at.is_none());
+    app.init["options"]["autoReconnect"] = json!(false);
+    let other = connect(&mut app);
+    drop_network(&mut app, other);
+    assert!(app.sessions[&other].retry.at.is_none());
+}
+
+#[test]
+fn auto_reconnect_cancels_before_and_during_retry_or_from_settings() {
+    for (start, settings) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut app, rx) = client();
+        app.profiles[0].auth_method = AuthMethod::Agent;
+        let id = connect(&mut app);
+        drop_network(&mut app, id);
+        let due = app.sessions[&id].retry.at.unwrap();
+        if start {
+            app.retry_due(due);
+        }
+        let current = app.active;
+        rx.try_iter().for_each(drop);
+        if settings {
+            step(&mut app, Msg::Prefs);
+            step(&mut app, Msg::Switch(Toggle::AutoReconnect, false));
+            step(&mut app, Msg::Submit);
+            assert_eq!(app.init["options"]["autoReconnect"], false);
+        } else {
+            step(&mut app, Msg::TabAction(current, TabAction::Disconnect));
+        }
+        app.retry_due(due + Duration::from_secs(90));
+        assert!(app.sessions[&current].phase == Phase::Closed);
+        assert!(app.sessions[&current].retry.at.is_none());
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert_eq!(
+            sent.iter().filter(|m| m["op"] == "close").count(),
+            usize::from(start)
+        );
+        assert!(!sent.iter().any(|m| m["op"] == "connect"));
+    }
+}

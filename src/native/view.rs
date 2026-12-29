@@ -602,7 +602,41 @@ impl App {
                 )
                 .map(move |m| Msg::Terminal(id, m));
             let mut term_body = column![container(terminal).width(Fill).height(Fill).clip(true)];
-            if s.phase == Phase::Closed {
+            if let Some(at) = s.retry.at {
+                let seconds = at
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f32()
+                    .ceil() as u64;
+                term_body = term_body.push(
+                    row![
+                        text(crate::trf!(
+                            "网络中断，{seconds} 秒后重连",
+                            "Connection lost. Retrying in {seconds}s"
+                        ))
+                        .size(13)
+                        .color(color!(0xffc098)),
+                        space::horizontal(),
+                        terminal_button(
+                            tr("取消重连", "Cancel retry"),
+                            Msg::TabAction(id, TabAction::Disconnect)
+                        ),
+                        terminal_button(tr("立即重连", "Retry now"), Msg::Reconnect)
+                    ]
+                    .align_y(Alignment::Center),
+                );
+            } else if s.phase == Phase::Connecting && s.retry.attempt > 0 {
+                term_body = term_body.push(
+                    row![
+                        text(tr("正在重连…", "Reconnecting…")).size(13).color(LINE),
+                        space::horizontal(),
+                        terminal_button(
+                            tr("取消重连", "Cancel retry"),
+                            Msg::TabAction(id, TabAction::Disconnect)
+                        )
+                    ]
+                    .align_y(Alignment::Center),
+                );
+            } else if s.phase == Phase::Closed {
                 term_body = term_body.push(
                     row![
                         text(label_text(&s.error, 80))
@@ -1980,7 +2014,7 @@ impl App {
                                 Field::Limit
                             ),
                             field(
-                                tr("自动重试（次）", "Retry attempts"),
+                                tr("传输重试（次）", "Transfer retries"),
                                 &f.retries,
                                 Field::Retries
                             )
@@ -1988,13 +2022,18 @@ impl App {
                         .spacing(12),
                         row![
                             check(
-                                tr("本地历史（明文）", "Local command history (plain text)"),
+                                tr("本地历史（明文）", "Local history (plain text)"),
                                 f.keep,
                                 Toggle::Keep
                             ),
-                            check(tr("光标闪烁", "Blink cursor"), f.blink, Toggle::Blink)
+                            check(tr("光标闪烁", "Blink cursor"), f.blink, Toggle::Blink),
+                            check(
+                                tr("断线重连", "Auto-reconnect"),
+                                f.reconnect,
+                                Toggle::AutoReconnect
+                            )
                         ]
-                        .spacing(24),
+                        .spacing(15),
                         rule(LINE),
                         self.software_update(),
                         text(if cfg!(target_os = "macos") {

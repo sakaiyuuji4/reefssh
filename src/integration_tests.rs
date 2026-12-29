@@ -405,6 +405,25 @@ async fn duplicate_ssh_tabs_can_disconnect_and_reconnect_independently() {
 
 #[tokio::test]
 #[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn auto_reconnect_distinguishes_broken_transport_from_auth_failure_and_shell_exit() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    h.send(json!({"op":"input","data":"exit\r"}));
+    assert_eq!(h.event("closed").await["networkLost"], false);
+    h.connect("wrong-password", false);
+    assert_eq!(h.event("closed").await["networkLost"], false);
+    h.connect(PASSWORD, false);
+    h.event("ready").await;
+    h.event("files").await;
+    h.child.kill().await.unwrap();
+    assert_eq!(h.event("closed").await["networkLost"], true);
+    h.connect(PASSWORD, false);
+    assert_eq!(h.event("closed").await["networkLost"], true);
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
 async fn password_and_ed25519_login() {
     let mut h = Harness::new().await;
     h.connect(PASSWORD, false);

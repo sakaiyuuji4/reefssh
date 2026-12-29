@@ -6,6 +6,7 @@ mod icons;
 mod monitor;
 mod plugin_terminal;
 mod plugins;
+mod retry;
 mod tabs;
 mod terminal;
 #[cfg(test)]
@@ -150,6 +151,7 @@ enum Phase {
 }
 
 struct Session {
+    retry: retry::Retry,
     frp: frp::Panel,
     peer: String,
     profile: Profile,
@@ -185,6 +187,7 @@ impl Session {
         frp.presets_changed(&init["frpPresets"][&key]);
         Self {
             frp,
+            retry: Default::default(),
             peer: profile.host.clone(),
             profile,
             key,
@@ -229,6 +232,7 @@ struct Login {
 }
 #[derive(Default, PartialEq)]
 struct Settings {
+    reconnect: bool,
     language: Language,
     font: String,
     scrollback: String,
@@ -242,6 +246,7 @@ struct Settings {
 impl Settings {
     fn from_options(o: &Value) -> Self {
         Self {
+            reconnect: o["autoReconnect"] != false,
             language: Language::from_code(o["language"].as_str()),
             font: number(o, "font", 15, 11, 26).to_string(),
             scrollback: number(o, "scrollback", 3000, 100, 10000).to_string(),
@@ -298,6 +303,7 @@ enum Field {
 }
 #[derive(Clone, Copy)]
 enum Toggle {
+    AutoReconnect,
     Save,
     Remember,
     Keep,
@@ -495,6 +501,7 @@ impl App {
         } else if let Some(interval) = foreground.and_then(|s| s.files.live_interval()) {
             Some(interval)
         } else if self.toast.is_some()
+            || self.sessions.values().any(|s| s.retry.at.is_some())
             || foreground.is_some_and(|s| {
                 !s.files.overlay_open() && s.pane.starts_with("extra-") && s.pane != frp::TAB
             })
@@ -580,7 +587,7 @@ impl App {
     }
     fn open(&mut self, p: Profile, secret: String, quick: bool, remember: bool) {
         let replace = self.current().is_none().then_some(self.active);
-        self.open_session(p, secret, quick, remember, replace)
+        self.open_session(p, secret, quick, remember, replace, 0)
     }
     fn open_session(
         &mut self,
@@ -589,13 +596,21 @@ impl App {
         quick: bool,
         remember: bool,
         replace: Option<u64>,
+        attempt: u8,
     ) {
         self.checking = None;
         let id = self.next();
+        let mut s = Session::new(p.clone(), &self.init);
+        s.retry.attempt = attempt;
         if let Some(old) = replace {
             let Some(index) = self.pages.iter().position(|t| *t == old) else {
                 return;
             };
+            if attempt > 0
+                && let Some(old) = self.sessions.get_mut(&old)
+            {
+                s.line = std::mem::take(&mut old.line);
+            }
             self.remove_session(old);
             self.pages[index] = id;
         } else {
@@ -603,15 +618,18 @@ impl App {
         }
         self.plugins
             .identify(id, &format!("{}@{}:{}", p.user, p.host, p.port), p.port);
-        let s = Session::new(p.clone(), &self.init);
         let (cols, rows) = s.term.size();
         self.sessions.insert(id, s);
-        self.activate(id);
-        if self.pages.last() == Some(&id) {
-            self.tasks.push(operation::snap_to_end("tabs"));
+        if attempt == 0 {
+            self.activate(id);
+            if self.pages.last() == Some(&id) {
+                self.tasks.push(operation::snap_to_end("tabs"));
+            }
+        } else if replace == Some(self.active) {
+            self.active = id;
         }
         let mut cmd = json!({"op":"connect","profile":p,"quick":quick,"rememberPassword":remember,"cols":cols,"rows":rows,
-            "monitor":if self.left_visible(){"summary"}else{"background"},"interval":number(&self.init["options"],"interval",2,1,30)});
+            "monitor":if id == self.active && self.left_visible(){"summary"}else{"background"},"interval":number(&self.init["options"],"interval",2,1,30)});
         cmd["password"] = Value::String(secret);
         self.send(id, cmd);
     }
@@ -755,6 +773,9 @@ impl App {
         match target {
             Close::Tab(t) => self.close_tab(t),
             Close::Disconnect(id) => {
+                if let Some(s) = self.sessions.get_mut(&id) {
+                    s.retry = Default::default();
+                }
                 self.receive(json!({"type":"closed","id":id}));
             }
             Close::Others(keep) if !self.pages.contains(&keep) => {}
@@ -774,6 +795,7 @@ impl App {
             }
             Close::Install => self.prepare_update_exit(),
             Close::Quit => {
+                self.cancel_retries();
                 if self.tx.send(json!({"op":"shutdown"})).is_err() {
                     self.ask(Prompt::Flush(
                         tr(
@@ -915,7 +937,7 @@ impl App {
             }
             Prompt::Prefs => {
                 let f = &self.settings;
-                let mut data = json!({"keep":f.keep,"blink":f.blink,"language":f.language.code()});
+                let mut data = json!({"keep":f.keep,"blink":f.blink,"language":f.language.code(),"autoReconnect":f.reconnect});
                 for (key, val, min, max) in [
                     ("font", &f.font, 11, 26),
                     ("scrollback", &f.scrollback, 100, 10000),
@@ -981,6 +1003,9 @@ impl App {
             o.as_object_mut().unwrap().extend(map.clone())
         }
         let config = o.clone();
+        if config["autoReconnect"] == false {
+            self.cancel_retries();
+        }
         self.send(0, json!({"op":"options","options":config}));
         if let Some(source) = source
             && let Some(fields) = changes.as_object()
@@ -1335,6 +1360,21 @@ impl App {
                 .sessions
                 .get(&id)
                 .is_none_or(|s| s.phase == Phase::Closed) => {}
+            "hostKey" | "needSecret" if self.sessions[&id].retry.attempt > 0 => {
+                // Never pop up a password or trust prompt from a background retry.
+                let reason = if kind == "hostKey" {
+                    tr(
+                        "需核对主机指纹，请手动重连",
+                        "Reconnect manually to verify the host key",
+                    )
+                } else {
+                    tr(
+                        "需要登录凭据，请手动重连",
+                        "Reconnect manually to enter credentials",
+                    )
+                };
+                self.receive(json!({"type":"closed","id":id,"text":reason}));
+            }
             "hostKey" => self.ask(Prompt::Trust(id, m)),
             "processStop" => {
                 let s = self.sessions.get_mut(&id).unwrap();
@@ -1413,14 +1453,18 @@ impl App {
                             s.peer = address.to_owned();
                         }
                         s.phase = Phase::Ready;
+                        let manual = s.retry.attempt == 0;
+                        s.retry.ready_since = Some(Instant::now());
                         out.extend(s.transfers.receive(&m));
                         let (cols, rows) = s.term.size();
                         out.push(json!({"op":"resize","cols":cols,"rows":rows}));
-                        if id == self.active && self.prompt.is_none() {
+                        if manual && id == self.active && self.prompt.is_none() {
                             self.focus_terminal();
                         }
                     }
                     "closed" => {
+                        let reconnect = m["networkLost"] == true
+                            && (s.phase == Phase::Ready || s.retry.attempt > 0);
                         s.frp.disconnected();
                         s.phase = Phase::Closed;
                         if self
@@ -1440,6 +1484,9 @@ impl App {
                         s.monitor.compact();
                         out.extend(s.transfers.receive(&m));
                         out.extend(s.files.receive(&m));
+                        if reconnect {
+                            self.schedule_retry(id);
+                        }
                         self.send(id, json!({"op":"close"}));
                         self.prompts.retain(|p| p.session() != Some(id));
                         if self.prompt.as_ref().and_then(Prompt::session) == Some(id) {
@@ -1652,6 +1699,7 @@ impl App {
             }
             return;
         }
+        self.retry_due(now);
         let id = self.active;
         let dock = self.readers_visible();
         if let Some(s) = self.sessions.get_mut(&id)
@@ -1706,7 +1754,11 @@ impl App {
                     | Msg::SetLanguage(_)
                     | Msg::Browse(..)
                     | Msg::Switch(
-                        Toggle::Save | Toggle::Keep | Toggle::Remember | Toggle::Blink,
+                        Toggle::Save
+                            | Toggle::Keep
+                            | Toggle::Remember
+                            | Toggle::Blink
+                            | Toggle::AutoReconnect,
                         _
                     )
             )
@@ -1878,6 +1930,7 @@ impl App {
                 }
                 Toggle::Keep => self.settings.keep = b,
                 Toggle::Blink => self.settings.blink = b,
+                Toggle::AutoReconnect => self.settings.reconnect = b,
                 Toggle::Low => {
                     self.merge_options(&json!({"lowLoad":b}), None);
                     self.panel = None;

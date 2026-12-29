@@ -58,6 +58,8 @@ Right-click a server and choose **Edit** to change how it connects. Existing pro
 | SSH Agent | A key already loaded in the Windows OpenSSH Authentication Agent or the agent at `SSH_AUTH_SOCK` on macOS. ReefSSH tries up to five identities in agent order without forwarding the agent. |
 | Interactive | Choose this for servers that use SSH keyboard-interactive prompts for passwords or one-time codes. Responses are masked and never saved. |
 
+Auto-reconnect is on by default in Settings. After a network drop, saved profiles can retry with a saved password, an unlocked key file or SSH Agent after 2, 4, 8, 16 and 30 seconds. Cancel at any time. Manual exits, credential prompts, host key changes and unsaved edits stop retries. Commands and mappings do not restart automatically.
+
 ### Saved passwords
 
 ReefSSH verifies the host key before using a password saved for the host, port, and username. Right-click a profile and choose **Forget password** to clear it without closing the session. Changing the endpoint, username, authentication method, or trusted host key clears the old password. Renaming a profile keeps it. If the server rejects a saved password, ReefSSH clears it and asks again.
