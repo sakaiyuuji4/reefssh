@@ -28,6 +28,7 @@ pub enum Msg {
     Settings,
     Pick(&'static str),
     ServerPath(&'static str, String),
+    SwapPaths,
     SavePaths,
     Detect,
     Add(bool),
@@ -123,6 +124,10 @@ pub struct Panel {
 }
 
 impl Panel {
+    fn paths_reversed(&self) -> bool {
+        self.editing.frpc.trim().ends_with("/frps") && self.editing.frps.trim().ends_with("/frpc")
+    }
+
     pub fn paths_changed(&mut self, paths: FrpPaths, own: bool) {
         // Another tab with the same SSH account may have saved while we were typing.
         if own || self.editing == self.saved {
@@ -209,8 +214,14 @@ impl Panel {
                     }
                 }
             }
+            Msg::SwapPaths => {
+                if !self.saving && self.paths_reversed() {
+                    std::mem::swap(&mut self.editing.frpc, &mut self.editing.frps);
+                    self.path_error.clear();
+                }
+            }
             Msg::SavePaths => {
-                if !self.saving && self.editing != self.saved {
+                if !self.saving && !self.paths_reversed() && self.editing != self.saved {
                     self.saving = true;
                     self.path_error.clear();
                     return vec![json!({"op":"frp","action":"savePaths","paths":self.editing})];
@@ -746,16 +757,18 @@ impl Panel {
                 };
                 area = area.push(
                     row![
-                        text(tool).font(bold()).size(13).color(INK),
-                        button(
-                            text(format!("{}  {lp}", tr("本机", "Local")))
-                                .size(12)
-                                .wrapping(text::Wrapping::None)
-                        )
-                        .style(secondary_style)
-                        .width(Fill)
-                        .on_press(Msg::Pick(tool)),
-                        text(tr("服务器", "Server")).size(12).color(INK),
+                        text(format!("{} {tool}", tr("本机", "Local")))
+                            .font(bold())
+                            .size(13)
+                            .color(INK),
+                        button(text(lp).size(12).wrapping(text::Wrapping::None))
+                            .style(secondary_style)
+                            .width(Fill)
+                            .on_press(Msg::Pick(tool)),
+                        text(format!("{} {tool}", tr("服务器", "Server")))
+                            .font(bold())
+                            .size(13)
+                            .color(INK),
                         text_input(&hint, self.editing.get(tool).unwrap_or_default())
                             .width(Fill)
                             .size(13)
@@ -772,7 +785,16 @@ impl Panel {
                 );
             }
             let changed = self.editing != self.saved;
-            let (label, color) = if !self.path_error.is_empty() {
+            let reversed = self.paths_reversed();
+            let (label, color) = if reversed {
+                (
+                    tr(
+                        "服务器 frpc 和 frps 路径填反了。对调后请点「保存路径」。",
+                        "The server paths are reversed. Swap them, then save.",
+                    ),
+                    RED,
+                )
+            } else if !self.path_error.is_empty() {
                 (self.path_error.as_str(), RED)
             } else if self.saving {
                 (tr("正在验证服务器路径…", "Checking server paths…"), DIM)
@@ -796,10 +818,21 @@ impl Panel {
             area = area.push(
                 row![
                     text(label).size(12).color(color).width(Fill),
-                    button(text(tr("保存路径", "Save paths")).size(12))
-                        .style(primary_style)
-                        .padding([4, 10])
-                        .on_press_maybe((changed && !self.saving).then_some(Msg::SavePaths))
+                    button(
+                        text(if reversed {
+                            tr("对调路径", "Swap paths")
+                        } else {
+                            tr("保存路径", "Save paths")
+                        })
+                        .size(12)
+                    )
+                    .style(primary_style)
+                    .padding([4, 10])
+                    .on_press_maybe((changed && !self.saving).then_some(if reversed {
+                        Msg::SwapPaths
+                    } else {
+                        Msg::SavePaths
+                    }))
                 ]
                 .align_y(Alignment::Center)
                 .padding([2, 7])
@@ -899,6 +932,23 @@ mod tests {
     }
 
     #[test]
+    fn frp_swapping_reversed_server_paths_only_changes_the_draft() {
+        let mut panel = Panel::default();
+        let client = "/usr/local/frps/frpc";
+        let server = "/usr/local/frps/frps";
+        panel.update(Msg::ServerPath("frpc", server.into()), HOST);
+        panel.update(Msg::ServerPath("frps", client.into()), HOST);
+        assert!(panel.paths_reversed());
+        assert!(panel.update(Msg::SavePaths, HOST).is_empty());
+        assert!(panel.update(Msg::SwapPaths, HOST).is_empty());
+        assert!(!panel.paths_reversed());
+        assert_eq!(panel.saved, FrpPaths::default());
+        panel.update(Msg::SwapPaths, HOST);
+        let save = panel.update(Msg::SavePaths, HOST);
+        assert_eq!(save[0]["paths"], json!({"frpc":client,"frps":server}));
+    }
+
+    #[test]
     fn frp_path_fields_and_save_button_are_reachable() {
         use iced::{
             Event, Size,
@@ -910,9 +960,10 @@ mod tests {
         };
         use iced_runtime::user_interface::{Cache, UserInterface};
         let mut p = Panel::default();
-        p.receive(&json!({"state":"detected","tools":{"frpc":"/usr/local/bin/frpc"}}));
+        p.receive(&json!({"state":"detected","tools":{"frpc":"/usr/local/frps/frpc","frps":"/usr/local/frps/frps"}}));
         p.update(Msg::Settings, HOST);
-        p.update(Msg::ServerPath("frps", "/opt/frp/frps".into()), HOST);
+        p.update(Msg::ServerPath("frpc", "/usr/local/frps/frpc".into()), HOST);
+        p.update(Msg::ServerPath("frps", "/usr/local/frps/frps".into()), HOST);
         let tools = json!({"frpc":r"C:\Program Files\ReefSSH\plugins\frp\frpc.exe","frps":r"C:\Program Files\ReefSSH\plugins\frp\frps.exe"});
         let mut r = iced::Renderer::new(crate::native::ui_font(), iced::Pixels(14.));
         let mut ui = UserInterface::build(

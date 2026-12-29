@@ -39,7 +39,9 @@ done
 "#;
 const DETECT: &str = r#"# REEFSSH_FRP_FIND_V1
 for tool in frpc frps; do
-  for file in "$(command -v "$tool" 2>/dev/null)" "/usr/local/bin/$tool" "/usr/bin/$tool" "/opt/frp/$tool" "/usr/local/frp/$tool" "$HOME/frp/$tool" "$HOME/.local/bin/$tool" "$HOME/bin/$tool" /opt/frp_*/"$tool" "$HOME"/frp_*/"$tool"; do
+  for file in "$(command -v "$tool" 2>/dev/null)" "/usr/local/bin/$tool" "/usr/bin/$tool" \
+    "/opt/frp/$tool" "/usr/local/frp/$tool" "/usr/local/frps/$tool" "/usr/local/frpc/$tool" \
+    "$HOME/frp/$tool" "$HOME/.local/bin/$tool" "$HOME/bin/$tool" /opt/frp_*/"$tool" "$HOME"/frp_*/"$tool"; do
     case "$file" in /*) ;; *) continue ;; esac
     if [ -f "$file" ] && [ -x "$file" ]; then
       printf 'REEF_%s=%s\n' "$tool" "$file"
@@ -158,6 +160,14 @@ async fn verify_paths(session: &Session, value: Value) -> Result<FrpPaths> {
     }
     for role in ["frpc", "frps"] {
         if let Some(path) = paths.get(role) {
+            if let Some(name @ ("frpc" | "frps")) = path.rsplit('/').next()
+                && name != role
+            {
+                bail!(crate::trf!(
+                    "服务器 {role} 这一行填入了 {name}，请改选 {role} 文件",
+                    "The server {role} field points to {name}. Select the {role} file."
+                ));
+            }
             ensure!(
                 valid_remote(path, role),
                 "{} {role} {} /opt/frp/{role}",
