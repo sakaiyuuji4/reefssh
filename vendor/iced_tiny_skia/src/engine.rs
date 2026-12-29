@@ -274,7 +274,6 @@ impl Engine {
         text: &Text,
         transformation: Transformation,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: &mut crate::clip::Clip<'_>,
         clip_bounds: Rectangle,
     ) {
         match text {
@@ -307,7 +306,7 @@ impl Engine {
                     *position,
                     *color,
                     pixels,
-                    Some(clip_mask.mask(clip_bounds)),
+                    clip_bounds,
                     transformation,
                 );
             }
@@ -340,7 +339,7 @@ impl Engine {
                     *position,
                     *color,
                     pixels,
-                    Some(clip_mask.mask(visible)),
+                    visible,
                     transformation,
                 );
             }
@@ -361,8 +360,6 @@ impl Engine {
                 else {
                     return;
                 };
-                let clip_mask = Some(clip_mask.mask(visible));
-
                 self.text_pipeline.draw_cached(
                     content,
                     *bounds,
@@ -374,7 +371,7 @@ impl Engine {
                     *align_y,
                     *shaping,
                     pixels,
-                    clip_mask,
+                    visible,
                     transformation,
                 );
             }
@@ -401,15 +398,12 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then(|| clip_mask.mask(clip_bounds));
-
                 self.text_pipeline.draw_raw(
                     &buffer,
                     raw.position,
                     raw.color,
                     pixels,
-                    clip_mask,
+                    clip_bounds,
                     transformation,
                 );
             }

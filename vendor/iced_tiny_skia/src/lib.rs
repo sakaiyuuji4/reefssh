@@ -216,7 +216,6 @@ impl Renderer {
                                 Transformation::scale(scale_factor)
                                     * group.transformation(),
                                 pixels,
-                                &mut clip,
                                 layer_bounds,
                             );
                         }

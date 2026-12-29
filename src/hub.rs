@@ -161,7 +161,11 @@ impl Hub {
     pub fn handle_value(&mut self, mut cmd: Value) {
         let id = cmd["id"].as_u64().unwrap_or(0);
         let op = cmd["op"].as_str().unwrap_or_default().to_owned();
-        let saving_frp = op == "frp" && cmd["action"] == "savePaths";
+        let frp_failure = match cmd["action"].as_str() {
+            Some("savePaths") => "saveError",
+            Some("stop") => "stopError",
+            _ => "error",
+        };
         let stream_id = cmd["streamId"].as_u64();
         let mapping = cmd["mapping"].as_u64();
         let preview_token = matches!(
@@ -186,7 +190,7 @@ impl Hub {
         if let Err(e) = self.route(&op, id, &mut cmd) {
             if op == "frp" {
                 (self.emit)(
-                    json!({"type":"frp","id":id,"mapping":mapping,"state":if saving_frp {"saveError"} else {"error"},"error":e.to_string()}),
+                    json!({"type":"frp","id":id,"mapping":mapping,"state":frp_failure,"error":e.to_string()}),
                 );
                 return;
             }

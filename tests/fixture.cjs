@@ -96,7 +96,8 @@ const previewPath = '/tmp/foo.txt';
 const logLines = (start, count, tag = 'line') =>
   Buffer.from(Array.from({ length: count }, (_, i) => tag + ' ' + (start + i) + '\n').join(''));
 let logCount = 12345;
-let previewBytes = 0;
+const previewIO = { bytes: 0, stats: 0, opens: 0, reads: 0 };
+let missingPreviewOnce = false;
 let liveTail, rejectTail = false;
 let tailStarts = 0, tailStops = 0;
 function startTail(ch) {
@@ -122,25 +123,26 @@ put(previewPath, logLines(1, logCount)).mode = 0o100444;
 put('/tmp/denied.txt', 'not readable\n').mode = 0o100000;
 function updateLog(action) {
   const file = files.get(previewPath);
+  let appended;
   if (action === 'append' || action === 'append-burst') {
     const count = action === 'append' ? 2 : 20000;
-    file.data = Buffer.concat([file.data, logLines(logCount + 1, count)]);
+    appended = logLines(logCount + 1, count);
+    file.data = Buffer.concat([file.data, appended]);
     logCount += count;
   } else if (action === 'truncate-preview') {
     logCount = 25;
     file.data = logLines(1, logCount);
   } else {
-    // Keep the same size but change content and mtime, even within a second.
+    if (action === 'clear-preview') logCount = 0;
     put(previewPath, logLines(1, logCount, 'roll')).mode = file.mode;
   }
-  files.get(previewPath).mtime = file.mtime + 1;
+  files.get(previewPath).mtime = action === 'rotate-same-stamp' ? file.mtime : file.mtime + 1;
   if (liveTail) {
-    if (action.startsWith('append')) {
-      const count = action === 'append' ? 2 : 20000;
-      liveTail.write(logLines(logCount - count + 1, count));
+    if (appended) {
+      liveTail.write(appended);
     } else {
       liveTail.stderr.write('file replaced\n');
-      liveTail.write(files.get(previewPath).data);
+      if (logCount) liveTail.write(files.get(previewPath).data);
     }
   }
   console.log(JSON.stringify({ lines: logCount }));
@@ -218,7 +220,15 @@ function sftpServer(s) {
   }
   const get = (h) => handles.get(h.toString('hex'));
   const stat = (id, name) => {
-    const file = files.get(resolve(name));
+    const n = resolve(name);
+    if (n === previewPath) {
+      previewIO.stats++;
+      if (missingPreviewOnce) {
+        missingPreviewOnce = false;
+        return missing(id);
+      }
+    }
+    const file = files.get(n);
     if (file) s.attrs(id, attrs(file));
     else missing(id);
   };
@@ -308,6 +318,7 @@ function sftpServer(s) {
   });
   s.on('OPEN', (id, name, flags, requested) => {
     const n = follow(name);
+    if (n === previewPath) previewIO.opens++;
     if (n === '/tmp/denied.txt') return denied(id);
     if (readOnly(n) && flags & (F.WRITE | F.CREAT | F.TRUNC | F.APPEND)) return denied(id);
     let file = files.get(n);
@@ -327,6 +338,7 @@ function sftpServer(s) {
   s.on('READ', (id, h, off, n) => {
     const item = get(h);
     if (!item || !(item.flags & F.READ)) return fail(id);
+    if (item.name === previewPath) previewIO.reads++;
     const { data } = item.file;
     if (off >= data.length) return status(id, S.EOF);
     // No timers: four requests must arrive before any reply can unblock
@@ -369,7 +381,7 @@ function sftpServer(s) {
       return;
     }
     if (item.name === editPath || item.name.endsWith('.copy')) saveTraffic.read += chunk.length;
-    if (item.name === previewPath) previewBytes += chunk.length;
+    if (item.name === previewPath) previewIO.bytes += chunk.length;
     s.data(id, chunk);
   });
   s.on('WRITE', (id, h, off, b) => {
@@ -708,7 +720,7 @@ function server(hostKey) {
     });
     client.on('ready', () => {
       const state = { cwd: HOME };
-      const frp = process.env.REEFSSH_TEST_FRP_DIR && require('./frp_fixture.cjs')(client, folder);
+      const frp = require('./frp_fixture.cjs')(client, folder);
       client.on('session', (accept) => {
         const session = accept(),
           pty = { rows: 24, cols: 80 };
@@ -728,7 +740,15 @@ function server(hostKey) {
           sftpServer(ok());
         });
         session.on('exec', (ok, no, info) => {
-          if (frp && info.command.startsWith('# REEFSSH_FRP_')) return frp(ok(), info.command);
+          if (info.command.startsWith('# REEFSSH_FRP_')) {
+            if (holdFrpDetection && info.command.startsWith('# REEFSSH_FRP_FIND_V1')) {
+              const ch = ok();
+              console.log('{"detecting":true}');
+              releaseFrpDetection = () => frp(ch, info.command);
+              return;
+            }
+            return frp(ok(), info.command);
+          }
           if (info.command.startsWith('# REEFSSH_FILE_TAIL_V1\n')) {
             tailStarts++;
             if (rejectTail || info.command.includes(previewPath) ||
@@ -850,7 +870,15 @@ function rotate() {
 }
 listener.listen(0, '127.0.0.1', rotate);
 const control = createInterface({ input: process.stdin });
+let holdFrpDetection = false, releaseFrpDetection;
 control.on('line', (line) => {
+  if (line === 'frp-hold') { holdFrpDetection = true; console.log('{}'); }
+  if (line === 'frp-release') {
+    holdFrpDetection = false;
+    releaseFrpDetection();
+    releaseFrpDetection = undefined;
+    console.log('{}');
+  }
   if (line === 'rotate') rotate();
   if (line === 'requests') console.log(JSON.stringify(requests));
   if (line === 'reject-cwd-once') {
@@ -861,7 +889,8 @@ control.on('line', (line) => {
     rejectSftpOnce = true;
     console.log(JSON.stringify({armed: true}));
   }
-  if (line === 'preview-reads') console.log(JSON.stringify({ bytes: previewBytes }));
+  if (line === 'preview-reads') console.log(JSON.stringify(previewIO));
+  if (line === 'preview-missing-once') { missingPreviewOnce = true; console.log('{}'); }
   if (line === 'tail-state') console.log(JSON.stringify({ active: !!liveTail, starts: tailStarts, stops: tailStops }));
   if (line === 'tail-reject') { rejectTail = true; console.log('{}'); }
   if (line === 'tail-drop') { liveTail.end(); console.log('{}'); }
@@ -898,6 +927,6 @@ control.on('line', (line) => {
     const { mode, uid, gid } = attrs(file);
     console.log(JSON.stringify({ text: file.data.toString(), mode, uid, gid, names, writes: editWrites }));
   }
-  if (['append', 'append-burst', 'truncate-preview', 'rotate-preview'].includes(line)) updateLog(line);
+  if (['append', 'append-burst', 'truncate-preview', 'rotate-preview', 'rotate-same-stamp', 'clear-preview'].includes(line)) updateLog(line);
 });
 control.on('close', () => process.exit(0));

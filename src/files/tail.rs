@@ -11,6 +11,7 @@ use tokio::{
 
 const STARTUP: Duration = Duration::from_secs(4);
 const INTERVAL: Duration = Duration::from_millis(125);
+const CATCH_UP: Duration = Duration::from_millis(64);
 const HEADER: &[u8] = b"REEF_TAIL_V1\n";
 
 pub(super) fn eligible(cursor: &Preview) -> bool {
@@ -33,9 +34,8 @@ struct Active {
     bytes: Vec<u8>,
     dirty: bool,
     deadline: Instant,
-    flush: Instant,
+    last_frame: Instant,
     unacked: usize,
-    resync: bool,
 }
 
 impl Active {
@@ -64,9 +64,8 @@ impl Active {
             bytes: Vec::new(),
             dirty: false,
             deadline: Instant::now() + STARTUP,
-            flush: Instant::now() + INTERVAL,
+            last_frame: Instant::now(),
             unacked: 0,
-            resync: false,
         })
     }
 
@@ -74,23 +73,24 @@ impl Active {
         // Keep timers and partial packets across select! cancellation by
         // file commands. An idle follower only waits for the SSH channel.
         loop {
+            // Only a full buffer can accelerate delivery. Keep one frame in
+            // flight and cap catch-up at about 16 updates per second.
+            let full = self.bytes.len() >= LIVE_WINDOW;
+            let interval = if full { CATCH_UP } else { INTERVAL };
             tokio::select! {
                 biased;
                 _ = sleep_until(self.deadline), if !self.expected.is_empty() => return None,
-                _ = sleep_until(self.flush), if self.dirty => {
+                _ = sleep_until(self.last_frame + interval), if self.dirty => {
                     self.dirty = self.bytes.len() > LIVE_WINDOW;
                     let end = self.bytes.len().min(LIVE_WINDOW);
                     let text = crate::preview::live_text(&self.bytes[..end]).ok()?.to_owned();
                     if !text.is_empty() {
-                        self.flush = Instant::now() + INTERVAL;
+                        self.last_frame = Instant::now();
                         return Some(text);
                     }
                 }
-                msg = self.channel.wait(), if self.bytes.len() < LIVE_WINDOW => match msg? {
+                msg = self.channel.wait(), if !full => match msg? {
                     ChannelMsg::Data { data } => {
-                        if self.resync {
-                            return None;
-                        }
                         let n = self.expected.len().min(data.len());
                         if data[..n] != self.expected[..n] {
                             return None;
@@ -100,12 +100,8 @@ impl Active {
                         self.dirty |= data.len() > n;
                     }
                     ChannelMsg::Success | ChannelMsg::WindowAdjusted { .. } => {}
-                    // GNU tail reports rotation/truncation on stderr. Wait for
-                    // data so a temporarily missing path can reappear, then
-                    // let SFTP check the old anchor before following again.
-                    ChannelMsg::ExtendedData { .. } if self.expected.is_empty() => {
-                        self.resync = true;
-                    }
+                    // Check stderr (rotation/truncation) via SFTP immediately.
+                    // An empty replacement may never produce another byte.
                     _ => return None,
                 },
             }

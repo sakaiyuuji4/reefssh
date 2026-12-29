@@ -14,6 +14,9 @@ Cargo patch. The implementation stays on the native tiny-skia backend.
 * `engine.rs` clips editor and paragraph glyphs to the visible area even when
   their layout bounds fit. Partially visible lines and glyph overhangs can
   otherwise paint beyond the area cleared on the next scroll.
+* `text.rs` intersects glyph bitmaps with the rounded clip in physical pixels.
+  This skips offscreen draws on long lines and avoids filling a window-sized
+  mask for text. Partial glyphs keep their original texture coordinates.
 * `window/compositor.rs` reuses the previous layer snapshot for an unchanged
   single-buffer surface. Window presentation still follows softbuffer.
 

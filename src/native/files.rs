@@ -339,6 +339,17 @@ impl Files {
     // Reconcile after navigation as well as file events. Only the foreground
     // reader can own a tail process. A new preview always has a fresh token.
     pub fn sync_tail(&mut self, visible: bool) -> Vec<Value> {
+        let restore = if let Some(Dialog::Preview(p)) = &mut self.dialog
+            && p.mode == "live"
+        {
+            // Iced recreates the scrollable on tab switches. Its virtualized
+            // rows may start well below the top even if the log is now idle.
+            let restore = visible && p.restore_on_show && p.offset > 0.;
+            p.restore_on_show = !visible;
+            restore.then(|| p.scroll_vertical())
+        } else {
+            None
+        };
         let desired = match &self.dialog {
             Some(Dialog::Preview(p))
                 if visible && self.following() && p.tail_ready && !p.pending && !p.more =>
@@ -347,20 +358,20 @@ impl Files {
             }
             _ => None,
         };
-        if desired == self.tail.map(|(token, _)| token) {
-            return vec![];
-        }
         let mut events = vec![];
-        if let Some((token, id)) = self.tail.take() {
-            events.push(json!({"op":"fileTail","action":"stop","token":token,"streamId":id}));
+        if desired != self.tail.map(|(token, _)| token) {
+            if let Some((token, id)) = self.tail.take() {
+                events.push(json!({"op":"fileTail","action":"stop","token":token,"streamId":id}));
+            }
+            if let Some(token) = desired {
+                self.stream_id = self.stream_id.wrapping_add(1);
+                self.tail = Some((token, self.stream_id));
+                events.push(
+                    json!({"op":"fileTail","action":"start","token":token,"streamId":self.stream_id}),
+                );
+            }
         }
-        if let Some(token) = desired {
-            self.stream_id = self.stream_id.wrapping_add(1);
-            self.tail = Some((token, self.stream_id));
-            events.push(
-                json!({"op":"fileTail","action":"start","token":token,"streamId":self.stream_id}),
-            );
-        }
+        events.extend(restore);
         events
     }
 
@@ -400,6 +411,9 @@ impl Files {
             && p.mode == "live"
             && p.stream.is_none()
             && self.tail.is_none()
+            // A timer can fire as a hidden preview becomes visible. Let
+            // sync_tail resume it instead of racing a redundant SFTP read.
+            && (!p.tail_ready || p.more)
         {
             return p.request(false);
         }

@@ -318,9 +318,13 @@ impl Connection {
     }
     pub fn dispatch(&mut self, mut cmd: Value) -> Result<()> {
         match cmd["op"].as_str().unwrap_or_default() {
-            "frp" => self.frp.try_send(cmd).map_err(|_| {
-                anyhow::anyhow!(tr("FRP 请求队列已满或已断开", "FRP disconnected or busy"))
-            })?,
+            "frp" => {
+                // Removing the panel must still be able to stop every mapping.
+                let stop_all = cmd["action"] == "stopAll";
+                if (!stop_all && self.frp.capacity() <= 1) || self.frp.try_send(cmd).is_err() {
+                    bail!(tr("FRP 请求队列已满或已断开", "FRP disconnected or busy"));
+                }
+            }
             "checkForeground" => {
                 let probe = cmd["probe"].as_u64().unwrap_or_default();
                 if let Err(mpsc::error::TrySendError::Closed(_)) = self.foreground.try_send(probe) {

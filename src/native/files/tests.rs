@@ -341,6 +341,66 @@ fn only_log_files_color_levels_after_removing_ansi() {
 }
 
 #[test]
+fn visible_log_rows_refresh_on_scroll_partial_append_and_rotation() {
+    use iced::{Size, advanced::renderer::Style, mouse};
+    use iced_runtime::user_interface::{Cache, UserInterface};
+    use iced_tiny_skia::graphics::Text;
+
+    let visible = |f: &Files, expected: &str| {
+        let mut renderer = iced::Renderer::new(crate::native::ui_font(), iced::Pixels(14.));
+        let mut ui = UserInterface::build(
+            f.overlay().unwrap(),
+            Size::new(900., 598.),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.draw(
+            &mut renderer,
+            &iced::Theme::Light,
+            &Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        let color = renderer
+            .layers()
+            .iter()
+            .flat_map(|l| &l.text)
+            .flat_map(|g| g.as_slice())
+            .find_map(|item| {
+                let Text::Paragraph {
+                    paragraph, color, ..
+                } = item
+                else {
+                    return None;
+                };
+                (paragraph.upgrade()?.buffer().lines[0].text() == expected).then_some(*color)
+            });
+        assert_eq!(color, log::line_color(expected), "{expected}");
+    };
+    let (mut f, token) = open_preview("live", "\x1b[32m[INFO] old\x1b[0m\n\x1b[31m[ER", 0, false);
+    visible(&f, "[INFO] old");
+    let page = |text: &str, reset| {
+        json!({"type":"preview","path":"/srv/file.log",
+        "mode":"live","token":token,"text":text,"reset":reset})
+    };
+    f.tick();
+    f.receive(&page("ROR] new\x1b[0m\n", false));
+    visible(&f, "[ERROR] new");
+    f.tick();
+    f.receive(&page(&"\x1b[32m[INFO] batch\n".repeat(80), false));
+    drop(f.overlay());
+    f.update(Msg::PreviewScroll {
+        x: 0.,
+        y: 0.,
+        rest: 1000.,
+        width: 600.,
+    });
+    visible(&f, "[INFO] old");
+    f.tick();
+    f.receive(&page("\x1b[33m[WARN] rotated\n", true));
+    visible(&f, "[WARN] rotated");
+}
+
+#[test]
 fn live_append_preserves_horizontal_scroll_even_when_long_rows_leave_the_view() {
     use iced::{
         Event, Size,
@@ -1122,6 +1182,48 @@ fn file_tail_suspends_polling_keeps_horizontal_scroll_and_ignores_stale_frames()
     assert_eq!(exported(&mut f), "开始\n[ERROR] 内容\n暂停时写入");
     f.dismiss();
     assert_eq!(f.sync_tail(true)[0]["action"], "stop");
+    assert!(f.sync_tail(true).is_empty());
+}
+
+#[test]
+fn paused_live_reader_holds_the_inflight_page_until_resume() {
+    for reset in [false, true] {
+        let (mut f, token) = open_preview("live", "before\n", 0, false);
+        assert_eq!(f.tick()[0]["op"], "preview");
+        assert!(f.update(Msg::More).is_empty());
+        let page = json!({"type":"preview","path":"/srv/file.log","mode":"live",
+            "token":token,"text":"after\n","reset":reset,"tailReady":true});
+        assert!(f.receive(&page).is_empty());
+        assert_eq!(exported(&mut f), "before");
+        assert!(f.sync_tail(true).is_empty() && f.tick().is_empty());
+        f.update(Msg::More);
+        let expected = if reset { "after" } else { "before\nafter" };
+        assert_eq!(exported(&mut f), expected);
+        assert_eq!(f.sync_tail(true)[0]["action"], "start");
+        assert!(f.receive(&page).is_empty());
+        assert_eq!(exported(&mut f), expected);
+    }
+}
+
+#[test]
+fn full_live_window_only_restores_scroll_after_switching_tabs() {
+    let (mut f, token) = open_preview("live", &"line\n".repeat(2000), 0, false);
+    assert_eq!(f.tick()[0]["op"], "preview");
+    let page = json!({"type":"preview","path":"/srv/file.log","mode":"live",
+        "token":token,"text":"next\n","tailReady":true});
+    assert!(f.receive(&page).is_empty());
+    let start = f.sync_tail(true);
+    let event = json!({"type":"fileTail","streamId":start[0]["streamId"],
+        "token":token,"text":"latest\n"});
+    let out = f.receive(&event);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0]["action"], "ack");
+    assert!(exported(&mut f).ends_with("next\nlatest"));
+    assert_eq!(f.sync_tail(false)[0]["action"], "stop");
+    let restored = f.sync_tail(true);
+    assert_eq!(restored[0]["action"], "start");
+    assert_eq!(restored[1]["op"], "fileScroll");
+    assert!(restored[1]["y"].as_f64().unwrap() > 0.);
     assert!(f.sync_tail(true).is_empty());
 }
 

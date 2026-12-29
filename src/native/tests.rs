@@ -390,8 +390,10 @@ fn draw(app: &mut App, r: &mut iced::Renderer, cache: &mut Cache, tag: &str) {
     }
 }
 #[test]
-fn frp_is_opt_in_and_detects_once_for_each_connected_server() {
+fn frp_detects_once_when_each_server_panel_becomes_visible() {
     let (mut app, rx) = client();
+    let other = connect(&mut app);
+    step(&mut app, Msg::Plus);
     let id = connect(&mut app);
     step(&mut app, Msg::Tick);
     assert!(!rx.try_iter().any(|v| v["op"] == "frp"));
@@ -400,7 +402,27 @@ fn frp_is_opt_in_and_detects_once_for_each_connected_server() {
         Msg::Plugin(id, plugins::Msg::Enable(frp::TAB.into())),
     );
     assert_eq!(app.current().unwrap().pane, frp::TAB);
-    assert_eq!(rx.try_iter().filter(|v| v["action"] == "detect").count(), 1);
+    let detections = || {
+        rx.try_iter()
+            .filter(|v| v["action"] == "detect")
+            .map(|v| v["id"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(detections(), [id]);
+    step(&mut app, Msg::Tab(other));
+    assert!(detections().is_empty());
+    step(&mut app, Msg::Pane(frp::TAB.into()));
+    assert_eq!(detections(), [other]);
+    step(&mut app, Msg::Tab(id));
+    let changes: Vec<_> = rx.try_iter().filter(|v| v["op"] == "frp").collect();
+    assert_eq!(changes.len(), 2);
+    for (sid, shown) in [(id, true), (other, false)] {
+        assert!(
+            changes
+                .iter()
+                .any(|v| v["action"] == "observe" && v["id"] == sid && v["visible"] == shown)
+        );
+    }
     for _ in 0..3 {
         step(&mut app, Msg::Tick);
     }
@@ -475,6 +497,17 @@ fn file_tail_is_active_only_in_the_foreground_session() {
     let restart = action();
     assert_eq!(restart["action"], "start");
     assert_ne!(restart["streamId"], start["streamId"]);
+    app.panel = Some(Panel::Transfers);
+    step(&mut app, Msg::Tick);
+    assert_eq!(action()["action"], "stop");
+    step(&mut app, Msg::Tick);
+    assert!(
+        !rx.try_iter()
+            .any(|v| v["op"] == "preview" || v["op"] == "fileTail")
+    );
+    app.panel = None;
+    step(&mut app, Msg::Tick);
+    assert_eq!(action()["action"], "start");
     step(&mut app, Msg::Files(id, files::Msg::Cancel));
     assert_eq!(action()["action"], "stop");
 }

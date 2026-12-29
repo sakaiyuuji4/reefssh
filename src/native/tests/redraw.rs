@@ -437,3 +437,72 @@ fn moving_a_shadow_repairs_both_extents_at_fractional_scales() {
         }
     }
 }
+
+#[test]
+fn clipped_long_lines_keep_the_original_pixels_without_writing_a_mask() {
+    use iced::advanced::{
+        Renderer as _,
+        text::{self, Renderer as _},
+    };
+    let size = Size::new(240, 104);
+    let mut r = iced::Renderer::new(ui_font(), iced::Pixels(14.));
+    let mut mask = tiny_skia::Mask::new(size.width, size.height).unwrap();
+    mask.data_mut().fill(73);
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        let viewport = Viewport::with_physical_size(size, scale);
+        let full = Rectangle::with_size(viewport.logical_size());
+        let mut paint = |clip| {
+            let mut pixels = tiny_skia::Pixmap::new(size.width, size.height).unwrap();
+            r.reset(full);
+            r.fill_text(
+                text::Text {
+                    content: "Wgy 进度 12.7% ".repeat(80),
+                    bounds: Size::new(32000., 24.),
+                    size: iced::Pixels(20.),
+                    line_height: iced::Pixels(24.).into(),
+                    font: mono_font(),
+                    align_x: text::Alignment::Left,
+                    align_y: iced::alignment::Vertical::Top,
+                    shaping: text::Shaping::Advanced,
+                    wrapping: text::Wrapping::None,
+                },
+                Point::new(-145.35, 3.25),
+                Color::from_rgba(0.2, 0.4, 0.8, 0.55),
+                clip,
+            );
+            r.draw(
+                &mut pixels.as_mut(),
+                &mut mask,
+                &viewport,
+                &[full],
+                Color::WHITE,
+            );
+            pixels
+        };
+        let reference = paint(full);
+        let clip = Rectangle::new(Point::new(19.7, 11.4), Size::new(64.2, 12.5));
+        let cropped = paint(clip);
+        let bounds = clip * scale;
+        let mut visible = false;
+        for (i, px) in cropped.data().chunks_exact(4).enumerate() {
+            let x = (i % size.width as usize) as f32;
+            let y = (i / size.width as usize) as f32;
+            if x >= bounds.x.round()
+                && x < (bounds.x + bounds.width).round()
+                && y >= bounds.y.round()
+                && y < (bounds.y + bounds.height).round()
+            {
+                assert_eq!(
+                    px,
+                    &reference.data()[i * 4..i * 4 + 4],
+                    "at {x},{y} scale {scale}"
+                );
+                visible |= px != [255; 4];
+            } else {
+                assert_eq!(px, [255; 4], "outside clip at {x},{y} scale {scale}");
+            }
+        }
+        assert!(visible);
+        assert!(mask.data().iter().all(|byte| *byte == 73));
+    }
+}

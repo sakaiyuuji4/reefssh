@@ -1179,11 +1179,12 @@ async fn file_tail_streams_bursts_without_sftp_and_recovers_after_exit() {
     assert_eq!(first["text"], log_lines(12346, 12347));
     let ack = json!({"op":"fileTail","action":"ack","token":8,"streamId":1});
     h.send(ack.clone());
+    let expected = log_lines(12348, 112347);
+    let mut all = String::with_capacity(expected.len());
+    let start = std::time::Instant::now();
     for _ in 0..5 {
         h.fixture("append-burst").await;
     }
-    let expected = log_lines(12348, 112347);
-    let mut all = String::new();
     let mut frames = 0;
     while all.len() < expected.len() {
         let event = h.event("fileTail").await;
@@ -1193,9 +1194,12 @@ async fn file_tail_streams_bursts_without_sftp_and_recovers_after_exit() {
         frames += 1;
         h.send(ack.clone());
     }
+    let elapsed = start.elapsed();
     assert_eq!(all, expected);
     assert_eq!(h.fixture("preview-reads").await, before);
-    eprintln!("100000 live rows over SSH in {frames} batches, no additional SFTP reads");
+    eprintln!(
+        "100000 live rows over SSH in {frames} batches ({elapsed:?} including fixture writes), no additional SFTP requests"
+    );
     h.fixture("tail-drop").await;
     assert_eq!(h.event("fileTail").await["done"], true);
     h.fixture("append").await;
@@ -1270,6 +1274,35 @@ async fn file_tail_stops_replays_unacknowledged_data_and_resyncs_rotated_logs() 
 
 #[tokio::test]
 #[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn file_tail_clears_rotated_empty_log_without_waiting_for_new_output() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    assert_eq!(h.preview("live", 8, true).await["tailReady"], true);
+    let start = |id| json!({"op":"fileTail","action":"start","token":8,"streamId":id});
+    h.send(start(1));
+    h.tail_state(true).await;
+    // The new file is empty. Only a rotation notice on stderr is sent.
+    h.fixture("clear-preview").await;
+    let end = timeout(Duration::from_secs(3), h.event("fileTail"))
+        .await
+        .expect("waiting for stdout from an empty log");
+    assert_eq!(end["done"], true);
+    h.tail_state(false).await;
+    let empty = h.preview("live", 8, false).await;
+    assert_eq!(empty["text"], "");
+    assert_eq!(empty["reset"], true);
+    assert_eq!(empty["next"], 0);
+    assert_eq!(empty["tailReady"], true);
+
+    h.send(start(2));
+    h.tail_state(true).await;
+    h.fixture("append").await;
+    assert_eq!(h.event("fileTail").await["text"], log_lines(1, 2));
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
 async fn file_tail_rejects_static_previews_and_falls_back_on_denied_exec_or_bad_overlap() {
     let mut h = Harness::new().await;
     h.connect(PASSWORD, false);
@@ -1298,7 +1331,7 @@ async fn sftp_preview_live_dense_log_batches() {
     h.connect(PASSWORD, false);
     h.trust(None, true).await;
     h.preview("live", 8, true).await;
-    let before = h.fixture("preview-reads").await["bytes"].as_u64().unwrap();
+    let before = h.fixture("preview-reads").await;
     let mut pages = 0;
     let mut elapsed = Duration::ZERO;
     let mut lines = 12345;
@@ -1322,10 +1355,70 @@ async fn sftp_preview_live_dense_log_batches() {
         assert_eq!(text, log_lines(lines + 1, end));
         lines = end;
     }
-    let bytes = h.fixture("preview-reads").await["bytes"].as_u64().unwrap() - before;
-    eprintln!("100000 live rows: {pages} replies, {bytes} SFTP bytes, {elapsed:?} reading");
+    let after = h.fixture("preview-reads").await;
+    let delta = |key: &str| after[key].as_u64().unwrap() - before[key].as_u64().unwrap();
+    let bytes = delta("bytes");
+    let reads = delta("reads");
+    eprintln!(
+        "100000 live rows: {pages} replies, {reads} SFTP reads, {bytes} bytes, {elapsed:?} reading"
+    );
     assert_eq!(pages, 5);
+    assert_eq!(delta("opens"), 5);
+    assert!(reads <= 40, "more than eight 32 KiB reads per batch");
     assert_eq!(bytes, log_lines(12346, lines).len() as u64 + 5 * 64);
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn sftp_preview_live_rechecks_overlap_between_batches_even_with_identical_metadata() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    h.preview("live", 8, true).await;
+    h.fixture("append-burst").await;
+    h.fixture("append-burst").await;
+    let first = h.preview("live", 8, false).await;
+    assert_eq!(first["more"], true);
+    assert_eq!(first["reset"], false);
+    h.fixture("rotate-same-stamp").await;
+    let rotated = h.preview("live", 8, false).await;
+    assert_eq!(rotated["reset"], true);
+    assert_eq!(rotated["more"], false);
+    assert_eq!(
+        rotated["text"],
+        log_lines(52326, 52345).replace("line", "roll")
+    );
+    h.fixture("append").await;
+    assert_eq!(
+        h.preview("live", 8, false).await["text"],
+        log_lines(52346, 52347)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn sftp_preview_live_tolerates_a_rotation_gap_only_after_opening_the_file() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    h.fixture("preview-missing-once").await;
+    let open = json!({"op":"preview","path":"/tmp/foo.txt","mode":"live","token":7,"start":true});
+    assert_eq!(h.request(open, "fileError").await["token"], 7);
+
+    let initial = h.preview("live", 8, true).await;
+    h.fixture("preview-missing-once").await;
+    let gap = h.preview("live", 8, false).await;
+    assert_eq!(gap["text"], "");
+    assert_eq!(gap["next"], initial["next"]);
+    assert_eq!(gap["reset"], false);
+    assert_eq!(gap["more"], false);
+    h.fixture("rotate-same-stamp").await;
+    let rotated = h.preview("live", 8, false).await;
+    assert_eq!(rotated["reset"], true);
+    assert_eq!(
+        rotated["text"],
+        log_lines(12326, 12345).replace("line", "roll")
+    );
 }
 
 #[tokio::test]
@@ -1345,7 +1438,10 @@ async fn sftp_preview_live_handles_append_truncation_and_same_size_rotation() {
     assert_eq!(idle["next"], initial["next"]);
     assert_eq!(idle["more"], false);
     assert_eq!(idle["reset"], false);
-    assert_eq!(h.fixture("preview-reads").await, before);
+    let after = h.fixture("preview-reads").await;
+    assert_eq!(after["stats"], before["stats"].as_u64().unwrap() + 1);
+    assert_eq!(after["opens"], before["opens"]);
+    assert_eq!(after["reads"], before["reads"]);
 
     assert_eq!(h.fixture("append").await["lines"], 12347);
     let appended = h.preview("live", 8, false).await;
@@ -2357,6 +2453,31 @@ async fn saved_password_requires_opt_in_valid_login_matching_identity_and_host_k
 }
 
 #[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn frp_slow_discovery_does_not_block_stop_or_duplicate_ssh_probes() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    h.fixture("frp-hold").await;
+    let detect = json!({"op":"frp","action":"detect"});
+    h.send(detect.clone());
+    let started = timeout(WAIT, h.control.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(started, r#"{"detecting":true}"#);
+    h.send(detect);
+    h.send(json!({"op":"frp","action":"stop","mapping":1}));
+    let reply = timeout(Duration::from_secs(2), h.event("frp"))
+        .await
+        .expect("stop blocked on discovery");
+    assert_eq!(reply["state"], "stopped");
+    assert_eq!(h.fixture("frp-release").await, json!({}));
+    assert_eq!(h.event("frp").await["state"], "detected");
+}
+
+#[tokio::test]
 #[ignore = "requires Node, ssh2 and REEFSSH_TEST_FRP_DIR with the official frpc and frps binaries"]
 async fn frp_live_bidirectional_tcp_over_loopback_ssh() {
     use tokio::{
@@ -2364,6 +2485,7 @@ async fn frp_live_bidirectional_tcp_over_loopback_ssh() {
         net::{TcpListener, TcpStream},
     };
     let Some(dir) = std::env::var_os("REEFSSH_TEST_FRP_DIR") else {
+        eprintln!("Skipping real FRP processes: REEFSSH_TEST_FRP_DIR is unset");
         return;
     };
     let mut h = Harness::new().await;
@@ -2461,10 +2583,44 @@ async fn frp_live_bidirectional_tcp_over_loopback_ssh() {
             "FRP toServer={direction} measured {} / {} kb/s",
             sample["up"], sample["down"]
         );
+        if direction {
+            // Hidden panels must keep forwarding without sending traffic frames.
+            h.send(json!({"op":"frp","action":"observe","visible":false}));
+            timeout(Duration::from_secs(5), async {
+                let mut user = TcpStream::connect((addr, listener)).await.unwrap();
+                let (mut service, _) = target.accept().await.unwrap();
+                user.write_all(b"hidden").await.unwrap();
+                let mut data = [0; 6];
+                service.read_exact(&mut data).await.unwrap();
+                assert_eq!(&data, b"hidden");
+            })
+            .await
+            .expect("Background mapping stopped");
+            assert!(
+                timeout(Duration::from_millis(1250), wait_for(&mut h, "traffic"))
+                    .await
+                    .is_err()
+            );
+            h.send(json!({"op":"frp","action":"observe","visible":true}));
+        }
         h.send(json!({"op":"frp","action":"stop","mapping":1}));
         wait_for(&mut h, "stopped").await;
         assert!(TcpStream::connect((addr, listener)).await.is_err());
     }
+    // Closing the SSH tab skips the explicit stop request. Check the remote
+    // listener while the fixture is still alive, before reconnecting.
+    h.send(json!({"op":"frp","action":"start","mapping":2,"local":local,"remote":remote,"toServer":true}));
+    wait_for(&mut h, "running").await;
+    h.send(json!({"op":"close"}));
+    timeout(Duration::from_secs(5), async {
+        while TcpListener::bind((addr, remote)).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("FRP listener survived SSH disconnect");
+    h.connect(PASSWORD, false);
+    h.event("ready").await;
     let cleared = json!({"frpc":"","frps":""});
     assert_eq!(
         h.request(save(&cleared), "frpPaths").await["paths"],

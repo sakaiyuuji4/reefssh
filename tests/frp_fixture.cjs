@@ -53,6 +53,14 @@ module.exports = (client, folder) => {
       });
       return;
     }
+    if (!process.env.REEFSSH_TEST_FRP_DIR || !command.startsWith('# REEFSSH_FRP_RUN_V1\n')) {
+      return channel.close();
+    }
+    // Emulate the remote script's loopback-only control connection.
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (/^(http|https|all)_proxy$/i.test(key)) delete env[key];
+    }
     channel.on('data', (chunk) => {
       input += chunk;
       if (!input.endsWith('REEF_END\n') || child) return;
@@ -78,7 +86,7 @@ module.exports = (client, folder) => {
       const file = path.resolve(__dirname, '../.build', folder, 'test-' + role + '.toml');
       fs.writeFileSync(file, config, {mode:0o600});
       const exe = path.join(process.env.REEFSSH_TEST_FRP_DIR, role + (process.platform === 'win32' ? '.exe' : ''));
-      const proc = child = spawn(exe, ['-c',file], {windowsHide:true, stdio:['ignore','pipe','pipe']});
+      const proc = child = spawn(exe, ['-c',file], {env, windowsHide:true, stdio:['ignore','pipe','pipe']});
       for (const stream of [proc.stdout,proc.stderr]) stream.on('data', (buf) => channel.write(buf));
       channel.once('end', () => proc.kill());
       channel.once('close', () => proc.kill());

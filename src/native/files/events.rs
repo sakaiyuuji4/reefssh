@@ -334,7 +334,7 @@ impl Files {
                 }
                 Msg::Follow => {
                     p.follow = true;
-                    p.offset = p.max_scroll();
+                    p.set_offset(p.max_scroll());
                     return vec![p.scroll_vertical()];
                 }
                 Msg::Export | Msg::PreviewScroll { .. } => {}
@@ -597,8 +597,7 @@ impl Files {
                     && p.sync.is_none()
                 {
                     if p.mode == "live" {
-                        p.paused = !p.paused;
-                        return p.request(false);
+                        return p.toggle_pause();
                     }
                     return p.request(false);
                 }
@@ -623,7 +622,7 @@ impl Files {
                     && p.edit.is_none()
                 {
                     let old = p.offset;
-                    p.offset = y;
+                    p.set_offset(y);
                     // A wide row can leave the virtualized window on append.
                     // Keep its scroll range until the reader returns to the left edge.
                     p.min_width = if x > 0. { width } else { 0. };

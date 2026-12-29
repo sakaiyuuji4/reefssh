@@ -13,6 +13,7 @@ while IFS= read -r line; do
 done
 [ "$line" = REEF_END ] || exit 1
 exec 3<&0
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 "$program" -c "$conf" </dev/null 3<&- 2>&1 &
 child=$!
 ( IFS= read -r stop <&3; kill "$child" 2>/dev/null ) </dev/null &

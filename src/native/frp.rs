@@ -47,10 +47,14 @@ pub enum Msg {
 enum State {
     Starting,
     Running,
-    Stopping,
-    Reversing,
     Stopped,
     Error,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Stop {
+    Pause,
+    Reverse,
 }
 
 struct Card {
@@ -59,6 +63,7 @@ struct Card {
     remote: u16,
     to_server: bool,
     state: State,
+    pending: Option<Stop>,
     up: f64,
     down: f64,
     error: String,
@@ -81,19 +86,16 @@ impl Card {
         json!({"op":"frp","action":"start","mapping":self.id,"local":self.local,
             "remote":self.remote,"toServer":self.to_server})
     }
-    fn stop(&mut self, reverse: bool) -> Value {
-        self.state = if reverse {
-            State::Reversing
-        } else {
-            State::Stopping
-        };
+    fn stop(&mut self, action: Stop) -> Value {
+        self.pending = Some(action);
+        self.error.clear();
         json!({"op":"frp","action":"stop","mapping":self.id})
     }
     fn inactive(&self) -> bool {
         matches!(self.state, State::Stopped | State::Error)
     }
     fn stopping(&self) -> bool {
-        matches!(self.state, State::Stopping | State::Reversing)
+        self.pending.is_some()
     }
     fn endpoint(&self, local: bool, host: &str) -> String {
         if local {
@@ -106,7 +108,8 @@ impl Card {
 
 #[derive(Default)]
 pub struct Panel {
-    pub attempted: bool,
+    attempted: bool,
+    visible: bool,
     tools: Value,
     settings: bool,
     saved: FrpPaths,
@@ -124,8 +127,60 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub fn visibility(&mut self, visible: bool) -> Option<Value> {
+        if !visible {
+            self.cancel_drag();
+        }
+        if self.visible == visible {
+            return None;
+        }
+        self.visible = visible;
+        if !self.attempted && visible {
+            self.attempted = true;
+            Some(json!({"op":"frp","action":"detect"}))
+        } else {
+            Some(json!({"op":"frp","action":"observe","visible":visible}))
+        }
+    }
+
     fn paths_reversed(&self) -> bool {
         self.editing.frpc.trim().ends_with("/frps") && self.editing.frps.trim().ends_with("/frpc")
+    }
+
+    // Check cached state before closing a working mapping. The worker still
+    // validates the actual paths and ports when the next pair starts.
+    fn check_reverse(&self, card: &Card, local_tools: &Value) -> Result<(), String> {
+        let to_server = !card.to_server;
+        let (here, there) = if to_server {
+            ("frpc", "frps")
+        } else {
+            ("frps", "frpc")
+        };
+        if !local_tools[here].is_string() {
+            return Err(format!("{} {here}", tr("请先指定本机", "Select local")));
+        }
+        if self.saved.get(there).is_none() && !self.tools[there].is_string() {
+            return Err(if self.tools.is_null() {
+                tr("正在检测服务器…", "Detecting server tools…").into()
+            } else {
+                format!("{} {there}", tr("服务器未找到", "Missing on server"))
+            });
+        }
+        if self.cards.iter().any(|other| {
+            other.id != card.id
+                && !other.inactive()
+                && crate::connection::frp::conflicting_ports(
+                    (to_server, card.local, card.remote),
+                    (other.to_server, other.local, other.remote),
+                )
+        }) {
+            return Err(tr(
+                "换向后端口冲突",
+                "Reversing would conflict with another mapping",
+            )
+            .into());
+        }
+        Ok(())
     }
 
     pub fn paths_changed(&mut self, paths: FrpPaths, own: bool) {
@@ -140,9 +195,14 @@ impl Panel {
         }
     }
     pub fn reset(&mut self) {
-        let paths = std::mem::take(&mut self.saved);
-        *self = Self::default();
-        self.paths_changed(paths, true);
+        // The session can still deliver replies for the removed panel.
+        *self = Self {
+            next: self.next,
+            saving: self.saving,
+            editing: self.saved.clone(),
+            saved: std::mem::take(&mut self.saved),
+            ..Self::default()
+        };
     }
     pub fn dragging(&self) -> bool {
         self.dragging.is_some()
@@ -153,8 +213,10 @@ impl Panel {
     pub fn disconnected(&mut self) {
         self.cancel_drag();
         self.latency = None;
+        self.saving = false;
         for card in &mut self.cards {
             card.state = State::Stopped;
+            card.pending = None;
             card.error.clear();
         }
     }
@@ -184,12 +246,20 @@ impl Panel {
                         card.up = event["up"].as_f64().unwrap_or_default();
                         card.down = event["down"].as_f64().unwrap_or_default();
                     }
-                    "stopped" if card.state == State::Reversing => {
-                        card.to_server = !card.to_server;
-                        return vec![card.start()];
+                    "stopped" if card.stopping() => {
+                        if card.pending.take() == Some(Stop::Reverse) {
+                            card.to_server = !card.to_server;
+                            return vec![card.start()];
+                        }
+                        card.state = State::Stopped;
                     }
-                    "stopped" if card.state == State::Stopping => card.state = State::Stopped,
+                    "stopError" if card.stopping() => {
+                        // The stop command never reached the worker. Keep its real state.
+                        card.pending = None;
+                        card.error = super::val(event, "error");
+                    }
                     "error" => {
+                        card.pending = None;
                         card.state = State::Error;
                         card.error = super::val(event, "error");
                     }
@@ -200,7 +270,7 @@ impl Panel {
         vec![]
     }
 
-    pub fn update(&mut self, msg: Msg, host: &str) -> Vec<Value> {
+    pub fn update(&mut self, msg: Msg, host: &str, local_tools: &Value) -> Vec<Value> {
         match msg {
             Msg::Settings => self.settings = !self.settings,
             Msg::Pick(tool) => return vec![json!({"op":"chooseFrp","tool":tool})],
@@ -228,6 +298,10 @@ impl Panel {
                 }
             }
             Msg::Detect => {
+                if self.attempted && self.tools.is_null() {
+                    return vec![];
+                }
+                self.attempted = true;
                 self.tools = Value::Null;
                 self.error.clear();
                 return vec![json!({"op":"frp","action":"detect"})];
@@ -279,6 +353,7 @@ impl Panel {
                     remote,
                     to_server,
                     state: State::Stopped,
+                    pending: None,
                     up: 0.,
                     down: 0.,
                     error: String::new(),
@@ -298,16 +373,22 @@ impl Panel {
                 let Some(id) = self.dragging.take() else {
                     return vec![];
                 };
-                if let Some(card) = self
+                if let Some(index) = self
                     .cards
-                    .iter_mut()
-                    .find(|c| c.id == id && !c.stopping() && c.to_server != direction)
+                    .iter()
+                    .position(|c| c.id == id && !c.stopping() && c.to_server != direction)
                 {
+                    if let Err(error) = self.check_reverse(&self.cards[index], local_tools) {
+                        self.error = error;
+                        return vec![];
+                    }
+                    self.error.clear();
+                    let card = &mut self.cards[index];
                     if card.inactive() {
                         card.to_server = direction;
                         return vec![card.start()];
                     }
-                    return vec![card.stop(true)];
+                    return vec![card.stop(Stop::Reverse)];
                 }
             }
             Msg::Copy(id, local) => {
@@ -320,7 +401,7 @@ impl Panel {
                     return vec![if card.inactive() {
                         card.start()
                     } else {
-                        card.stop(false)
+                        card.stop(Stop::Pause)
                     }];
                 }
             }
@@ -338,7 +419,13 @@ struct Arrows {
 struct Motion {
     last: Option<std::time::Instant>,
     progress: [f32; 2],
+    unfocused: bool,
+    drawn: std::cell::Cell<bool>,
 }
+
+// Smaller values round to 0.0 kb/s in the card.
+const MIN_VISIBLE_RATE: f64 = 0.05;
+
 impl canvas::Program<Msg> for Arrows {
     type State = Motion;
     fn update(
@@ -348,21 +435,37 @@ impl canvas::Program<Msg> for Arrows {
         _: Rectangle,
         _: mouse::Cursor,
     ) -> Option<canvas::Action<Msg>> {
-        let canvas::Event::Window(iced::window::Event::RedrawRequested(now)) = event else {
-            return None;
+        let now = match event {
+            canvas::Event::Window(iced::window::Event::Unfocused) => {
+                state.unfocused = true;
+                state.last = None;
+                return None;
+            }
+            canvas::Event::Window(iced::window::Event::Focused) => {
+                state.unfocused = false;
+                return Some(canvas::Action::request_redraw());
+            }
+            canvas::Event::Window(iced::window::Event::RedrawRequested(now)) => now,
+            _ => return None,
         };
-        if !self.running || self.rates == [0., 0.] {
+        if state.unfocused
+            || !self.running
+            || self.rates.iter().all(|&rate| rate < MIN_VISIBLE_RATE)
+        {
             state.last = None;
             return None;
         }
-        let dt = state
-            .last
-            .replace(*now)
+        // A scrollable can deliver redraw events to cards outside its viewport.
+        let previous = state.last.replace(*now);
+        if !state.drawn.replace(false) && previous.is_some() {
+            return None;
+        }
+        let dt = previous
             .map(|prev| now.saturating_duration_since(prev).as_secs_f32().min(0.1))
             .unwrap_or(0.);
         for (i, rate) in self.rates.iter().enumerate() {
-            let speed = 0.32 + (rate.log10().max(0.) as f32 * 0.22).min(1.2);
-            if *rate > 0. {
+            if *rate >= MIN_VISIBLE_RATE {
+                let speed = 0.32 + (rate.log10().max(0.) as f32 * 0.22).min(1.2);
                 state.progress[i] = (state.progress[i] + speed * dt).fract();
             }
         }
@@ -378,6 +481,7 @@ impl canvas::Program<Msg> for Arrows {
         bounds: Rectangle,
         _: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
+        state.drawn.set(true);
         let mut f = canvas::Frame::new(renderer, bounds.size());
         let mid = bounds.width * 0.5;
         let half = (mid - 3.).clamp(0., 73.);
@@ -396,7 +500,7 @@ impl canvas::Program<Msg> for Arrows {
                 &path,
                 canvas::Stroke::default().with_width(1.6).with_color(tint),
             );
-            if self.running && self.rates[i] > 0. {
+            if self.running && self.rates[i] >= MIN_VISIBLE_RATE {
                 let dot = Point::new(mid + half * direction * (state.progress[i] * 2. - 1.), y);
                 f.fill(&canvas::Path::circle(dot, 3.9), tint.scale_alpha(0.18));
                 f.fill(&canvas::Path::circle(dot, 2.7), tint);
@@ -440,7 +544,7 @@ impl Card {
     }
 
     fn view(&self, host: &str, latency: Option<u64>, dragging: bool) -> El<'_> {
-        let running = self.state == State::Running;
+        let running = self.state == State::Running && !self.stopping();
         let rate = |n: f64| {
             if running {
                 format!("{n:.1} kb/s")
@@ -464,13 +568,13 @@ impl Card {
         ]
         .align_x(Alignment::Center)
         .width(Fill);
-        let (label, tone) = match self.state {
-            State::Starting => (tr("启动中", "Starting"), BLUE),
-            State::Stopping => (tr("关闭中", "Stopping"), DIM),
-            State::Reversing => (tr("切换中", "Reversing"), BLUE),
-            State::Stopped => (tr("已暂停", "Paused"), DIM),
-            State::Error => (tr("失败", "Failed"), RED),
-            State::Running => (tr("已连接", "Active"), GREEN),
+        let (label, tone) = match (self.pending, self.state) {
+            (Some(Stop::Pause), _) => (tr("关闭中", "Stopping"), DIM),
+            (Some(Stop::Reverse), _) => (tr("切换中", "Reversing"), BLUE),
+            (None, State::Starting) => (tr("启动中", "Starting"), BLUE),
+            (None, State::Stopped) => (tr("已暂停", "Paused"), DIM),
+            (None, State::Error) => (tr("失败", "Failed"), RED),
+            (None, State::Running) => (tr("已连接", "Active"), GREEN),
         };
         let start = self.inactive();
         let time = if running {
@@ -712,7 +816,7 @@ impl Panel {
                 "RefreshCw",
                 DIM,
                 tr("重新检测", "Detect again"),
-                Some(Msg::Detect)
+                (!self.attempted || !self.tools.is_null()).then_some(Msg::Detect)
             ),
             container(
                 text(paths)
@@ -896,6 +1000,10 @@ mod tests {
     use super::*;
     const HOST: &str = "203.0.113.8";
 
+    fn both_tools() -> Value {
+        json!({"frpc":"frpc","frps":"frps"})
+    }
+
     #[test]
     fn frp_saved_paths_survive_detection_reopening_and_failed_edits() {
         let mut panel = Panel::default();
@@ -904,27 +1012,31 @@ mod tests {
             frps: String::new(),
         };
         panel.paths_changed(stored.clone(), true);
-        panel.update(Msg::Settings, HOST);
+        panel.update(Msg::Settings, HOST, &both_tools());
         assert_eq!(panel.editing, stored);
-        panel.update(Msg::ServerPath("frps", "/bad/frps".into()), HOST);
+        panel.update(
+            Msg::ServerPath("frps", "/bad/frps".into()),
+            HOST,
+            &both_tools(),
+        );
         panel.receive(&json!({"state":"detected","tools":{"frpc":"/bin/frpc","frps":"/bin/frps"}}));
         assert_eq!(panel.editing.frpc, stored.frpc);
         assert_eq!(panel.editing.frps, "/bad/frps");
         assert_eq!(
-            panel.update(Msg::SavePaths, HOST)[0]["paths"]["frps"],
+            panel.update(Msg::SavePaths, HOST, &both_tools())[0]["paths"]["frps"],
             "/bad/frps"
         );
-        assert!(panel.update(Msg::SavePaths, HOST).is_empty());
+        assert!(panel.update(Msg::SavePaths, HOST, &both_tools()).is_empty());
         panel.receive(&json!({"state":"saveError","error":"missing"}));
         assert!(!panel.saving);
         assert_eq!(panel.path_error, "missing");
         assert_eq!(panel.saved, stored);
         panel.reset();
-        panel.update(Msg::Settings, HOST);
+        panel.update(Msg::Settings, HOST, &both_tools());
         assert_eq!(panel.editing, stored);
-        panel.update(Msg::ServerPath("frpc", String::new()), HOST);
+        panel.update(Msg::ServerPath("frpc", String::new()), HOST, &both_tools());
         assert_eq!(
-            panel.update(Msg::SavePaths, HOST)[0]["paths"],
+            panel.update(Msg::SavePaths, HOST, &both_tools())[0]["paths"],
             json!({"frpc":"","frps":""})
         );
         panel.paths_changed(FrpPaths::default(), true);
@@ -936,15 +1048,15 @@ mod tests {
         let mut panel = Panel::default();
         let client = "/usr/local/frps/frpc";
         let server = "/usr/local/frps/frps";
-        panel.update(Msg::ServerPath("frpc", server.into()), HOST);
-        panel.update(Msg::ServerPath("frps", client.into()), HOST);
+        panel.update(Msg::ServerPath("frpc", server.into()), HOST, &both_tools());
+        panel.update(Msg::ServerPath("frps", client.into()), HOST, &both_tools());
         assert!(panel.paths_reversed());
-        assert!(panel.update(Msg::SavePaths, HOST).is_empty());
-        assert!(panel.update(Msg::SwapPaths, HOST).is_empty());
+        assert!(panel.update(Msg::SavePaths, HOST, &both_tools()).is_empty());
+        assert!(panel.update(Msg::SwapPaths, HOST, &both_tools()).is_empty());
         assert!(!panel.paths_reversed());
         assert_eq!(panel.saved, FrpPaths::default());
-        panel.update(Msg::SwapPaths, HOST);
-        let save = panel.update(Msg::SavePaths, HOST);
+        panel.update(Msg::SwapPaths, HOST, &both_tools());
+        let save = panel.update(Msg::SavePaths, HOST, &both_tools());
         assert_eq!(save[0]["paths"], json!({"frpc":client,"frps":server}));
     }
 
@@ -961,9 +1073,17 @@ mod tests {
         use iced_runtime::user_interface::{Cache, UserInterface};
         let mut p = Panel::default();
         p.receive(&json!({"state":"detected","tools":{"frpc":"/usr/local/frps/frpc","frps":"/usr/local/frps/frps"}}));
-        p.update(Msg::Settings, HOST);
-        p.update(Msg::ServerPath("frpc", "/usr/local/frps/frpc".into()), HOST);
-        p.update(Msg::ServerPath("frps", "/usr/local/frps/frps".into()), HOST);
+        p.update(Msg::Settings, HOST, &both_tools());
+        p.update(
+            Msg::ServerPath("frpc", "/usr/local/frps/frpc".into()),
+            HOST,
+            &both_tools(),
+        );
+        p.update(
+            Msg::ServerPath("frps", "/usr/local/frps/frps".into()),
+            HOST,
+            &both_tools(),
+        );
         let tools = json!({"frpc":r"C:\Program Files\ReefSSH\plugins\frp\frpc.exe","frps":r"C:\Program Files\ReefSSH\plugins\frp\frps.exe"});
         let mut r = iced::Renderer::new(crate::native::ui_font(), iced::Pixels(14.));
         let mut ui = UserInterface::build(
@@ -999,26 +1119,153 @@ mod tests {
     }
 
     fn add(p: &mut Panel, here: u16, there: u16, to_server: bool) -> Value {
-        p.update(Msg::Add(to_server), HOST);
-        p.update(Msg::Local(here.to_string()), HOST);
-        p.update(Msg::Remote(there.to_string()), HOST);
-        p.update(Msg::Submit, HOST).remove(0)
+        p.update(Msg::Add(to_server), HOST, &both_tools());
+        p.update(Msg::Local(here.to_string()), HOST, &both_tools());
+        p.update(Msg::Remote(there.to_string()), HOST, &both_tools());
+        p.update(Msg::Submit, HOST, &both_tools()).remove(0)
+    }
+
+    #[test]
+    fn frp_reopening_ignores_previous_mapping_events() {
+        let mut p = Panel::default();
+        let old = add(&mut p, 8000, 80, true);
+        p.reset();
+        let new = add(&mut p, 9000, 90, false);
+        assert_ne!(old["mapping"], new["mapping"]);
+        p.receive(&json!({"state":"running","mapping":old["mapping"]}));
+        p.receive(&json!({"state":"error","mapping":old["mapping"],"error":"late"}));
+        assert!(p.cards[0].state == State::Starting);
+        assert!(p.cards[0].error.is_empty());
+    }
+
+    #[test]
+    fn frp_rejected_stop_keeps_the_live_mapping_controllable() {
+        let mut p = Panel::default();
+        let tools = both_tools();
+        p.tools = tools.clone();
+        add(&mut p, 8000, 80, true);
+        p.update(Msg::Grab(1), HOST, &tools);
+        assert_eq!(
+            p.update(Msg::Drop(false), HOST, &tools)[0]["action"],
+            "stop"
+        );
+        p.receive(&json!({"state":"running","mapping":1}));
+        p.receive(&json!({"state":"stopError","mapping":1,"error":"busy"}));
+        p.update(Msg::Remove(1), HOST, &tools);
+        assert!(p.cards[0].to_server && p.cards[0].state == State::Running);
+        assert_eq!(p.cards[0].error, "busy");
+        assert_eq!(p.update(Msg::Toggle(1), HOST, &tools)[0]["action"], "stop");
+        assert!(
+            p.receive(&json!({"state":"stopped","mapping":1}))
+                .is_empty()
+        );
+        assert!(p.cards[0].state == State::Stopped);
+    }
+
+    #[test]
+    fn frp_reversal_requires_both_roles_and_respects_saved_paths() {
+        let mut p = Panel::default();
+        let tools = both_tools();
+        assert_eq!(p.update(Msg::Detect, HOST, &tools)[0]["action"], "detect");
+        assert!(p.update(Msg::Detect, HOST, &tools).is_empty());
+        p.receive(&json!({"state":"detected","tools":{"frps":"/bin/frps"}}));
+        add(&mut p, 8000, 80, true);
+        p.receive(&json!({"state":"running","mapping":1}));
+        p.update(Msg::Grab(1), HOST, &tools);
+        assert!(p.update(Msg::Drop(false), HOST, &tools).is_empty());
+        assert!(p.error.contains("frpc"));
+        p.paths_changed(
+            FrpPaths {
+                frpc: "/opt/frpc".into(),
+                ..FrpPaths::default()
+            },
+            true,
+        );
+        p.update(Msg::Grab(1), HOST, &tools);
+        assert!(
+            p.update(Msg::Drop(false), HOST, &json!({"frpc":"frpc"}))
+                .is_empty()
+        );
+        assert!(p.error.contains("frps"));
+        assert!(p.cards[0].state == State::Running && !p.cards[0].stopping());
+        p.update(Msg::Grab(1), HOST, &tools);
+        assert_eq!(
+            p.update(Msg::Drop(false), HOST, &tools)[0]["action"],
+            "stop"
+        );
+        assert!(p.error.is_empty());
+    }
+
+    #[test]
+    fn frp_reversal_keeps_shared_source_mappings_running() {
+        let tools = both_tools();
+        let mut p = Panel {
+            tools: tools.clone(),
+            ..Panel::default()
+        };
+        add(&mut p, 8000, 80, true);
+        add(&mut p, 8000, 8080, true);
+        for id in [1, 2] {
+            p.receive(&json!({"state":"running","mapping":id}));
+        }
+        p.update(Msg::Grab(1), HOST, &tools);
+        assert!(p.update(Msg::Drop(false), HOST, &tools).is_empty());
+        assert!(!p.error.is_empty());
+        assert!(
+            p.cards
+                .iter()
+                .all(|c| c.state == State::Running && !c.stopping())
+        );
+    }
+
+    #[test]
+    fn frp_animation_stops_when_offscreen_unfocused_or_idle() {
+        use canvas::Program;
+        use iced::window::Event;
+        let mut motion = Motion::default();
+        let mut arrows = Arrows {
+            running: true,
+            rates: [10., 0.],
+        };
+        let frame = || Event::RedrawRequested(std::time::Instant::now());
+        let update = |arrows: &Arrows, motion: &mut Motion, event| {
+            arrows.update(
+                motion,
+                &canvas::Event::Window(event),
+                Rectangle::default(),
+                mouse::Cursor::Unavailable,
+            )
+        };
+        assert!(update(&arrows, &mut motion, frame()).is_some());
+        // The scrollable skipped drawing this row.
+        assert!(update(&arrows, &mut motion, frame()).is_none());
+        motion.drawn.set(true);
+        assert!(update(&arrows, &mut motion, frame()).is_some());
+        assert!(update(&arrows, &mut motion, Event::Unfocused).is_none());
+        motion.drawn.set(true);
+        assert!(update(&arrows, &mut motion, frame()).is_none());
+        assert!(update(&arrows, &mut motion, Event::Focused).is_some());
+        assert!(update(&arrows, &mut motion, frame()).is_some());
+        arrows.rates = [0.01, 0.];
+        motion.drawn.set(true);
+        assert!(update(&arrows, &mut motion, frame()).is_none());
     }
 
     #[test]
     fn frp_card_uses_one_toggle_and_waits_for_stop_before_reversing() {
         let mut p = Panel::default();
+        p.tools = both_tools();
         assert_eq!(add(&mut p, 336, 99, true)["action"], "start");
         p.receive(&json!({"state":"running","mapping":1}));
-        p.update(Msg::Grab(1), HOST);
-        assert!(p.update(Msg::Drop(true), HOST).is_empty());
-        p.update(Msg::Grab(1), HOST);
+        p.update(Msg::Grab(1), HOST, &both_tools());
+        assert!(p.update(Msg::Drop(true), HOST, &both_tools()).is_empty());
+        p.update(Msg::Grab(1), HOST, &both_tools());
         assert_eq!(
-            p.update(Msg::Drop(false), HOST),
+            p.update(Msg::Drop(false), HOST, &both_tools()),
             [json!({"op":"frp","action":"stop","mapping":1})]
         );
-        assert!(p.cards[0].to_server && p.cards[0].state == State::Reversing);
-        assert!(p.update(Msg::Toggle(1), HOST).is_empty());
+        assert!(p.cards[0].to_server && p.cards[0].pending == Some(Stop::Reverse));
+        assert!(p.update(Msg::Toggle(1), HOST, &both_tools()).is_empty());
         assert!(
             p.receive(&json!({"state":"running","mapping":1}))
                 .is_empty()
@@ -1035,30 +1282,39 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            p.update(Msg::Copy(1, true), HOST)[0]["text"],
+            p.update(Msg::Copy(1, true), HOST, &both_tools())[0]["text"],
             "127.0.0.1:336"
         );
         assert_eq!(
-            p.update(Msg::Copy(1, false), HOST)[0]["text"],
+            p.update(Msg::Copy(1, false), HOST, &both_tools())[0]["text"],
             "203.0.113.8:99"
         );
-        assert_eq!(p.update(Msg::Copy(1, false), "::1")[0]["text"], "[::1]:99");
+        assert_eq!(
+            p.update(Msg::Copy(1, false), "::1", &both_tools())[0]["text"],
+            "[::1]:99"
+        );
         p.receive(&json!({"state":"running","mapping":1}));
-        assert_eq!(p.update(Msg::Toggle(1), HOST)[0]["action"], "stop");
+        assert_eq!(
+            p.update(Msg::Toggle(1), HOST, &both_tools())[0]["action"],
+            "stop"
+        );
         assert!(
             p.receive(&json!({"state":"stopped","mapping":1}))
                 .is_empty()
         );
         assert!(p.cards[0].state == State::Stopped);
-        assert_eq!(p.update(Msg::Toggle(1), HOST)[0]["action"], "start");
-        p.update(Msg::Grab(1), HOST);
-        p.update(Msg::Drop(true), HOST);
+        assert_eq!(
+            p.update(Msg::Toggle(1), HOST, &both_tools())[0]["action"],
+            "start"
+        );
+        p.update(Msg::Grab(1), HOST, &both_tools());
+        p.update(Msg::Drop(true), HOST, &both_tools());
         assert!(
             p.receive(&json!({"state":"error","mapping":1,"error":"stop unconfirmed"}))
                 .is_empty()
         );
         assert!(!p.cards[0].to_server && p.cards[0].state == State::Error);
-        p.update(Msg::Remove(1), HOST);
+        p.update(Msg::Remove(1), HOST, &both_tools());
         assert!(p.cards.is_empty());
     }
 
@@ -1127,10 +1383,10 @@ mod tests {
             }
             cache = ui.into_cache();
             for msg in out {
-                p.update(msg, HOST);
+                p.update(msg, HOST, &both_tools());
             }
         }
-        assert!(p.cards[0].state == State::Reversing);
+        assert!(p.cards[0].pending == Some(Stop::Reverse));
         // Repeated clicks at one point must never land on Remove.
         let position = Point::new(1006., 62.);
         for (action, state) in [
@@ -1154,7 +1410,10 @@ mod tests {
             );
             cache = ui.into_cache();
             assert!(matches!(out.as_slice(), [Msg::Toggle(2)]), "{out:?}");
-            assert_eq!(p.update(out.pop().unwrap(), HOST)[0]["action"], action);
+            assert_eq!(
+                p.update(out.pop().unwrap(), HOST, &both_tools())[0]["action"],
+                action
+            );
             p.receive(&json!({"state":state,"mapping":2}));
         }
     }

@@ -486,7 +486,7 @@ impl App {
             }));
         }
         let foreground = self.current().filter(|s| {
-            s.phase == Phase::Ready && self.bottom_visible() && !s.monitor.overlay_open()
+            s.phase == Phase::Ready && self.readers_visible() && !s.monitor.overlay_open()
         });
         let interval = if self.checking.is_some() {
             Some(Duration::from_millis(200))
@@ -514,6 +514,12 @@ impl App {
     }
     fn bottom_visible(&self) -> bool {
         self.dock && !self.low() && !self.full
+    }
+    fn readers_visible(&self) -> bool {
+        self.bottom_visible()
+            && self.prompt.is_none()
+            && self.plugin_terminal.is_none()
+            && self.panel.is_none()
     }
     fn left_visible(&self) -> bool {
         self.left
@@ -1637,7 +1643,7 @@ impl App {
             return;
         }
         let id = self.active;
-        let dock = self.bottom_visible();
+        let dock = self.readers_visible();
         if let Some(s) = self.sessions.get_mut(&id)
             && dock
             && !s.monitor.overlay_open()
@@ -1645,7 +1651,7 @@ impl App {
         {
             let cmds = if s.files.overlay_open() {
                 s.files.tick()
-            } else if s.pane.starts_with("extra-") {
+            } else if s.pane.starts_with("extra-") && s.pane != frp::TAB {
                 self.plugins.tick(id, &s.pane)
             } else {
                 vec![]
@@ -2004,7 +2010,7 @@ impl App {
                     && s.phase == Phase::Ready
                 {
                     self.term_focus = false;
-                    out = s.frp.update(m, &s.peer);
+                    out = s.frp.update(m, &s.peer, &self.init["frpTools"]);
                 }
             }
             Msg::Plugin(id, m) if sid == id => {
@@ -2014,12 +2020,12 @@ impl App {
             _ => {}
         }
         self.dispatch(sid, out);
+        if !self.prompts.is_empty() {
+            self.next_prompt();
+        }
         let enabled = self.plugins.frp_enabled();
-        let low = self.low();
+        let visible = self.readers_visible();
         for (&id, s) in &mut self.sessions {
-            if id != self.active || s.pane != frp::TAB || low {
-                s.frp.cancel_drag();
-            }
             if s.phase != Phase::Ready {
                 continue;
             }
@@ -2029,13 +2035,18 @@ impl App {
                     s.pane = "files".into();
                 }
                 let _ = self.tx.send(json!({"op":"frp","id":id,"action":"stopAll"}));
-            } else if enabled && !low && !s.frp.attempted {
-                s.frp.attempted = true;
-                let _ = self.tx.send(json!({"op":"frp","id":id,"action":"detect"}));
+            } else if enabled
+                && let Some(mut cmd) = s.frp.visibility(
+                    visible
+                        && id == self.active
+                        && s.pane == frp::TAB
+                        && !s.monitor.overlay_open()
+                        && !s.files.overlay_open(),
+                )
+            {
+                cmd["id"] = id.into();
+                let _ = self.tx.send(cmd);
             }
-        }
-        if !self.prompts.is_empty() {
-            self.next_prompt();
         }
         if let Some(before) = plugin_before
             && (sid != self.active
@@ -2055,16 +2066,9 @@ impl App {
             let commands = s.files.sync_tail(false);
             self.dispatch(sid, commands);
         }
-        let visible = self.bottom_visible();
         if let Some(s) = self.sessions.get_mut(&self.active) {
             let active = visible && s.phase == Phase::Ready && !s.monitor.overlay_open();
-            if !active
-                || s.pane != "files"
-                || self.term_focus
-                || self.panel.is_some()
-                || self.prompt.is_some()
-                || self.plugin_terminal.is_some()
-            {
+            if !active || s.pane != "files" || self.term_focus {
                 s.files.cancel_click();
             }
             let commands = s.files.sync_tail(active);

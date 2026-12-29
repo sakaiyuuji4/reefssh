@@ -246,7 +246,15 @@ pub(super) struct Preview {
     size: usize,
     pub interval: Duration,
     pub tail_ready: bool,
+    pub restore_on_show: bool,
     behind_since: Option<Instant>,
+    paused_page: Option<Box<Value>>,
+    rendered: std::cell::OnceCell<Vec<RenderedLine>>,
+}
+
+struct RenderedLine {
+    decoded: Option<String>,
+    color: Option<Color>,
 }
 
 impl Preview {
@@ -278,7 +286,10 @@ impl Preview {
             size: 0,
             interval: IDLE,
             tail_ready: false,
+            restore_on_show: false,
             behind_since: None,
+            paused_page: None,
+            rendered: Default::default(),
         }
     }
 
@@ -320,6 +331,17 @@ impl Preview {
             .is_some_and(|start| start.elapsed() >= Duration::from_secs(1))
     }
 
+    pub fn toggle_pause(&mut self) -> Vec<Value> {
+        self.paused = !self.paused;
+        if self.paused {
+            return vec![];
+        }
+        if let Some(page) = self.paused_page.take() {
+            return self.apply_page(&page);
+        }
+        self.request(false)
+    }
+
     pub fn receive(&mut self, m: &Value) -> Vec<Value> {
         if self.stream.is_some()
             || !self.pending
@@ -331,6 +353,16 @@ impl Preview {
         }
         self.pending = false;
         self.checked = true;
+        // SFTP has already advanced its cursor. Keep the single in-flight
+        // reply until resume, even if it replaces the file on rotation.
+        if self.paused {
+            self.paused_page = Some(Box::new(m.clone()));
+            return vec![];
+        }
+        self.apply_page(m)
+    }
+
+    fn apply_page(&mut self, m: &Value) -> Vec<Value> {
         if m["tailReady"] == true {
             self.tail_ready = true;
         }
@@ -352,6 +384,8 @@ impl Preview {
         }
         if m["reset"] == true {
             self.rows.clear();
+            self.rendered.take();
+            self.offset = 0.;
             self.dropped_rows = 0;
             self.follow = true;
             self.size = 0;
@@ -365,6 +399,10 @@ impl Preview {
         let mut raw = field(m, "text");
         let tail = self.mode == "tail";
         let live = self.mode == "live";
+        let at_capacity = live
+            && self.follow
+            && self.rows.len() == MAX_LOG_ROWS
+            && self.offset == self.max_scroll();
         // A burst of short lines can replace the whole live window. Skip
         // discarded lines before allocating strings or growing the deque.
         if live
@@ -409,6 +447,7 @@ impl Preview {
         if raw.is_empty() {
             return vec![];
         }
+        self.rendered.take();
         let mut lines = raw.split_inclusive('\n');
         if live
             && self.partial
@@ -462,6 +501,10 @@ impl Preview {
         self.dropped_rows = self.dropped_rows.saturating_add(removed);
         if (tail && first) || (live && self.follow) {
             self.offset = self.max_scroll();
+            // A rolling window keeps the same height and bottom position.
+            if at_capacity && self.rows.len() == MAX_LOG_ROWS {
+                return vec![];
+            }
         } else if tail {
             self.offset = (self.offset + added as f32 * LINE).min(self.max_scroll());
         } else if removed > 0 {
@@ -482,6 +525,13 @@ impl Preview {
 
     pub fn max_scroll(&self) -> f32 {
         (self.rows.len() as f32 * LINE - self.height()).max(0.)
+    }
+
+    pub fn set_offset(&mut self, y: f32) {
+        if (self.offset / LINE) as usize != (y / LINE) as usize {
+            self.rendered.take();
+        }
+        self.offset = y;
     }
 
     pub fn wheel(&mut self, delta: f32) -> Vec<Value> {
@@ -683,12 +733,30 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
         && p.path
             .rsplit_once('.')
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("log"));
-    for line in p.rows.range(first..end) {
-        let line = displayed_line(line);
-        let color = if is_log { log::line_color(&line) } else { None };
+    // Reuse ANSI decoding and JSON level parsing across unrelated redraws.
+    // Cache only the visible window and borrow ordinary lines from the deque.
+    let rendered = p.rendered.get_or_init(|| {
+        p.rows
+            .range(first..end)
+            .map(|raw| {
+                let line = displayed_line(raw);
+                let color = if is_log { log::line_color(&line) } else { None };
+                let decoded = match line {
+                    std::borrow::Cow::Borrowed(_) => None,
+                    std::borrow::Cow::Owned(s) => Some(s),
+                };
+                RenderedLine { decoded, color }
+            })
+            .collect()
+    });
+    for (raw, line) in p.rows.range(first..end).zip(rendered) {
+        let shown = line
+            .decoded
+            .as_deref()
+            .unwrap_or_else(|| raw.trim_end_matches(['\r', '\n']));
         lines = lines.push(
-            text(line)
-                .color_maybe(color)
+            text(shown)
+                .color_maybe(line.color)
                 .size(14)
                 .font(mono_font())
                 .height(LINE)

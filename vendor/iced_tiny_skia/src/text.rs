@@ -42,7 +42,7 @@ impl Pipeline {
         position: Point,
         color: Color,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: Option<&tiny_skia::Mask>,
+        clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
         let Some(paragraph) = paragraph.upgrade() else {
@@ -58,7 +58,7 @@ impl Pipeline {
             position,
             color,
             pixels,
-            clip_mask,
+            clip_bounds,
             transformation,
         );
     }
@@ -69,7 +69,7 @@ impl Pipeline {
         position: Point,
         color: Color,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: Option<&tiny_skia::Mask>,
+        clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
         let Some(editor) = editor.upgrade() else {
@@ -85,7 +85,7 @@ impl Pipeline {
             position,
             color,
             pixels,
-            clip_mask,
+            clip_bounds,
             transformation,
         );
     }
@@ -102,7 +102,7 @@ impl Pipeline {
         align_y: alignment::Vertical,
         shaping: Shaping,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: Option<&tiny_skia::Mask>,
+        clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
         let line_height = f32::from(line_height);
@@ -146,7 +146,7 @@ impl Pipeline {
             Point::new(x, y),
             color,
             pixels,
-            clip_mask,
+            clip_bounds,
             transformation,
         );
     }
@@ -157,7 +157,7 @@ impl Pipeline {
         position: Point,
         color: Color,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: Option<&tiny_skia::Mask>,
+        clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
         let mut font_system = font_system().write().expect("Write font system");
@@ -169,7 +169,7 @@ impl Pipeline {
             position,
             color,
             pixels,
-            clip_mask,
+            clip_bounds,
             transformation,
         );
     }
@@ -187,14 +187,25 @@ fn draw(
     position: Point,
     color: Color,
     pixels: &mut tiny_skia::PixmapMut<'_>,
-    clip_mask: Option<&tiny_skia::Mask>,
+    clip_bounds: Rectangle,
     transformation: Transformation,
 ) {
+    let [left, top, right, bottom] = crate::clip::pixel_edges(
+        clip_bounds,
+        pixels.width(),
+        pixels.height(),
+    )
+    .map(|edge| edge as i32);
+    let Some(clip) = tiny_skia::IntRect::from_ltrb(left, top, right, bottom)
+    else {
+        return;
+    };
     let position = position * transformation;
 
     let mut swash = cosmic_text::SwashCache::new();
 
     for run in buffer.layout_runs() {
+        let baseline = (run.line_y * transformation.scale_factor()).round() as i32;
         for glyph in run.glyphs {
             let physical_glyph = glyph.physical(
                 (position.x, position.y),
@@ -207,6 +218,16 @@ fn draw(
                 font_system,
                 &mut swash,
             ) {
+                let x = physical_glyph.x.saturating_add(placement.left);
+                let y = physical_glyph.y.saturating_sub(placement.top)
+                    .saturating_add(baseline);
+                let Some(visible) = tiny_skia::IntRect::from_xywh(
+                    x, y, placement.width, placement.height,
+                )
+                .and_then(|bounds| clip.intersect(&bounds))
+                else {
+                    continue;
+                };
                 let pixmap = tiny_skia::PixmapRef::from_bytes(
                     buffer,
                     placement.width,
@@ -220,18 +241,23 @@ fn draw(
                         .map(|c| c.a() as f32 / 255.0)
                         .unwrap_or(1.0);
 
-                pixels.draw_pixmap(
-                    physical_glyph.x + placement.left,
-                    physical_glyph.y - placement.top
-                        + (run.line_y * transformation.scale_factor()).round()
-                            as i32,
-                    pixmap,
-                    &tiny_skia::PixmapPaint {
-                        opacity,
-                        ..tiny_skia::PixmapPaint::default()
+                // As in tiny-skia's draw_pixmap, anchor the shader at the
+                // original glyph. Crop only the fill, without a window mask.
+                pixels.fill_rect(
+                    visible.to_rect(),
+                    &tiny_skia::Paint {
+                        shader: tiny_skia::Pattern::new(
+                            pixmap,
+                            tiny_skia::SpreadMode::Pad,
+                            tiny_skia::FilterQuality::Nearest,
+                            opacity,
+                            tiny_skia::Transform::from_translate(x as f32, y as f32),
+                        ),
+                        anti_alias: false,
+                        ..tiny_skia::Paint::default()
                     },
                     tiny_skia::Transform::identity(),
-                    clip_mask,
+                    None,
                 );
             }
         }

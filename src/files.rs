@@ -628,11 +628,12 @@ fn read_blocks<'a>(
         .map(move |start| async move {
             let len = (end - start).min(block as u64) as usize;
             let mut bytes = file_request(file.read_at(start, len)).await?;
+            let short_read = || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, early_eof);
             while bytes.len() < len {
-                ensure!(!bytes.is_empty(), early_eof);
+                ensure!(!bytes.is_empty(), short_read());
                 let at = start + bytes.len() as u64;
                 let more = file_request(file.read_at(at, len - bytes.len())).await?;
-                ensure!(!more.is_empty(), early_eof);
+                ensure!(!more.is_empty(), short_read());
                 bytes.extend_from_slice(&more);
             }
             Ok(bytes)
@@ -1614,7 +1615,7 @@ impl PreviewSource for RemoteFile {
 
 // A preview is a cursor, not an open SFTP handle. Static pages keep the
 // original byte boundary. Live pages remember at most the last 64 bytes to
-// distinguish an append from a rotation when the metadata changes.
+// distinguish an append from a rotation between reads.
 #[derive(Clone)]
 struct Preview {
     path: String,
@@ -1626,6 +1627,7 @@ struct Preview {
     stamp: (Option<u32>, Option<u32>, Option<u32>),
     anchor: zeroize::Zeroizing<Vec<u8>>,
     verify_anchor: bool,
+    rotation_misses: u8,
     lines: segment::Lines,
 }
 
@@ -1641,25 +1643,49 @@ impl Preview {
             stamp: (None, None, None),
             anchor: Default::default(),
             verify_anchor: false,
+            rotation_misses: 0,
             lines: Default::default(),
         }
     }
 
-    fn response(&self, text: &str, reset: bool) -> Value {
+    fn response(&self, text: String, reset: bool) -> Value {
         let offset = if self.mode == "tail" {
             self.next
         } else {
             self.next.saturating_sub(text.len() as u64)
         };
-        json!({
+        let mut response = json!({
             "type":"preview", "path":self.path, "mode":self.mode, "token":self.token,
             "offset":offset, "editable":self.mode != "live" && self.lines.editable,
-            "text":text, "next":self.next, "more":self.more, "reset":reset
-        })
+            "next":self.next, "more":self.more, "reset":reset
+        });
+        response["text"] = text.into();
+        response
+    }
+
+    fn wait_for_rotation(&mut self, error: &anyhow::Error) -> bool {
+        // During rename/create the path may disappear or an in-flight read
+        // may hit EOF. Let the viewer's idle tick retry without blocking SFTP.
+        if self.mode != "live" || self.rotation_misses >= 5 {
+            return false;
+        }
+        let missing = matches!(error.downcast_ref::<SftpError>(),
+            Some(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile);
+        if !missing
+            && !error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+        {
+            return false;
+        }
+        self.rotation_misses += 1;
+        self.more = false;
+        true
     }
 
     fn unchanged(&self, attrs: &FileAttributes) -> bool {
         !self.verify_anchor
+            && self.rotation_misses == 0
             && attrs.size == Some(self.end)
             && self.stamp == (attrs.mtime, attrs.uid, attrs.gid)
     }
@@ -1711,14 +1737,12 @@ impl Preview {
             return Ok((page.text, false));
         }
 
-        let mut reset = !start && size < self.end;
+        let mut reset = !start && (size < self.end || self.rotation_misses > 0);
         let mut text = String::new();
         if !start && !reset {
-            let overlap = if self.unchanged(attrs) {
-                0
-            } else {
-                self.anchor.len()
-            };
+            // Catch-up reads already fetch new bytes. Include the anchor in
+            // that same request even if size and second-resolution mtime match.
+            let overlap = self.anchor.len();
             let from = self.next - overlap as u64;
             let end = from.saturating_add(LIVE_WINDOW as u64).min(size);
             let data = file.live_bytes(from..end).await?;
@@ -1740,6 +1764,7 @@ impl Preview {
         self.end = size;
         self.stamp = (attrs.mtime, attrs.uid, attrs.gid);
         self.verify_anchor = false;
+        self.rotation_misses = 0;
         self.remember(text.as_bytes());
         Ok((text, reset))
     }
@@ -1778,9 +1803,27 @@ async fn preview(
             )
         );
         if mode != "live" && !previous.more {
-            return Ok(previous.response("", false));
+            return Ok(previous.response(String::new(), false));
         }
     }
+    let result = preview_page(sftp, current, path, mode, token, start).await;
+    if let Err(error) = &result
+        && let Some(previous) = current
+        && previous.wait_for_rotation(error)
+    {
+        return Ok(previous.response(String::new(), false));
+    }
+    result
+}
+
+async fn preview_page(
+    sftp: &SftpSession,
+    current: &mut Option<Preview>,
+    path: &str,
+    mode: &str,
+    token: u64,
+    start: bool,
+) -> Result<Value> {
     let attrs = file_request(sftp.symlink_metadata(path))
         .await
         .map_err(|e| file_error(FileAction::CheckPreview, e))?;
@@ -1798,7 +1841,7 @@ async fn preview(
         && !previous.more
         && previous.unchanged(&attrs)
     {
-        return Ok(previous.response("", false));
+        return Ok(previous.response(String::new(), false));
     }
     let mut cursor = current
         .clone()
@@ -1826,7 +1869,7 @@ async fn preview(
         ))?;
     let (text, reset) =
         result.map_err(|_| file_error(FileAction::ReadPreview, SftpError::Timeout))??;
-    let mut response = cursor.response(&text, reset);
+    let mut response = cursor.response(text, reset);
     // Retry a stopped tail only for a confirmed rotation. Some servers emit
     // stderr and immediately exit on an unsupported -F. Never loop on that.
     let rotated = reset && current.as_ref().is_some_and(|p| p.verify_anchor);
@@ -2143,6 +2186,28 @@ mod tests {
         assert!(!view.more);
         assert_eq!(view.next as usize, appended.len());
         assert_eq!(view.anchor.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn live_rotation_retries_are_bounded_and_dont_hide_other_failures() {
+        let mut view = Preview::new("/log", "live", 3);
+        read_preview(&mut view, b"old\n", true, 1).await;
+        view.more = true;
+        let short = std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into();
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied).into();
+        assert!(!view.wait_for_rotation(&denied));
+        assert!(!Preview::new("/log", "head", 4).wait_for_rotation(&short));
+        for _ in 0..5 {
+            assert!(view.wait_for_rotation(&short));
+            assert!(!view.more);
+            assert_eq!(view.next, 4);
+        }
+        assert!(!view.wait_for_rotation(&short));
+        assert_eq!(
+            read_preview(&mut view, b"new\n", false, 1).await,
+            ("new\n".into(), true)
+        );
+        assert_eq!(view.rotation_misses, 0);
     }
 
     #[test]

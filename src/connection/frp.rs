@@ -21,7 +21,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     process::{Child, Command},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::{Instant, timeout},
 };
@@ -52,7 +52,7 @@ done
 printf 'REEF_FRP_DONE\n'
 "#;
 type Link = Channel<client::Msg>;
-type Registration = std::pin::Pin<Box<dyn Future<Output = Result<u32, russh::Error>> + Send>>;
+type ForwardRequest<T> = std::pin::Pin<Box<dyn Future<Output = Result<T, russh::Error>> + Send>>;
 
 #[derive(Clone, Default)]
 pub(super) struct Forwards(Arc<Mutex<HashMap<u32, oneshot::Sender<Link>>>>);
@@ -74,11 +74,12 @@ impl Forwards {
             return;
         }
         let tx = self.0.lock().unwrap().remove(&port);
-        if let Some(tx) = tx {
+        // Dropping the reply rejects a late connection. Never await a channel
+        // write from inside the SSH handler that drains that same queue.
+        if let Some(tx) = tx
+            && tx.send(ch).is_ok()
+        {
             reply.accept().await;
-            if let Err(ch) = tx.send(ch) {
-                let _ = ch.close().await;
-            }
         }
     }
 }
@@ -151,6 +152,28 @@ fn valid_remote(path: &str, role: &str) -> bool {
         && !path.chars().any(char::is_control)
 }
 
+async fn remote_tool(
+    role: &str,
+    saved: Option<String>,
+    mut detected: watch::Receiver<Value>,
+) -> Result<String> {
+    let remote = match saved {
+        Some(path) => path,
+        None => {
+            let found = detected.wait_for(|v| !v.is_null()).await?;
+            found[role]
+                .as_str()
+                .with_context(|| format!("{} {role}", tr("服务器未找到", "Missing on server")))?
+                .to_owned()
+        }
+    };
+    ensure!(
+        valid_remote(&remote, role),
+        "Invalid server path for {role}"
+    );
+    Ok(remote)
+}
+
 async fn verify_paths(session: &Session, value: Value) -> Result<FrpPaths> {
     let mut paths: FrpPaths = serde_json::from_value(value)?;
     paths.frpc = paths.frpc.trim().to_owned();
@@ -205,17 +228,48 @@ async fn verify_paths(session: &Session, value: Value) -> Result<FrpPaths> {
     Ok(paths)
 }
 
-fn save_paths(store: &Storage, account: &str, paths: FrpPaths) -> Result<FrpPaths> {
-    store.lock().unwrap().change(|settings| {
-        if paths == FrpPaths::default() {
-            settings.frp_remote_tools.remove(account);
-        } else {
-            settings
-                .frp_remote_tools
-                .insert(account.to_owned(), paths.clone());
+async fn verify_and_save(
+    session: Arc<Session>,
+    store: Storage,
+    account: String,
+    value: Value,
+) -> Result<FrpPaths> {
+    let was_saved = store
+        .lock()
+        .unwrap()
+        .data
+        .profiles
+        .iter()
+        .any(|p| p.id() == account);
+    let paths = verify_paths(&session, value).await?;
+    // A blocking job can outlive its SSH task while waiting for the store.
+    let (cancelled, _alive) = oneshot::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        let mut db = store.lock().unwrap();
+        ensure!(
+            !cancelled.is_closed()
+                && (!was_saved || db.data.profiles.iter().any(|p| p.id() == account)),
+            tr("连接已关闭或移除", "Connection closed or removed")
+        );
+        if db
+            .data
+            .frp_remote_tools
+            .get(&account)
+            .cloned()
+            .unwrap_or_default()
+            != paths
+        {
+            db.change(|settings| {
+                if paths == FrpPaths::default() {
+                    settings.frp_remote_tools.remove(&account);
+                } else {
+                    settings.frp_remote_tools.insert(account, paths.clone());
+                }
+            })?;
         }
-    })?;
-    Ok(paths)
+        Ok(paths)
+    })
+    .await?
 }
 
 #[derive(Clone, Copy)]
@@ -248,6 +302,35 @@ impl Mapping {
         } else {
             ("frps", "frpc")
         }
+    }
+    async fn tools(
+        self,
+        store: Storage,
+        account: String,
+        detected: watch::Receiver<Value>,
+    ) -> Result<(PathBuf, String)> {
+        let (here, there) = self.roles();
+        // A network-mounted executable can block on metadata. Keep this off
+        // the PTY task and outside the shared settings lock.
+        let (path, saved) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let db = store.lock().unwrap();
+                let path =
+                    db.data.frp_tools.get(here).cloned().with_context(|| {
+                        format!("{} {here}", tr("请先指定本机", "Select local"))
+                    })?;
+                let saved = db
+                    .data
+                    .frp_remote_tools
+                    .get(&account)
+                    .and_then(|paths| paths.get(there))
+                    .map(str::to_owned);
+                drop(db);
+                local_tool(&path, here)?;
+                Ok((path, saved))
+            })
+            .await??;
+        Ok((path, remote_tool(there, saved, detected).await?))
     }
     fn ports(&self) -> (u16, u16) {
         if self.to_server {
@@ -294,6 +377,18 @@ fn local_process(path: &Path, config: &str) -> Result<(Child, ConfigFile)> {
     file.write_all(config.as_bytes())?;
     drop(file);
     let mut proc = Command::new(path);
+    // Both control endpoints are loopback. frpc otherwise reads http_proxy
+    // even for 127.0.0.1, bypassing the SSH listener.
+    for key in [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    ] {
+        proc.env_remove(key);
+    }
     #[cfg(windows)]
     proc.creation_flags(0x0800_0000);
     let child = proc
@@ -316,7 +411,8 @@ struct Pair {
     local: Option<(Child, ConfigFile)>,
     remote: Option<Link>,
     reverse: Option<u32>,
-    registration: Option<Registration>,
+    registration: Option<ForwardRequest<u32>>,
+    cancellation: Option<ForwardRequest<()>>,
 }
 
 impl Pair {
@@ -352,19 +448,27 @@ impl Pair {
         Ok(port)
     }
 
-    async fn cancel_forward(&mut self, session: &Session, forwards: &Forwards) -> Result<()> {
+    async fn cancel_forward(&mut self, session: &Arc<Session>, forwards: &Forwards) -> Result<()> {
         if self.registration.is_some() {
             let _ = self.registered_port().await;
         }
         if let Some(port) = self.reverse {
             forwards.0.lock().unwrap().remove(&port);
-            session.cancel_tcpip_forward(LOOP, port).await?;
+            // A pause during the server's acknowledgement must resume the
+            // same cancellation, not send a second request for a released port.
+            let cancel = self.cancellation.get_or_insert_with(|| {
+                let session = session.clone();
+                Box::pin(async move { session.cancel_tcpip_forward(LOOP, port).await })
+            });
+            let result = cancel.await;
+            self.cancellation = None;
+            result?;
             self.reverse = None;
         }
         Ok(())
     }
 
-    async fn close(&mut self, session: &Session, forwards: &Forwards) -> Result<()> {
+    async fn close(&mut self, session: &Arc<Session>, forwards: &Forwards) -> Result<()> {
         let local = self.local.take();
         let remote = self.remote.take();
         let stop_local = async move {
@@ -472,6 +576,23 @@ async fn bridge(socket: TcpStream, link: Link, up: &AtomicU64, down: &AtomicU64)
     tokio::select! { result = copy(a,d,up) => result, result = copy(c,b,down) => result }
 }
 
+async fn client_connection<T, E: Into<anyhow::Error>>(
+    pair: &mut Pair,
+    local: bool,
+    accept: impl Future<Output = Result<T, E>>,
+) -> Result<T> {
+    // An invalid config or incompatible frpc can exit before it ever opens
+    // the control socket. Surface that immediately instead of waiting 15s.
+    tokio::select! {
+        result = accept => result.map_err(Into::into),
+        result = logs(pair, local, "start proxy success") => {
+            result?;
+            // A working proxy before the SSH bridge exists is unexpected.
+            bail!(tr("frpc 未通过 SSH 连接", "frpc bypassed the SSH connection"))
+        }
+    }
+}
+
 async fn connect(
     pair: &mut Pair,
     session: &Arc<Session>,
@@ -511,7 +632,7 @@ async fn connect(
             true,
         )
         .await?;
-        let (socket, peer) = local.accept().await?;
+        let (socket, peer) = client_connection(pair, true, local.accept()).await?;
         let link = session
             .channel_open_direct_tcpip(LOOP, control.into(), LOOP, peer.port().into())
             .await
@@ -529,7 +650,7 @@ async fn connect(
         forwards.0.lock().unwrap().insert(assigned, tx);
         pair.start(session, path, remote, &map.config(false, port, &key), false)
             .await?;
-        let link = rx.await?;
+        let link = client_connection(pair, false, rx).await?;
         // frp multiplexes all proxy connections on this one transport.
         pair.cancel_forward(session, forwards).await?;
         Ok((TcpStream::connect((LOOP, control)).await?, link))
@@ -541,8 +662,8 @@ async fn run(
     session: &Arc<Session>,
     forwards: &Forwards,
     map: Mapping,
-    path: &Path,
-    remote: &str,
+    tools: (PathBuf, String),
+    mut visible: watch::Receiver<bool>,
     emit: &Emit,
 ) -> Result<()> {
     let deadline = Instant::now() + START;
@@ -552,7 +673,7 @@ async fn run(
     );
     let (socket, link) = tokio::time::timeout_at(
         deadline,
-        connect(pair, session, forwards, map, path, remote),
+        connect(pair, session, forwards, map, &tools.0, &tools.1),
     )
     .await
     .context(timeout_msg)??;
@@ -575,6 +696,8 @@ async fn run(
     sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     up.store(0, Ordering::Relaxed);
     down.store(0, Ordering::Relaxed);
+    let mut idle = true;
+    let mut observing = *visible.borrow_and_update();
     loop {
         tokio::select! {
             result = &mut transfer => return result,
@@ -582,12 +705,28 @@ async fn run(
             event = remote.wait() => if matches!(event, None | Some(ChannelMsg::Eof | ChannelMsg::Close | ChannelMsg::Failure | ChannelMsg::ExitStatus { .. } | ChannelMsg::ExitSignal { .. })) {
                 bail!(tr("远端 frp 已退出","Remote frp exited"));
             },
-            _ = sample.tick() => {
+            changed = visible.changed() => {
+                changed?;
+                observing = *visible.borrow_and_update();
+                if observing {
+                    // Do not count traffic while hidden as a one-second burst.
+                    last = Instant::now();
+                    up.store(0, Ordering::Relaxed);
+                    down.store(0, Ordering::Relaxed);
+                    sample.reset();
+                    idle = false;
+                }
+            }
+            _ = sample.tick(), if observing => {
                 let now = Instant::now();
                 let secs = (now - last).as_secs_f64().max(0.001);
                 last = now;
                 let rate = |counter: &AtomicU64| counter.swap(0,Ordering::Relaxed) as f64 * 8.0 / (1000.0*secs);
-                emit(json!({"type":"frp","state":"traffic","mapping":id,"up":rate(&up),"down":rate(&down)}));
+                let (up, down) = (rate(&up), rate(&down));
+                if !idle || up != 0.0 || down != 0.0 {
+                    emit(json!({"type":"frp","state":"traffic","mapping":id,"up":up,"down":down}));
+                }
+                idle = up == 0.0 && down == 0.0;
             }
         }
     }
@@ -606,6 +745,20 @@ impl Job {
     }
 }
 
+// In the same direction listeners must be unique, but sources can be shared.
+pub(crate) fn conflicting_ports(
+    (to_server, local, remote): (bool, u16, u16),
+    (other_direction, other_local, other_remote): (bool, u16, u16),
+) -> bool {
+    if to_server != other_direction {
+        local == other_local || remote == other_remote
+    } else if to_server {
+        remote == other_remote
+    } else {
+        local == other_local
+    }
+}
+
 fn check(map: Mapping, jobs: &HashMap<u64, Job>) -> Result<()> {
     ensure!(
         jobs.len() < 16,
@@ -620,20 +773,20 @@ fn check(map: Mapping, jobs: &HashMap<u64, Job>) -> Result<()> {
     );
     for job in jobs.values() {
         let other = job.map;
-        if map.to_server == other.to_server {
-            ensure!(
-                map.ports().1 != other.ports().1,
+        ensure!(
+            !conflicting_ports(
+                (map.to_server, map.local, map.remote),
+                (other.to_server, other.local, other.remote)
+            ),
+            if map.to_server == other.to_server {
                 tr("监听端口已映射", "Listener already mapped")
-            );
-        } else {
-            ensure!(
-                map.local != other.local && map.remote != other.remote,
+            } else {
                 tr(
                     "端口已被反向映射使用，可能造成循环",
-                    "Port already used by a mapping in the opposite direction"
+                    "Port already used by a mapping in the opposite direction",
                 )
-            );
-        }
+            }
+        );
     }
     Ok(())
 }
@@ -647,18 +800,35 @@ pub(super) async fn serve(
     emit: &Emit,
 ) {
     let mut jobs = HashMap::<u64, Job>::new();
+    // Hidden panels keep their mappings, without timers or extra SSH pings.
+    let (visible, _) = watch::channel(true);
     let mut tasks = JoinSet::<(u64, Result<()>)>::new();
-    let mut paths = Value::Null;
+    // Null means one discovery is in flight. Only starts without a saved
+    // override wait for it. Stop and reversal must remain responsive.
+    let (paths, _) = watch::channel(json!({}));
+    let mut detection = JoinSet::<Result<Value>>::new();
     let mut verification = JoinSet::<Result<FrpPaths>>::new();
     let mut ping = JoinSet::new();
     let mut interval = tokio::time::interval(Duration::from_secs(3));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let cmd = tokio::select! {
+            Some(outcome) = detection.join_next() => {
+                match outcome.context("FRP detection interrupted").and_then(|result| result) {
+                    Ok(found) => {
+                        paths.send_replace(found.clone());
+                        emit(json!({"type":"frp","state":"detected","tools":found}));
+                    }
+                    Err(e) => {
+                        paths.send_replace(json!({}));
+                        emit(json!({"type":"frp","state":"error","error":e.to_string()}));
+                    }
+                }
+                continue;
+            }
             Some(outcome) = verification.join_next() => {
                 let saved = outcome.context("FRP verification interrupted")
-                    .and_then(|result| result)
-                    .and_then(|paths| save_paths(&store, account, paths));
+                    .and_then(|result| result);
                 match saved {
                     Ok(paths) => emit(json!({"type":"frpPaths","key":account,"paths":paths})),
                     Err(e) => emit(json!({"type":"frp","state":"saveError","error":e.to_string()})),
@@ -675,7 +845,7 @@ pub(super) async fn serve(
                 emit(event);
                 continue;
             }
-            _ = interval.tick(), if !jobs.is_empty() && ping.is_empty() => {
+            _ = interval.tick(), if *visible.borrow() && !jobs.is_empty() && ping.is_empty() => {
                 let session = session.clone();
                 ping.spawn(async move {
                     let start = Instant::now();
@@ -692,21 +862,30 @@ pub(super) async fn serve(
         };
         let id = cmd["mapping"].as_u64().unwrap_or_default();
         match cmd["action"].as_str() {
+            Some("observe") => {
+                visible.send_replace(cmd["visible"] == true);
+            }
             Some("savePaths") => {
                 if verification.is_empty() {
-                    let session = session.clone();
-                    verification
-                        .spawn(async move { verify_paths(&session, cmd["paths"].clone()).await });
+                    verification.spawn(verify_and_save(
+                        session.clone(),
+                        store.clone(),
+                        account.to_owned(),
+                        cmd["paths"].clone(),
+                    ));
+                } else {
+                    emit(
+                        json!({"type":"frp","state":"saveError","error":tr("正在验证路径", "Path verification in progress")}),
+                    );
                 }
             }
-            Some("detect") => match detect(session).await {
-                Ok(found) => {
-                    paths = found;
-                    emit(json!({"type":"frp","state":"detected","tools":paths}));
-                }
-                Err(e) => emit(json!({"type":"frp","state":"error","error":e.to_string()})),
-            },
+            Some("detect") if detection.is_empty() => {
+                paths.send_replace(Value::Null);
+                let session = session.clone();
+                detection.spawn(async move { detect(&session).await });
+            }
             Some("stopAll") => {
+                visible.send_replace(true);
                 for job in jobs.values_mut() {
                     job.stop();
                 }
@@ -719,31 +898,11 @@ pub(super) async fn serve(
                 }
             }
             Some("start") => {
-                let request = (|| -> Result<_> {
-                    let map = Mapping::parse(&cmd)?;
+                let request = Mapping::parse(&cmd).and_then(|map| {
                     check(map, &jobs)?;
-                    let (here, there) = map.roles();
-                    let db = store.lock().unwrap();
-                    let path = db.data.frp_tools.get(here).cloned().with_context(|| {
-                        format!("{} {here}", tr("请先指定本机", "Select local"))
-                    })?;
-                    local_tool(&path, here)?;
-                    let remote = db
-                        .data
-                        .frp_remote_tools
-                        .get(account)
-                        .and_then(|saved| saved.get(there))
-                        .or_else(|| paths[there].as_str())
-                        .with_context(|| {
-                            format!("{} {there}", tr("服务器未找到", "Missing on server"))
-                        })?;
-                    ensure!(
-                        valid_remote(remote, there),
-                        "Invalid server path for {there}"
-                    );
-                    Ok((map, path, remote.to_owned()))
-                })();
-                let (map, path, remote) = match request {
+                    Ok(map)
+                });
+                let map = match request {
                     Ok(req) => req,
                     Err(e) => {
                         emit(
@@ -761,12 +920,16 @@ pub(super) async fn serve(
                     },
                 );
                 let (session, forwards, emit) = (session.clone(), forwards.clone(), emit.clone());
+                let tools = map.tools(store.clone(), account.to_owned(), paths.subscribe());
+                let observing = visible.subscribe();
                 tasks.spawn(async move {
                     let mut pair = Pair::default();
                     let result = tokio::select! {
                         biased;
                         _ = stop => Ok(()),
-                        result = run(&mut pair,&session,&forwards,map,&path,&remote,&emit) => result,
+                        result = async {
+                            run(&mut pair, &session, &forwards, map, tools.await?, observing, &emit).await
+                        } => result,
                     };
                     let closed = timeout(Duration::from_secs(5),pair.close(&session,&forwards)).await;
                     if let Some(port) = pair.reverse {forwards.0.lock().unwrap().remove(&port);}
@@ -784,6 +947,68 @@ pub(super) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn frp_starts_share_discovery_but_manual_paths_do_not_wait() {
+        let (detected, first) = watch::channel(Value::Null);
+        let automatic = remote_tool("frps", None, first);
+        tokio::pin!(automatic);
+        tokio::select! {
+            biased;
+            _ = &mut automatic => panic!("discovery is still pending"),
+            _ = std::future::ready(()) => {}
+        }
+        let saved = Some("/manual tools/frpc".to_owned());
+        tokio::select! {
+            biased;
+            result = remote_tool("frpc", saved, detected.subscribe()) => {
+                assert_eq!(result.unwrap(), "/manual tools/frpc");
+            }
+            _ = std::future::ready(()) => panic!("saved paths are independent of discovery"),
+        }
+        detected.send_replace(json!({"frps":"/opt/frp/frps"}));
+        assert_eq!(automatic.await.unwrap(), "/opt/frp/frps");
+        assert_eq!(
+            remote_tool("frps", None, detected.subscribe())
+                .await
+                .unwrap(),
+            "/opt/frp/frps"
+        );
+        detected.send_replace(json!({}));
+        assert!(
+            remote_tool("frps", None, detected.subscribe())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn frp_pause_preserves_pending_port_assignment_for_cleanup() {
+        let (tx, rx) = oneshot::channel();
+        let mut pair = Pair {
+            registration: Some(Box::pin(async move { Ok(rx.await.unwrap()) })),
+            ..Pair::default()
+        };
+        tokio::select! {
+            biased;
+            _ = pair.registered_port() => panic!("server has not acknowledged yet"),
+            _ = std::future::ready(()) => {}
+        }
+        tx.send(38100).unwrap();
+        assert_eq!(pair.registered_port().await.unwrap(), 38100);
+        assert_eq!(pair.reverse, Some(38100));
+        assert!(pair.registration.is_none());
+    }
+
+    #[test]
+    fn frp_reversing_a_shared_source_cannot_take_another_mappings_port() {
+        let a = (true, 9000, 9001);
+        let b = (true, 9000, 9002);
+        assert!(!conflicting_ports(a, b));
+        assert!(conflicting_ports((false, 9000, 9001), b));
+        assert!(conflicting_ports((false, 9000, 9001), (false, 9000, 9002)));
+        assert!(!conflicting_ports((false, 9000, 9001), (false, 9002, 9001)));
+    }
 
     #[test]
     fn frp_control_is_private_and_only_server_publications_listen_externally() {

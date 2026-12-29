@@ -33,7 +33,7 @@ sh tests/safe_save_test.sh
 
 ### SSH 和 SFTP 回环
 
-可选的 FRP 测试需将 `REEFSSH_TEST_FRP_DIR` 设为含有可信 `frpc` 和 `frps` 的绝对目录。运行 `cargo test --release --locked frp -- --include-ignored --nocapture` 检查两个方向的启动、数据往返、速率和关闭。测试服务把监听限定在回环地址，使用隔离配置，不读取用户的 frp 配置。未指定目录时跳过真实进程测试。
+可选的 FRP 测试需将 `REEFSSH_TEST_FRP_DIR` 设为含有可信 `frpc` 和 `frps` 的绝对目录。运行 `cargo test --release --locked frp -- --include-ignored --nocapture` 检查两个方向的启动、数据往返、速率和关闭。测试服务把监听限定在回环地址，使用隔离配置，不读取用户的 frp 配置。未指定目录时跳过真实进程测试，仍会检查慢速探测期间能否停止映射。指定目录后还会检查隐藏面板时映射仍能传输且暂停速率采样。
 
 回环测试服务器使用 Node.js 和 `ssh2`。macOS 将 `npm.cmd` 换成 `npm`，先用 `mkdir -p .build` 创建目录。
 
@@ -68,7 +68,7 @@ Windows 下，回环测试用 `CREATE_NO_WINDOW` 启动 Node。只编译全部�
 | 终端与监控 | 中文回显、窗口尺寸、CPU 和网卡差分、按需加载进程参数、PID 复用、敏感参数遮盖 |
 | 输出积压 | 界面停止确认输出时，仍能提交输入和调整终端尺寸。监控帧确认与终端输出确认独立 |
 | 低负载 | 延后首次 SFTP 列表，后台和隐藏视图减少采集，切换视图后恢复 |
-| 实时预览 | 模拟 `tail -F` 交接时写入、10 万行突发日志、跨批次 UTF-8、日志轮换、暂停和恢复。检查拒绝执行或通道中断后 SFTP 的续读位置。运行 `cargo test --release --locked file_tail -- --include-ignored --nocapture` 查看批次数和读取量。 |
+| 实时预览 | 模拟 `tail -F` 交接时写入、10 万行突发日志、跨批次 UTF-8、空文件轮换、同秒等长替换、路径短暂消失、暂停和恢复。检查拒绝执行或通道中断后 SFTP 的续读位置。运行 `cargo test --release --locked file_tail -- --include-ignored --nocapture` 查看批次数和读取量。 |
 | 插件授权 | 未注册插件无法通过请求附带代码执行 |
 | 编辑器 | 中文路径、空文件和多包写入、二进制拒绝、远端文件被替换、符号链接改向、写入确认丢失后超时及恢复浏览 |
 | 安全保存 | 交换时出现并发写入、结果未知时保留备份、不支持交换时显式另存私有副本、乱序和短读、慢磁盘心跳 |
