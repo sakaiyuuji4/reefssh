@@ -229,6 +229,15 @@ impl Files {
         vec![cmd]
     }
 
+    fn bookmark(&mut self, path: String, saved: bool) -> Vec<Value> {
+        self.click = None;
+        self.blank_context = false;
+        if saved {
+            self.bookmarks_collapsed = false;
+        }
+        vec![json!({"op":"directoryBookmark","path":path,"saved":saved})]
+    }
+
     fn action(&mut self, op: &'static str) -> Vec<Value> {
         if self.path.is_empty() {
             if op == "refresh" {
@@ -247,6 +256,7 @@ impl Files {
         }
         match op {
             "open" => self.open(item),
+            "bookmark" | "unbookmark" if item.dir => self.bookmark(item.path, op == "bookmark"),
             "preview" if !item.dir && !item.link => self.start_preview(item.path, "head"),
             "mkdir" | "rename" | "createFile" => self.start_name(op, item),
             "permissions" if item.path != "/" => {
@@ -381,6 +391,12 @@ impl Files {
             }
             Msg::Address(address) => self.address = address,
             Msg::Navigate(path) => return self.navigate(&path, None),
+            Msg::ToggleBookmarks => {
+                self.bookmarks_collapsed = !self.bookmarks_collapsed;
+                self.bookmark_offset = 0.;
+            }
+            Msg::BookmarkScroll(y) => self.bookmark_offset = y,
+            Msg::SetBookmark(path, saved) => return self.bookmark(path, saved),
             Msg::History(direction) => {
                 let index = self.pos.saturating_add_signed(direction as isize);
                 if let Some(path) = self.history.get(index).cloned() {

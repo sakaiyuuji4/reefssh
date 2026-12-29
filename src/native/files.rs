@@ -52,6 +52,9 @@ pub enum Msg {
     Address(String),
     Go,
     Navigate(String),
+    ToggleBookmarks,
+    BookmarkScroll(f32),
+    SetBookmark(String, bool),
     History(i32),
     Filter(String),
     Sort(usize),
@@ -106,6 +109,7 @@ impl Msg {
         !matches!(
             self,
             Self::Scroll(..)
+                | Self::BookmarkScroll(_)
                 | Self::TreeScroll(_)
                 | Self::Hover(_)
                 | Self::AbortDrag
@@ -122,6 +126,9 @@ pub struct Files {
     address: String,
     editing_path: bool,
     history: VecDeque<String>,
+    bookmarks: Vec<String>,
+    bookmarks_collapsed: bool,
+    bookmark_offset: f32,
     pos: usize,
     pending_pos: Option<usize>,
     filter: String,
@@ -203,6 +210,18 @@ impl Files {
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    pub(super) fn set_bookmarks(&mut self, paths: &Value) {
+        self.bookmarks = paths
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|p| *p == "/" || crate::files::remote_path(p))
+            .take(100)
+            .map(str::to_owned)
+            .collect();
     }
 
     fn can_follow(&self) -> bool {

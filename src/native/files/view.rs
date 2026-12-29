@@ -349,6 +349,99 @@ impl Files {
         area.on_right_press(Msg::Context(item)).into()
     }
 
+    fn sidebar(&self, w: f32, h: f32) -> Element<'_, Msg> {
+        let saved = self.bookmarks.contains(&self.path);
+        let open = !self.bookmarks.is_empty() && !self.bookmarks_collapsed;
+        let header = row![
+            button(
+                row![
+                    icon(if open { "ChevronDown" } else { "ChevronRight" }, 13, DIM),
+                    text(tr("收藏夹", "Favorites"))
+                        .size(12)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .align_y(Alignment::Center)
+                .spacing(3)
+            )
+            .padding([5, 3])
+            .width(Fill)
+            .style(flat)
+            .on_press_maybe((!self.bookmarks.is_empty()).then_some(Msg::ToggleBookmarks)),
+            tool(
+                "Star",
+                if saved {
+                    tr("取消收藏", "Remove bookmark")
+                } else {
+                    tr("收藏当前目录", "Bookmark current folder")
+                },
+                if saved { color!(0xdd8f0a) } else { TOOL },
+                false,
+                (!self.disconnected && !self.path.is_empty())
+                    .then(|| Msg::SetBookmark(self.path.clone(), !saved)),
+            )
+        ]
+        .align_y(Alignment::Center);
+        let favorites: Element<'_, Msg> = if open {
+            let mut rows = column![]
+                .width(Fill)
+                .padding(iced::Padding::default().right(9));
+            let count = self.bookmarks.len();
+            // The scrollable starts at zero when a tab is remounted.
+            // Keep its first four rows as well as the current viewport.
+            let first = ((self.bookmark_offset / ROW) as usize)
+                .saturating_sub(2)
+                .min(count.saturating_sub(6));
+            let end = (first + 8).min(count);
+            for (i, path) in self.bookmarks[..end].iter().enumerate() {
+                if i >= 4 && i < first {
+                    continue;
+                }
+                if i == first && first > 4 {
+                    rows = rows.push(space().height((first - 4) as f32 * ROW));
+                }
+                let name = if path == "/" { "/" } else { basename(path) };
+                let label = text(display(name))
+                    .size(13)
+                    .color(if self.path == *path { BLUE } else { INK })
+                    .wrapping(text::Wrapping::None);
+                let jump = button(container(label).width(Fill).clip(true))
+                    .style(flat)
+                    .padding([4, 6])
+                    .width(Fill)
+                    .on_press_maybe((!self.disconnected).then(|| Msg::Navigate(path.clone())));
+                rows = rows.push(
+                    row![
+                        tooltip(jump, text(display(path)).size(12), tooltip::Position::Top)
+                            .style(container::rounded_box),
+                        tool(
+                            "X",
+                            tr("取消收藏", "Remove bookmark"),
+                            DIM,
+                            false,
+                            (!self.disconnected).then(|| Msg::SetBookmark(path.clone(), false))
+                        ),
+                    ]
+                    .height(ROW)
+                    .align_y(Alignment::Center),
+                );
+            }
+            rows = rows.push(space().height((count - end) as f32 * ROW));
+            let height = (count.min(4) as f32 * ROW).min(h * 0.28);
+            scrollable(rows)
+                .height(height)
+                .width(Fill)
+                .style(rails)
+                .on_scroll(|v| Msg::BookmarkScroll(v.absolute_offset().y))
+                .into()
+        } else {
+            space().height(0).into()
+        };
+        column![header, favorites, horizontal_rule(), self.tree_view(w, h)]
+            .width(w)
+            .height(Fill)
+            .into()
+    }
+
     fn tree_view(&self, w: f32, h: f32) -> Element<'_, Msg> {
         let tree = self.tree_index.get_or_init(|| {
             let mut rows = vec![];
@@ -618,6 +711,7 @@ impl Files {
     fn actions(&self, ctx: &Target, width: f32, height: f32) -> Element<'_, Msg> {
         let count = if ctx.tree { 1 } else { self.selected.len() };
         let single = count <= 1 && !self.blank_context;
+        let saved = self.bookmarks.contains(&ctx.path);
         let mut menu = column![].spacing(1);
         let mut lines = 0;
         for (label, symbol, action, visible) in [
@@ -634,6 +728,16 @@ impl Files {
                 single && !ctx.dir && !ctx.link,
             ),
             (tr("刷新", "Refresh"), "RefreshCw", "refresh", true),
+            (
+                if saved {
+                    tr("取消收藏", "Remove bookmark")
+                } else {
+                    tr("收藏目录", "Bookmark folder")
+                },
+                "Star",
+                if saved { "unbookmark" } else { "bookmark" },
+                ctx.dir && (single || self.blank_context),
+            ),
             (tr("复制路径", "Copy path"), "Copy", "copy", true),
             (
                 tr("下载到本机", "Download"),
@@ -939,7 +1043,7 @@ impl Files {
         };
         let tree_width = (size.width * 0.2).clamp(if narrow { 106. } else { 136. }, 215.);
         let body = row![
-            container(self.tree_view(tree_width, size.height))
+            container(self.sidebar(tree_width, size.height))
                 .style(|_| container::Style::default().background(TREE)),
             container(space().width(1).height(Fill))
                 .style(|_| container::Style::default().background(EDGE)),

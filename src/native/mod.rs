@@ -185,6 +185,8 @@ impl Session {
         monitor.configure(&key, o, &init["notes"]);
         let mut frp = frp::Panel::default();
         frp.presets_changed(&init["frpPresets"][&key]);
+        let mut files = files::Files::default();
+        files.set_bookmarks(&init["directoryBookmarks"][&key]);
         Self {
             frp,
             retry: Default::default(),
@@ -197,7 +199,7 @@ impl Session {
             term,
             monitor,
             commands,
-            files: Default::default(),
+            files,
             transfers: Default::default(),
             line: String::new(),
             search: String::new(),
@@ -1344,6 +1346,13 @@ impl App {
                 }
                 for s in self.sessions.values_mut() {
                     out.extend(s.commands.receive(&m));
+                }
+            }
+            "directoryBookmarks" => {
+                let key = val(&m, "key");
+                self.init["directoryBookmarks"][&key] = m["paths"].clone();
+                for s in self.sessions.values_mut().filter(|s| s.key == key) {
+                    s.files.set_bookmarks(&m["paths"]);
                 }
             }
             "processNote" | "noteError" => {

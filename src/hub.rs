@@ -322,6 +322,7 @@ impl Hub {
                     "frpPresets":db.data.frp_presets,
                     "savedPasswords":db.data.saved_passwords(),
                     "downloadPath":db.data.download_dir, "customDownload":db.data.download_dir.is_some(),
+                    "directoryBookmarks":db.data.directory_bookmarks,
                     "commands":db.data.commands, "notes":db.data.notes, "groups":db.data.groups
                 });
                 drop(db);
@@ -515,6 +516,22 @@ impl Hub {
                 let key = session.key.clone();
                 self.record(&key, command);
             }
+            "directoryBookmark" => {
+                let key = &self
+                    .sessions
+                    .get(&id)
+                    .context(tr("会话未连接", "Not connected"))?
+                    .key;
+                let path = cmd["path"]
+                    .as_str()
+                    .context(tr("目录路径无效", "Invalid folder path"))?;
+                let saved = cmd["saved"]
+                    .as_bool()
+                    .context(tr("收藏状态无效", "Invalid bookmark state"))?;
+                let mut db = self.storage.lock().unwrap();
+                let paths = db.set_directory_bookmark(key, path, saved)?;
+                emit(json!({"type":"directoryBookmarks","key":key,"paths":paths}));
+            }
             "clearHistory" => {
                 let key = cmd["key"]
                     .as_str()
@@ -616,6 +633,8 @@ impl Hub {
                     return Ok(());
                 }
                 let clear = op == "remove" || !p.uses_password();
+                let removed_bookmarks =
+                    op == "remove" && db.data.directory_bookmarks.contains_key(&key);
                 let removed_paths = op == "remove" && db.data.frp_remote_tools.contains_key(&key);
                 let removed_presets = op == "remove" && db.data.frp_presets.contains_key(&key);
                 db.change(|d| {
@@ -627,6 +646,7 @@ impl Hub {
                         d.profiles.insert(0, p)
                     } else {
                         d.commands.remove(&key);
+                        d.directory_bookmarks.remove(&key);
                         d.frp_remote_tools.remove(&key);
                         d.frp_presets.remove(&key);
                     }
@@ -644,6 +664,9 @@ impl Hub {
                     emit(json!({"type":"historyCleared","key":key}));
                     if removed_presets {
                         emit(json!({"type":"frpPresets","key":key,"items":[]}));
+                    }
+                    if removed_bookmarks {
+                        emit(json!({"type":"directoryBookmarks","key":key,"paths":[]}));
                     }
                     if removed_paths {
                         emit(
@@ -1268,6 +1291,45 @@ mod tests {
         assert_eq!(send(save(2, 15, &v2, &v3))["type"], "groups");
         drop(send);
         assert_eq!(scratch.client()(json!({"op":"init"}))["groups"][key], v3);
+    }
+
+    #[tokio::test]
+    async fn directory_bookmarks_merge_per_account_and_survive_restart() {
+        let scratch = Scratch::new("bookmarks");
+        let key = "dev@[host]:22";
+        let other = "ops@[host]:22";
+        {
+            let mut db = Store::load(scratch.0.clone()).unwrap();
+            for bad in ["", "logs", "/../etc", "/a//b"] {
+                assert!(db.set_directory_bookmark(key, bad, true).is_err());
+            }
+            db.set_directory_bookmark(key, "/var/log", true).unwrap();
+            db.set_directory_bookmark(key, "/项目 A", true).unwrap();
+            db.set_directory_bookmark(other, "/", true).unwrap();
+            let snapshot = fs::read(&scratch.0).unwrap();
+            assert_eq!(
+                db.set_directory_bookmark(key, "/var/log", true).unwrap(),
+                ["/项目 A", "/var/log"]
+            );
+            assert_eq!(fs::read(&scratch.0).unwrap(), snapshot);
+            assert_eq!(
+                db.set_directory_bookmark(key, "/var/log", false).unwrap(),
+                ["/项目 A"]
+            );
+        }
+        {
+            let mut send = scratch.client();
+            let saved = send(json!({"op":"init"}));
+            assert_eq!(saved["directoryBookmarks"][key], json!(["/项目 A"]));
+            assert_eq!(saved["directoryBookmarks"][other], json!(["/"]));
+            let stale = send(
+                json!({"op":"directoryBookmark","id":404,"key":other,"path":"/","saved":false}),
+            );
+            assert_eq!(stale["type"], "notice");
+            send(json!({"op":"remove","profile":{"host":"host","user":"dev","port":22}}));
+        }
+        let init = scratch.client()(json!({"op":"init"}));
+        assert_eq!(init["directoryBookmarks"], json!({other: ["/"]}));
     }
 
     #[tokio::test]

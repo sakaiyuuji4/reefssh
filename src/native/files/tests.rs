@@ -8,6 +8,43 @@ fn files() -> Files {
     f
 }
 
+#[test]
+fn directory_bookmarks_jump_directly_and_update_only_matching_tabs() {
+    use crate::native::{App, Session};
+    use crate::store::Profile;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = App::new(tx);
+    let key = "dev@[host]:22";
+    app.init["directoryBookmarks"][key] = json!(["/srv"]);
+    for (id, port) in [(1, 22), (2, 22), (3, 2222)] {
+        let profile: Profile =
+            serde_json::from_value(json!({"host":"host","user":"dev","port":port})).unwrap();
+        app.sessions.insert(id, Session::new(profile, &app.init));
+    }
+    assert_eq!(app.sessions[&1].files.bookmarks, ["/srv"]);
+    app.receive(json!({"type":"directoryBookmarks","key":key,"paths":["/srv/目标","/srv"]}));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.sessions[&1].files.bookmarks, ["/srv/目标", "/srv"]);
+    assert_eq!(app.sessions[&2].files.bookmarks, ["/srv/目标", "/srv"]);
+    assert!(app.sessions[&3].files.bookmarks.is_empty());
+    let mut f = files();
+    f.update(Msg::Context(Target::folder("/srv/目标".into())));
+    assert_eq!(
+        f.update(Msg::Action("bookmark")),
+        [json!({"op":"directoryBookmark","path":"/srv/目标","saved":true})]
+    );
+    assert!(f.bookmarks.is_empty());
+    f.set_bookmarks(&app.init["directoryBookmarks"][key]);
+    assert_eq!(
+        f.update(Msg::Navigate(f.bookmarks[0].clone())),
+        [json!({"op":"list","path":"/srv/目标"})]
+    );
+    assert_eq!(
+        f.update(Msg::SetBookmark("/gone".into(), false)),
+        [json!({"op":"directoryBookmark","path":"/gone","saved":false})]
+    );
+}
+
 fn open_preview(mode: &'static str, raw: &str, offset: u64, more: bool) -> (Files, u64) {
     let mut f = files();
     let token = f.start_preview("/srv/file.log".into(), mode)[0]["token"]

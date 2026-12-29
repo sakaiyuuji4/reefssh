@@ -266,6 +266,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub encrypted_passwords: BTreeMap<String, String>,
     pub commands: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub directory_bookmarks: BTreeMap<String, Vec<String>>,
     pub notes: BTreeMap<String, String>,
     pub groups: BTreeMap<String, Vec<CommandGroup>>,
     pub options: serde_json::Value,
@@ -574,6 +576,49 @@ impl Store {
         })?;
         Ok(note.to_owned())
     }
+    pub fn set_directory_bookmark(
+        &mut self,
+        key: &str,
+        path: &str,
+        saved: bool,
+    ) -> Result<&[String]> {
+        validate_connection_key(key)?;
+        ensure!(
+            path == "/" || crate::files::remote_path(path),
+            tr("目录路径无效", "Invalid folder path")
+        );
+        // Apply one change to the latest list, even if another tab just saved.
+        let current = self.data.directory_bookmarks.get(key);
+        if current.is_some_and(|paths| paths.iter().any(|p| p == path)) != saved {
+            ensure!(
+                !saved || current.is_none_or(|paths| paths.len() < 100),
+                tr(
+                    "每个连接最多收藏 100 个目录",
+                    "You can bookmark up to 100 folders per connection."
+                )
+            );
+            self.change(|db| {
+                if saved {
+                    db.directory_bookmarks
+                        .entry(key.into())
+                        .or_default()
+                        .insert(0, path.into());
+                } else if let Some(paths) = db.directory_bookmarks.get_mut(key) {
+                    paths.retain(|p| p != path);
+                    if paths.is_empty() {
+                        db.directory_bookmarks.remove(key);
+                    }
+                }
+            })?;
+        }
+        Ok(self
+            .data
+            .directory_bookmarks
+            .get(key)
+            .map(Vec::as_slice)
+            .unwrap_or_default())
+    }
+
     pub fn set_groups(
         &mut self,
         key: &str,
