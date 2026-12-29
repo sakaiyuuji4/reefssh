@@ -32,6 +32,19 @@ const NAME: &str = "sftp-name";
 const ADDRESS: &str = "sftp-path";
 const PREVIEW: &str = "sftp-preview";
 const STREAM_LINES: [u64; 5] = [50, 100, 200, 500, 1000];
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+
+enum ClickIntent {
+    Select,
+    Open,
+    Rename,
+}
+
+struct Click {
+    path: String,
+    released: Instant,
+    rename: bool,
+}
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -46,6 +59,7 @@ pub enum Msg {
     TreeScroll(f32),
     Toggle(String),
     Press(Target),
+    PressName(Target),
     Release(Target),
     AbortDrag,
     Hover(Option<String>),
@@ -124,10 +138,10 @@ pub struct Files {
     expanded: HashSet<String>,
     tree: VecDeque<Folder>,
     tree_index: std::cell::OnceCell<view::TreeIndex>,
-    press: Option<Target>,
+    press: Option<(Target, ClickIntent)>,
     hover: Option<String>,
     pointer: Point,
-    click: Option<(String, Instant)>,
+    click: Option<Click>,
     context: Option<Target>,
     blank_context: bool,
     rename: Option<(String, String)>,
@@ -354,8 +368,7 @@ impl Files {
         self.context = None;
         self.blank_context = false;
         self.rename = None;
-        self.press = None;
-        self.click = None;
+        self.cancel_click();
         if let Some(ed) = self.dialog.as_mut().and_then(Dialog::editor_mut)
             && (ed.pending || ed.changed)
         {

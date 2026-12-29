@@ -130,7 +130,7 @@ impl Files {
                 self.disconnected = true;
                 self.context = None;
                 self.rename = None;
-                self.press = None;
+                self.cancel_click();
                 self.open_pending = None;
                 self.batch = None;
                 self.expanded

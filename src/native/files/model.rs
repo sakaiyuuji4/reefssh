@@ -385,9 +385,8 @@ impl Files {
         self.address = path.into();
         self.editing_path = false;
         self.pending_pos = None;
-        self.click = None;
+        self.cancel_click();
         self.rename = None;
-        self.press = None;
         self.context = None;
         self.partial = m["partial"] == true;
         self.change_order();

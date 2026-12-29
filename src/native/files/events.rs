@@ -12,6 +12,7 @@ impl Files {
         // Manual navigation wins even while the requested listing is in flight.
         self.command_started(false);
         self.context = None;
+        self.click = None;
         self.rename = None;
         self.pending_pos = pos;
         vec![json!({"op":"list","path":path})]
@@ -67,12 +68,66 @@ impl Files {
         vec![]
     }
 
+    fn press(&mut self, item: Target, on_name: bool) {
+        self.context = None;
+        self.rename = None;
+        self.hover = None;
+        // Decide on press so holding the second click past the timer
+        // cannot turn a double click into a rename. Release still handles drags.
+        let previous = self
+            .click
+            .take()
+            .filter(|c| c.path == item.path && !item.tree);
+        let intent = match previous.map(|c| c.released.elapsed()) {
+            Some(gap) if gap < DOUBLE_CLICK => ClickIntent::Open,
+            Some(gap)
+                if on_name
+                    && gap >= Duration::from_millis(550)
+                    && gap < Duration::from_secs(3)
+                    && self.selected.len() == 1
+                    && self.selected.contains(basename(&item.path)) =>
+            {
+                ClickIntent::Rename
+            }
+            _ => ClickIntent::Select,
+        };
+        self.press = Some((item, intent));
+    }
+
+    pub fn rename_deadline(&self) -> Option<Instant> {
+        self.click
+            .as_ref()
+            .filter(|c| c.rename)
+            .map(|c| c.released + DOUBLE_CLICK)
+    }
+
+    pub fn cancel_click(&mut self) {
+        self.click = None;
+        self.press = None;
+    }
+
+    pub fn rename_after(&mut self, deadline: Instant) -> Vec<Value> {
+        let Some(click) = self
+            .click
+            .take_if(|c| c.rename && c.released + DOUBLE_CLICK == deadline)
+        else {
+            return vec![];
+        };
+        if self.can_follow()
+            && self.selected.len() == 1
+            && let Some(item) = self.chosen()
+            && item.path == click.path
+        {
+            return self.start_name("rename", item);
+        }
+        vec![]
+    }
+
     fn release(&mut self, item: Target) -> Vec<Value> {
-        let Some(src) = self.press.take() else {
+        let Some((src, intent)) = self.press.take() else {
             return vec![];
         };
         if src.path != item.path {
-            self.click = None;
             return self.drag_target(src, item);
         }
         if src.tree {
@@ -83,24 +138,19 @@ impl Files {
         }
         let name = basename(&item.path);
         if self.modifiers.command() || self.modifiers.shift() {
-            self.click = None;
             self.select(name, self.modifiers.command(), self.modifiers.shift());
             return vec![];
         }
-        let last = self
-            .click
-            .take()
-            .and_then(|(p, t)| (p == item.path).then(|| t.elapsed()));
         self.select(name, false, false);
-        if let Some(elapsed) = last {
-            if elapsed < Duration::from_millis(465) {
-                return self.open(item);
-            }
-            if elapsed >= Duration::from_millis(550) && elapsed < Duration::from_secs(3) {
-                return self.start_name("rename", item);
-            }
+        if matches!(intent, ClickIntent::Open) {
+            return self.open(item);
         }
-        self.click = Some((item.path, Instant::now()));
+        // A slow second click may itself be the start of a double click.
+        self.click = Some(Click {
+            path: item.path,
+            released: Instant::now(),
+            rename: matches!(intent, ClickIntent::Rename),
+        });
         vec![]
     }
 
@@ -316,6 +366,7 @@ impl Files {
         }
         match msg {
             Msg::EditPath => {
+                self.click = None;
                 if !self.editing_path {
                     self.address = self.path.clone();
                 }
@@ -351,6 +402,9 @@ impl Files {
                 return vec![scroll(LIST, 0.)];
             }
             Msg::Scroll(y, h) => {
+                if y != self.offset {
+                    self.click = None;
+                }
                 self.offset = y;
                 self.height = h;
             }
@@ -361,12 +415,8 @@ impl Files {
                     self.expanded.insert(path);
                 }
             }
-            Msg::Press(item) => {
-                self.context = None;
-                self.rename = None;
-                self.hover = None;
-                self.press = Some(item);
-            }
+            Msg::Press(item) => self.press(item, false),
+            Msg::PressName(item) => self.press(item, true),
             Msg::Release(item) => return self.release(item),
             Msg::AbortDrag => self.press = None,
             Msg::Hover(target) => self.hover = target,
@@ -621,6 +671,7 @@ impl Files {
             return vec![];
         };
         self.modifiers = modifiers;
+        self.click = None;
         if key == Key::Named(Named::Escape) {
             if self.cancel_path() {
                 return vec![];

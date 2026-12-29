@@ -814,21 +814,173 @@ fn renaming_ancestor_keeps_current_directory_and_history_valid() {
     );
 }
 
+fn slow_name_click(f: &mut Files, item: &Target) -> Instant {
+    f.update(Msg::PressName(item.clone()));
+    assert!(f.update(Msg::Release(item.clone())).is_empty());
+    f.click.as_mut().unwrap().released = Instant::now() - Duration::from_secs(1);
+    f.update(Msg::PressName(item.clone()));
+    assert!(f.update(Msg::Release(item.clone())).is_empty());
+    assert!(f.rename.is_none());
+    f.rename_deadline().unwrap()
+}
+
 #[test]
-fn slow_click_renames_and_double_click_opens() {
+fn double_click_opens_files_and_folders_even_after_slow_selection() {
+    for (index, op) in [(0, "open"), (1, "list")] {
+        let mut f = files();
+        let item = f.list[index].target(f.path());
+        let deadline = slow_name_click(&mut f, &item);
+        f.update(Msg::PressName(item.clone()));
+        // The button can still be held down when the old timer fires.
+        assert!(f.rename_after(deadline).is_empty());
+        let out = f.update(Msg::Release(item.clone()));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["op"], op);
+        assert_eq!(out[0]["path"], item.path);
+        assert!(f.rename.is_none() && f.rename_deadline().is_none());
+    }
+}
+
+#[test]
+fn slow_name_click_renames_only_after_the_double_click_window() {
     let mut f = files();
-    let src = f.list[0].target(f.path());
-    f.update(Msg::Press(src.clone()));
-    assert!(f.update(Msg::Release(src.clone())).is_empty());
-    f.click.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(1);
-    f.update(Msg::Press(src.clone()));
-    assert_eq!(f.update(Msg::Release(src.clone()))[0]["op"], "fileFocus");
+    let item = f.list[0].target(f.path());
+    let deadline = slow_name_click(&mut f, &item);
+    assert!(f.rename_after(deadline - Duration::from_secs(1)).is_empty());
+    assert_eq!(f.rename_after(deadline), [focus(NAME)]);
     assert_eq!(f.rename.as_ref().unwrap().1, "file.log");
-    f.dismiss();
-    f.update(Msg::Press(src.clone()));
-    f.update(Msg::Release(src.clone()));
-    f.update(Msg::Press(src.clone()));
-    assert_eq!(f.update(Msg::Release(src))[0]["op"], "open");
+    assert!(f.rename_after(deadline).is_empty());
+    f.update(Msg::EditName("new.log".into()));
+    assert_eq!(
+        f.update(Msg::ApplyName),
+        [json!({"op":"rename","path":"/srv/file.log","name":"new.log"})]
+    );
+}
+
+#[test]
+fn slow_row_click_never_renames_but_still_starts_a_double_click() {
+    let mut f = files();
+    let item = f.list[0].target(f.path());
+    f.update(Msg::PressName(item.clone()));
+    f.update(Msg::Release(item.clone()));
+    f.click.as_mut().unwrap().released = Instant::now() - Duration::from_secs(1);
+    f.update(Msg::Press(item.clone()));
+    assert!(f.update(Msg::Release(item.clone())).is_empty());
+    assert!(f.rename_deadline().is_none() && f.rename.is_none());
+    f.update(Msg::Press(item.clone()));
+    assert_eq!(f.update(Msg::Release(item))[0]["op"], "open");
+}
+
+#[test]
+fn deferred_rename_is_cancelled_by_other_actions_and_cannot_steal_focus() {
+    for msg in [
+        Msg::Reset,
+        Msg::Cancel,
+        Msg::EditPath,
+        Msg::Scroll(20., 100.),
+        Msg::Action("refresh"),
+        Msg::Navigate("/srv/目标".into()),
+    ] {
+        let mut f = files();
+        let item = f.list[0].target(f.path());
+        let deadline = slow_name_click(&mut f, &item);
+        f.update(msg);
+        assert!(f.rename_after(deadline).is_empty() && f.rename.is_none());
+    }
+    let mut f = files();
+    let item = f.list[0].target(f.path());
+    let other = f.list[2].target(f.path());
+    let deadline = slow_name_click(&mut f, &item);
+    f.update(Msg::PressName(other.clone()));
+    f.update(Msg::Release(other));
+    assert!(f.rename_after(deadline).is_empty());
+    assert_eq!(f.current, "第二个.txt");
+    assert_eq!(f.update(Msg::Action("rename")), [focus(NAME)]);
+}
+
+#[test]
+fn double_click_can_turn_into_a_drag_without_opening_or_renaming() {
+    let mut f = files();
+    let item = f.list[0].target(f.path());
+    let dir = f.list[1].target(f.path());
+    let deadline = slow_name_click(&mut f, &item);
+    f.update(Msg::PressName(item));
+    assert!(f.update(Msg::Release(dir)).is_empty());
+    assert!(matches!(f.dialog, Some(Dialog::Move(_))));
+    assert!(f.rename_after(deadline).is_empty() && f.rename.is_none());
+}
+
+#[tokio::test]
+async fn file_name_mouse_events_only_schedule_one_rename_and_double_click_wins() {
+    use crate::native::{App, Msg as AppMsg, Phase, Session, ui_font};
+    use iced::{Event, Size, advanced::clipboard, futures::StreamExt, mouse, window};
+    use iced_runtime::{
+        Action, task,
+        user_interface::{Cache, UserInterface},
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = App::new(tx);
+    let id = app.active;
+    let profile =
+        serde_json::from_value(json!({"host":"example.org","port":22,"user":"dev"})).unwrap();
+    let mut session = Session::new(profile, &app.init);
+    session.phase = Phase::Ready;
+    session.files = files();
+    app.sessions.insert(id, session);
+    let mut renderer = iced::Renderer::new(ui_font(), iced::Pixels(14.));
+    // Second visible row, in the name column. Include the enclosing list's
+    // release message to exercise the same event routing as the desktop.
+    let point = Point::new(260., 109.);
+    let mut click = |app: &mut App| {
+        let mut ui = UserInterface::build(
+            app.sessions[&id].files.view(),
+            Size::new(1200., 400.),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut messages = vec![];
+        let _ = ui.update(
+            &[
+                Event::Window(window::Event::RedrawRequested(Instant::now())),
+                Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(point),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        drop(ui);
+        let mut tasks = vec![];
+        for msg in messages {
+            let result = app.update(AppMsg::Files(id, msg));
+            if result.units() > 0 {
+                tasks.push(task::into_stream(result).unwrap());
+            }
+        }
+        tasks
+    };
+    for double in [false, true] {
+        assert!(click(&mut app).is_empty());
+        let f = &mut app.sessions.get_mut(&id).unwrap().files;
+        assert_eq!(f.current, "file.log");
+        f.click.as_mut().unwrap().released = Instant::now() - Duration::from_secs(1);
+        let mut timers = click(&mut app);
+        assert_eq!(timers.len(), 1);
+        assert!(app.sessions[&id].files.rename.is_none());
+        if double {
+            assert!(click(&mut app).is_empty());
+        }
+        let Some(Action::Output(msg)) = timers[0].next().await else {
+            panic!("missing timer")
+        };
+        let _ = app.update(msg);
+        assert_eq!(app.sessions[&id].files.rename.is_some(), !double);
+        let _ = app.update(AppMsg::Files(id, Msg::Cancel));
+    }
+    assert_eq!(rx.try_iter().filter(|cmd| cmd["op"] == "open").count(), 1);
 }
 
 #[test]

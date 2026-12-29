@@ -533,17 +533,21 @@ impl Files {
                 );
             } else {
                 let name = display(&item.name);
-                let label = container(
-                    row![
-                        glyph(kind),
-                        text(name.clone()).wrapping(text::Wrapping::None).size(13)
-                    ]
-                    .spacing(6)
-                    .padding([0., PAD])
-                    .align_y(Alignment::Center),
+                let label = mouse_area(
+                    container(
+                        row![
+                            glyph(kind),
+                            text(name.clone()).wrapping(text::Wrapping::None).size(13)
+                        ]
+                        .spacing(6)
+                        .padding([0., PAD])
+                        .align_y(Alignment::Center),
+                    )
+                    .width(sizes[0])
+                    .center_y(ROW)
+                    .clip(true),
                 )
-                .width(sizes[0])
-                .clip(true);
+                .on_press(Msg::PressName(target.clone()));
                 cells = if name.len() as f32 * 8. > sizes[0] - 40. {
                     cells.push(
                         tooltip(label, text(name).size(13), tooltip::Position::FollowCursor)

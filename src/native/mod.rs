@@ -304,6 +304,7 @@ enum Toggle {
 #[derive(Clone)]
 enum Msg {
     Events(Arc<Vec<Value>>),
+    RenameAfter(u64, Instant),
     PreviewExported(Option<String>),
     Update(updates::Msg),
     Dialog(u64, Box<Msg>),
@@ -465,6 +466,7 @@ impl App {
         let mut subs = vec![event::listen_with(|e, status, _| match e {
             iced::Event::Keyboard(e) => Some(Msg::Key(e, status == event::Status::Captured)),
             iced::Event::Window(window::Event::CloseRequested) => Some(Msg::Quit),
+            iced::Event::Window(window::Event::Unfocused) => Some(Msg::StopDrag),
             iced::Event::Window(window::Event::Resized(size)) => Some(Msg::Resize(size)),
             _ => None,
         })];
@@ -473,8 +475,7 @@ impl App {
                 iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Msg::Drag(position))
                 }
-                iced::Event::Mouse(mouse::Event::ButtonReleased(_))
-                | iced::Event::Window(window::Event::Unfocused) => Some(Msg::StopDrag),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(_)) => Some(Msg::StopDrag),
                 _ => None,
             }));
         }
@@ -1849,7 +1850,12 @@ impl App {
                 Toggle::Expand => self.expanded = b,
             },
             Msg::Filter(v) => self.filter = v,
-            Msg::FocusLine => self.term_focus = false,
+            Msg::FocusLine => {
+                self.term_focus = false;
+                if let Some(s) = self.sessions.get_mut(&sid) {
+                    s.files.cancel_click();
+                }
+            }
             Msg::Line(v) => {
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     self.checking = None;
@@ -1890,7 +1896,12 @@ impl App {
             }
             Msg::Pane(p) => self.pane(p),
             Msg::StartDrag(side) => self.drag = Some(side),
-            Msg::StopDrag => self.drag = None,
+            Msg::StopDrag => {
+                self.drag = None;
+                if let Some(s) = self.sessions.get_mut(&sid) {
+                    s.files.cancel_click();
+                }
+            }
             Msg::Resize(sz) => self.size = sz,
             Msg::Drag(point) => match self.drag {
                 Some(true) => self.sidebar = point.x.clamp(224., 430.),
@@ -1920,7 +1931,21 @@ impl App {
                     if m.focuses() {
                         self.term_focus = false;
                     }
-                    out = s.files.update(m)
+                    let prior = s.files.rename_deadline();
+                    out = s.files.update(m);
+                    if let Some(at) = s.files.rename_deadline()
+                        && Some(at) != prior
+                    {
+                        self.tasks.push(Task::perform(
+                            async move { tokio::time::sleep_until(at.into()).await },
+                            move |_| Msg::RenameAfter(id, at),
+                        ));
+                    }
+                }
+            }
+            Msg::RenameAfter(id, at) if sid == id => {
+                if let Some(s) = self.sessions.get_mut(&id) {
+                    out = s.files.rename_after(at);
                 }
             }
             Msg::Monitor(id, m) if sid == id => {
@@ -1967,12 +1992,22 @@ impl App {
         if sid != self.active
             && let Some(s) = self.sessions.get_mut(&sid)
         {
+            s.files.cancel_click();
             let commands = s.files.sync_tail(false);
             self.dispatch(sid, commands);
         }
         let visible = self.bottom_visible();
         if let Some(s) = self.sessions.get_mut(&self.active) {
             let active = visible && s.phase == Phase::Ready && !s.monitor.overlay_open();
+            if !active
+                || s.pane != "files"
+                || self.term_focus
+                || self.panel.is_some()
+                || self.prompt.is_some()
+                || self.plugin_terminal.is_some()
+            {
+                s.files.cancel_click();
+            }
             let commands = s.files.sync_tail(active);
             self.dispatch(self.active, commands);
         }
