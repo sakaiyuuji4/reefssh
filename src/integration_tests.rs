@@ -2382,6 +2382,35 @@ async fn frp_live_bidirectional_tcp_over_loopback_ssh() {
         .request(json!({"op":"frp","action":"detect"}), "frp")
         .await;
     assert_eq!(result["tools"]["frpc"], "/test/frpc");
+    let custom = json!({"frpc":"","frps":"/manual tools/frps"});
+    let save = |paths: &Value| json!({"op":"frp","action":"savePaths","paths":paths});
+    let saved = h.request(save(&custom), "frpPaths").await;
+    let key = format!("dev@[127.0.0.1]:{}", h.server.port);
+    assert_eq!(saved["key"], key);
+    assert_eq!(saved["paths"], custom);
+    for bad in [
+        "/missing/frps",
+        "relative/frps",
+        "/wrong/frpc",
+        "/multiple\nlines/frps",
+    ] {
+        let result = h.request(save(&json!({"frpc":"","frps":bad})), "frp").await;
+        assert_eq!(result["state"], "saveError", "{result}");
+    }
+    let read_settings = || -> crate::store::Settings {
+        serde_json::from_slice(&fs::read(h.scratch.0.join("settings/connections.json")).unwrap())
+            .unwrap()
+    };
+    let stored = read_settings();
+    assert_eq!(stored.frp_remote_tools.len(), 1);
+    assert_eq!(json!(stored.frp_remote_tools[&key]), custom);
+    h.connect(PASSWORD, false);
+    // Manual paths are visible on ready, before the automatic probe runs.
+    assert_eq!(h.event("ready").await["frpPaths"], custom);
+    let detected = h
+        .request(json!({"op":"frp","action":"detect"}), "frp")
+        .await;
+    assert_eq!(detected["tools"]["frps"], "/test/frps");
     async fn wait_for(h: &mut Harness, status: &str) -> Value {
         timeout(Duration::from_secs(24), async {
             loop {
@@ -2436,4 +2465,12 @@ async fn frp_live_bidirectional_tcp_over_loopback_ssh() {
         wait_for(&mut h, "stopped").await;
         assert!(TcpStream::connect((addr, listener)).await.is_err());
     }
+    let cleared = json!({"frpc":"","frps":""});
+    assert_eq!(
+        h.request(save(&cleared), "frpPaths").await["paths"],
+        cleared
+    );
+    assert!(h.storage.lock().unwrap().data.frp_remote_tools.is_empty());
+    h.connect(PASSWORD, false);
+    assert!(h.event("ready").await["frpPaths"].is_null());
 }

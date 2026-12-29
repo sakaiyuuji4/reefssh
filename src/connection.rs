@@ -792,7 +792,14 @@ impl Worker {
             credit.try_acquire()?.forget();
             emit(terminal_output(startup));
         }
-        emit(json!({"type":"ready","peer":peer}));
+        let paths = frp_store
+            .lock()
+            .unwrap()
+            .data
+            .frp_remote_tools
+            .get(&account)
+            .cloned();
+        emit(json!({"type":"ready","peer":peer,"frpPaths":paths}));
         let terminal_settings = settings.clone();
         let terminal = async {
             // Only throttle reading output. Even with all credits in use,
@@ -917,7 +924,7 @@ impl Worker {
         };
         tokio::select! {
             result=terminal=>result,
-            _=frp::serve(&session, frp, frp_store, forwards, &emit)=>Ok(()),
+            _=frp::serve(&session, frp, frp_store, &account, forwards, &emit)=>Ok(()),
             _=foreground_loop=>Ok(()),
             _=stop_loop=>Ok(()),
             _=stream::serve(&session, streams, &emit)=>Ok(()),
@@ -1011,8 +1018,16 @@ fn foreground_state(bytes: &[u8]) -> Option<bool> {
 }
 
 async fn probe_output(session: &Session, script: &str) -> Option<Vec<u8>> {
+    probe_with_input(session, script, &[]).await
+}
+
+async fn probe_with_input(session: &Session, script: &str, input: &[u8]) -> Option<Vec<u8>> {
     let mut channel = session.channel_open_session().await.ok()?;
     channel.exec(true, script).await.ok()?;
+    if !input.is_empty() {
+        channel.data(input).await.ok()?;
+        channel.eof().await.ok()?;
+    }
     let mut bytes = Vec::new();
     let mut success = false;
     while let Some(msg) = channel.wait().await {

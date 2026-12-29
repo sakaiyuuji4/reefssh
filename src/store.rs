@@ -218,11 +218,30 @@ impl CommandGroup {
     }
 }
 
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrpPaths {
+    pub frpc: String,
+    pub frps: String,
+}
+
+impl FrpPaths {
+    pub fn get(&self, role: &str) -> Option<&str> {
+        let path = match role {
+            "frpc" => &self.frpc,
+            "frps" => &self.frps,
+            _ => return None,
+        };
+        (!path.is_empty()).then_some(path)
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub frp_tools: BTreeMap<String, PathBuf>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub frp_remote_tools: BTreeMap<String, FrpPaths>,
     pub plugin_source: Option<crate::components::Source>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub plugin_autoload_disabled: bool,

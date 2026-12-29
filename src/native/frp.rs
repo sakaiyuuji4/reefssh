@@ -5,6 +5,7 @@ use super::{
     view::{bold, input_style, primary_style, rails, secondary_style},
 };
 use crate::i18n::tr;
+use crate::store::FrpPaths;
 use iced::{
     Alignment, Border, Color, Element, Fill, Point, Rectangle, Renderer, Theme, color, mouse,
     widget::{
@@ -26,6 +27,8 @@ type El<'a> = Element<'a, Msg>;
 pub enum Msg {
     Settings,
     Pick(&'static str),
+    ServerPath(&'static str, String),
+    SavePaths,
     Detect,
     Add(bool),
     Local(String),
@@ -105,6 +108,10 @@ pub struct Panel {
     pub attempted: bool,
     tools: Value,
     settings: bool,
+    saved: FrpPaths,
+    editing: FrpPaths,
+    saving: bool,
+    path_error: String,
     error: String,
     draft: Option<bool>,
     local: String,
@@ -116,6 +123,22 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub fn paths_changed(&mut self, paths: FrpPaths, own: bool) {
+        // Another tab with the same SSH account may have saved while we were typing.
+        if own || self.editing == self.saved {
+            self.editing = paths.clone();
+            self.path_error.clear();
+        }
+        self.saved = paths;
+        if own {
+            self.saving = false;
+        }
+    }
+    pub fn reset(&mut self) {
+        let paths = std::mem::take(&mut self.saved);
+        *self = Self::default();
+        self.paths_changed(paths, true);
+    }
     pub fn dragging(&self) -> bool {
         self.dragging.is_some()
     }
@@ -133,6 +156,10 @@ impl Panel {
     pub fn receive(&mut self, event: &Value) -> Vec<Value> {
         let state = event["state"].as_str().unwrap_or("");
         match state {
+            "saveError" => {
+                self.saving = false;
+                self.path_error = super::val(event, "error");
+            }
             "detected" => {
                 self.tools = event["tools"].clone();
                 self.error.clear();
@@ -172,6 +199,23 @@ impl Panel {
         match msg {
             Msg::Settings => self.settings = !self.settings,
             Msg::Pick(tool) => return vec![json!({"op":"chooseFrp","tool":tool})],
+            Msg::ServerPath(role, path) => {
+                if !self.saving {
+                    self.path_error.clear();
+                    match role {
+                        "frpc" => self.editing.frpc = path,
+                        "frps" => self.editing.frps = path,
+                        _ => {}
+                    }
+                }
+            }
+            Msg::SavePaths => {
+                if !self.saving && self.editing != self.saved {
+                    self.saving = true;
+                    self.path_error.clear();
+                    return vec![json!({"op":"frp","action":"savePaths","paths":self.editing})];
+                }
+            }
             Msg::Detect => {
                 self.tools = Value::Null;
                 self.error.clear();
@@ -626,22 +670,29 @@ impl Panel {
     }
 
     fn layout<'a>(&'a self, local: &'a Value, host: &str, height: f32) -> El<'a> {
-        let count = |v: &Value| {
-            ["frpc", "frps"]
-                .iter()
-                .filter(|&&k| v[k].is_string())
-                .count()
-        };
-        let summary = if self.tools.is_null() {
+        let roles = ["frpc", "frps"];
+        let manual = roles
+            .iter()
+            .filter_map(|&k| self.saved.get(k))
+            .collect::<Vec<_>>();
+        let summary = if self.tools.is_null() && manual.len() != roles.len() {
             tr("正在检测服务器…", "Detecting server tools…").to_owned()
         } else {
             format!(
                 "{} {}/2   ·   {} {}/2",
                 tr("本机", "Local"),
-                count(local),
+                roles.iter().filter(|&&k| local[k].is_string()).count(),
                 tr("服务器", "Server"),
-                count(&self.tools)
+                roles
+                    .iter()
+                    .filter(|&&k| self.saved.get(k).is_some() || self.tools[k].is_string())
+                    .count()
             )
+        };
+        let paths = if self.settings || manual.is_empty() {
+            String::new()
+        } else {
+            format!("{}  {}", tr("已保存", "Saved"), manual.join("   ·   "))
         };
         let top = row![
             icon("ArrowRightLeft", 16, BLUE),
@@ -652,7 +703,14 @@ impl Panel {
                 tr("重新检测", "Detect again"),
                 Some(Msg::Detect)
             ),
-            space().width(Fill),
+            container(
+                text(paths)
+                    .size(12)
+                    .color(GREEN)
+                    .wrapping(text::Wrapping::None)
+            )
+            .width(Fill)
+            .clip(true),
             text(if self.dragging() {
                 tr("拖到另一排切换方向", "Drop in the other row to reverse")
             } else {
@@ -679,32 +737,74 @@ impl Panel {
         .align_y(Alignment::Center);
         let mut area = column![container(top).padding([0, 7])].spacing(2);
         if self.settings {
-            for tool in ["frpc", "frps"] {
-                let path = |v: &Value| {
-                    v[tool]
-                        .as_str()
-                        .unwrap_or(tr("未找到", "Not found"))
-                        .to_owned()
-                };
+            for tool in roles {
                 let lp = local[tool].as_str().unwrap_or(tr("点击选择", "Choose…"));
-                let rp = path(&self.tools);
+                let hint = match self.tools[tool].as_str() {
+                    Some(path) => format!("{}  {path}", tr("自动", "Auto")),
+                    None if self.tools.is_null() => tr("检测中…", "Detecting…").into(),
+                    None => format!("{}  /opt/frp/{tool}", tr("未找到，例如", "Not found, e.g.")),
+                };
                 area = area.push(
                     row![
                         text(tool).font(bold()).size(13).color(INK),
-                        button(text(format!("{}  {lp}", tr("本机", "Local"))).size(12))
-                            .style(secondary_style)
+                        button(
+                            text(format!("{}  {lp}", tr("本机", "Local")))
+                                .size(12)
+                                .wrapping(text::Wrapping::None)
+                        )
+                        .style(secondary_style)
+                        .width(Fill)
+                        .on_press(Msg::Pick(tool)),
+                        text(tr("服务器", "Server")).size(12).color(INK),
+                        text_input(&hint, self.editing.get(tool).unwrap_or_default())
                             .width(Fill)
-                            .on_press(Msg::Pick(tool)),
-                        text(format!("{}  {rp}", tr("服务器", "Server")))
-                            .width(Fill)
-                            .size(12)
-                            .color(DIM),
+                            .size(13)
+                            .padding(5)
+                            .style(input_style)
+                            .on_input_maybe(
+                                (!self.saving).then_some(move |value| Msg::ServerPath(tool, value))
+                            )
+                            .on_submit(Msg::SavePaths),
                     ]
                     .align_y(Alignment::Center)
                     .padding([0, 7])
                     .spacing(8),
                 );
             }
+            let changed = self.editing != self.saved;
+            let (label, color) = if !self.path_error.is_empty() {
+                (self.path_error.as_str(), RED)
+            } else if self.saving {
+                (tr("正在验证服务器路径…", "Checking server paths…"), DIM)
+            } else if !changed && !manual.is_empty() {
+                (
+                    tr(
+                        "已保存到当前 SSH 账号。清空后保存即可恢复自动检测。",
+                        "Saved for this SSH account. Clear and save to restore automatic detection.",
+                    ),
+                    GREEN,
+                )
+            } else {
+                (
+                    tr(
+                        "填写服务器程序的绝对路径，留空自动检测。保存后对新启动的映射生效。",
+                        "Enter absolute server paths or leave blank for auto-detection. Applies to new starts.",
+                    ),
+                    DIM,
+                )
+            };
+            area = area.push(
+                row![
+                    text(label).size(12).color(color).width(Fill),
+                    button(text(tr("保存路径", "Save paths")).size(12))
+                        .style(primary_style)
+                        .padding([4, 10])
+                        .on_press_maybe((changed && !self.saving).then_some(Msg::SavePaths))
+                ]
+                .align_y(Alignment::Center)
+                .padding([2, 7])
+                .spacing(6),
+            );
         }
         if let Some(direction) = self.draft {
             let hint = if direction {
@@ -762,6 +862,90 @@ impl Panel {
 mod tests {
     use super::*;
     const HOST: &str = "203.0.113.8";
+
+    #[test]
+    fn frp_saved_paths_survive_detection_reopening_and_failed_edits() {
+        let mut panel = Panel::default();
+        let stored = FrpPaths {
+            frpc: "/opt/自定义/frpc".into(),
+            frps: String::new(),
+        };
+        panel.paths_changed(stored.clone(), true);
+        panel.update(Msg::Settings, HOST);
+        assert_eq!(panel.editing, stored);
+        panel.update(Msg::ServerPath("frps", "/bad/frps".into()), HOST);
+        panel.receive(&json!({"state":"detected","tools":{"frpc":"/bin/frpc","frps":"/bin/frps"}}));
+        assert_eq!(panel.editing.frpc, stored.frpc);
+        assert_eq!(panel.editing.frps, "/bad/frps");
+        assert_eq!(
+            panel.update(Msg::SavePaths, HOST)[0]["paths"]["frps"],
+            "/bad/frps"
+        );
+        assert!(panel.update(Msg::SavePaths, HOST).is_empty());
+        panel.receive(&json!({"state":"saveError","error":"missing"}));
+        assert!(!panel.saving);
+        assert_eq!(panel.path_error, "missing");
+        assert_eq!(panel.saved, stored);
+        panel.reset();
+        panel.update(Msg::Settings, HOST);
+        assert_eq!(panel.editing, stored);
+        panel.update(Msg::ServerPath("frpc", String::new()), HOST);
+        assert_eq!(
+            panel.update(Msg::SavePaths, HOST)[0]["paths"],
+            json!({"frpc":"","frps":""})
+        );
+        panel.paths_changed(FrpPaths::default(), true);
+        assert!(!panel.saving && panel.editing == FrpPaths::default());
+    }
+
+    #[test]
+    fn frp_path_fields_and_save_button_are_reachable() {
+        use iced::{
+            Event, Size,
+            advanced::{
+                clipboard,
+                renderer::{Headless, Style},
+            },
+            window,
+        };
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        let mut p = Panel::default();
+        p.receive(&json!({"state":"detected","tools":{"frpc":"/usr/local/bin/frpc"}}));
+        p.update(Msg::Settings, HOST);
+        p.update(Msg::ServerPath("frps", "/opt/frp/frps".into()), HOST);
+        let tools = json!({"frpc":r"C:\Program Files\ReefSSH\plugins\frp\frpc.exe","frps":r"C:\Program Files\ReefSSH\plugins\frp\frps.exe"});
+        let mut r = iced::Renderer::new(crate::native::ui_font(), iced::Pixels(14.));
+        let mut ui = UserInterface::build(
+            p.view(&tools, HOST),
+            Size::new(1040., 310.),
+            Cache::new(),
+            &mut r,
+        );
+        let position = Point::new(988., 100.);
+        let cursor = mouse::Cursor::Available(position);
+        let mut out = vec![];
+        let _ = ui.update(
+            &[
+                Event::Window(window::Event::RedrawRequested(std::time::Instant::now())),
+                Event::Mouse(mouse::Event::CursorMoved { position }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            cursor,
+            &mut r,
+            &mut clipboard::Null,
+            &mut out,
+        );
+        ui.draw(&mut r, &Theme::Light, &Style::default(), cursor);
+        if let Some(dir) = std::env::var_os("REEFSSH_RENDER_DIR") {
+            std::fs::write(
+                std::path::PathBuf::from(dir).join("frp-paths.rgba"),
+                r.screenshot(Size::new(1040, 310), 1., Color::WHITE),
+            )
+            .unwrap();
+        }
+        assert!(matches!(out.as_slice(), [Msg::SavePaths]), "{out:?}");
+    }
 
     fn add(p: &mut Panel, here: u16, there: u16, to_server: bool) -> Value {
         p.update(Msg::Add(to_server), HOST);

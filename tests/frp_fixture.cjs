@@ -39,10 +39,26 @@ module.exports = (client, folder) => {
       return channel.end();
     }
     let input = '';
+    if (command.startsWith('# REEFSSH_FRP_VERIFY_V1\n')) {
+      channel.on('data', (chunk) => { input += chunk; });
+      channel.on('end', () => {
+        const lines = input.split('\n');
+        for (const [i, role] of ['frpc', 'frps'].entries()) {
+          if (!lines[i] || lines[i] === '/manual tools/' + role) {
+            channel.write('REEF_OK_' + role + '\n');
+          }
+        }
+        channel.exit(0);
+        channel.end();
+      });
+      return;
+    }
     channel.on('data', (chunk) => {
       input += chunk;
       if (!input.endsWith('REEF_END\n') || child) return;
-      const role = /^\/test\/(frp[cs])\n/.exec(input)?.[1];
+      // Require the persisted override for frps and automatic discovery for frpc.
+      const role = input.startsWith('/manual tools/frps\n') ? 'frps'
+        : input.startsWith('/test/frpc\n') ? 'frpc' : null;
       const token = /auth.token = "([0-9a-f]{64})"/.exec(input)?.[1];
       if (!role || !token) return channel.close();
       const port = key => {

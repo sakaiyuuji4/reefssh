@@ -1226,6 +1226,17 @@ impl App {
         }
         match kind {
             "frpTools" => self.init["frpTools"] = m["frpTools"].clone(),
+            "frpPaths" => {
+                if let Ok(paths) =
+                    serde_json::from_value::<crate::store::FrpPaths>(m["paths"].clone())
+                {
+                    for (&sid, session) in &mut self.sessions {
+                        if m["key"] == session.key {
+                            session.frp.paths_changed(paths.clone(), sid == id);
+                        }
+                    }
+                }
+            }
             "init" => {
                 Language::from_code(m["options"]["language"].as_str()).activate();
                 out.extend(self.plugins.receive(0, &m));
@@ -1379,6 +1390,9 @@ impl App {
                         }
                     }
                     "ready" => {
+                        if let Ok(paths) = serde_json::from_value(m["frpPaths"].clone()) {
+                            s.frp.paths_changed(paths, true);
+                        }
                         if let Some(address) = m["peer"].as_str() {
                             s.peer = address.to_owned();
                         }
@@ -2010,7 +2024,7 @@ impl App {
                 continue;
             }
             if frp_enabled && !enabled {
-                s.frp = frp::Panel::default();
+                s.frp.reset();
                 if s.pane == frp::TAB {
                     s.pane = "files".into();
                 }

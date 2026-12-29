@@ -161,6 +161,7 @@ impl Hub {
     pub fn handle_value(&mut self, mut cmd: Value) {
         let id = cmd["id"].as_u64().unwrap_or(0);
         let op = cmd["op"].as_str().unwrap_or_default().to_owned();
+        let saving_frp = op == "frp" && cmd["action"] == "savePaths";
         let stream_id = cmd["streamId"].as_u64();
         let mapping = cmd["mapping"].as_u64();
         let preview_token = matches!(
@@ -185,7 +186,7 @@ impl Hub {
         if let Err(e) = self.route(&op, id, &mut cmd) {
             if op == "frp" {
                 (self.emit)(
-                    json!({"type":"frp","id":id,"mapping":mapping,"state":"error","error":e.to_string()}),
+                    json!({"type":"frp","id":id,"mapping":mapping,"state":if saving_frp {"saveError"} else {"error"},"error":e.to_string()}),
                 );
                 return;
             }
@@ -587,6 +588,7 @@ impl Hub {
                     return Ok(());
                 }
                 let clear = op == "remove" || !p.uses_password();
+                let removed_paths = op == "remove" && db.data.frp_remote_tools.contains_key(&key);
                 db.change(|d| {
                     if clear {
                         d.encrypted_passwords.remove(&key);
@@ -596,6 +598,7 @@ impl Hub {
                         d.profiles.insert(0, p)
                     } else {
                         d.commands.remove(&key);
+                        d.frp_remote_tools.remove(&key);
                     }
                 })?;
                 if clear {
@@ -609,6 +612,11 @@ impl Hub {
                 );
                 if op == "remove" {
                     emit(json!({"type":"historyCleared","key":key}));
+                    if removed_paths {
+                        emit(
+                            json!({"type":"frpPaths","key":key,"paths":crate::store::FrpPaths::default()}),
+                        );
+                    }
                 }
             }
             "selectKey" => {
@@ -918,6 +926,58 @@ mod tests {
         for field in ["hosts", "commands", "groups", "notes"] {
             assert_eq!(persisted[field], initial[field]);
         }
+    }
+
+    #[tokio::test]
+    async fn frp_paths_survive_restart_and_are_removed_only_for_the_deleted_account() {
+        let scratch = Scratch::new("frp-paths");
+        let keys = [
+            "dev@[host]:22",
+            "ops@[host]:22",
+            "dev@[host]:2222",
+            "dev@[other]:22",
+        ];
+        {
+            let mut db = Store::load(scratch.0.clone()).unwrap();
+            db.change(|settings| {
+                for (i, key) in keys.iter().enumerate() {
+                    settings.frp_remote_tools.insert(
+                        (*key).into(),
+                        crate::store::FrpPaths {
+                            frpc: format!("/opt/{i}/frpc"),
+                            frps: String::new(),
+                        },
+                    );
+                }
+            })
+            .unwrap();
+        }
+        let db = Store::load(scratch.0.clone()).unwrap();
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(
+                db.data.frp_remote_tools[*key].frpc,
+                format!("/opt/{i}/frpc")
+            );
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut hub = Hub::new(
+            Arc::new(Mutex::new(db)),
+            Arc::new(move |msg| tx.send(msg).unwrap()),
+            Handle::current(),
+        );
+        hub.handle_value(json!({"op":"remove","profile":{"host":"host","user":"dev","port":22}}));
+        assert!(
+            rx.try_iter().any(|m| m["type"] == "frpPaths"
+                && m["key"] == keys[0]
+                && m["paths"]["frpc"] == "")
+        );
+        drop(hub);
+        let remaining = Store::load(scratch.0.clone())
+            .unwrap()
+            .data
+            .frp_remote_tools;
+        assert_eq!(remaining.len(), 3);
+        assert!(!remaining.contains_key(keys[0]));
     }
 
     #[tokio::test]

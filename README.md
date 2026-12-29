@@ -144,6 +144,8 @@ Choose **New group**, name it, and enter one or more commands. Use the folder op
 
 Connect to a server and choose **+ → FRP → Add** in the lower pane. This optional component is built in. Install TOML-compatible [frp binaries](https://github.com/fatedier/frp/releases) separately. Select trusted local executables in **Tools**. ReefSSH remembers these paths and checks PATH and common installation locations on each connected server while the component is enabled.
 
+For a custom server installation, enter an absolute path such as `/opt/frp/frpc` or `/opt/frp/frps` in **Tools** and click **Save paths**. ReefSSH checks that the files are executable before replacing the previous settings. Clear either field and save to restore automatic detection for that tool. Manual paths are stored locally per host, SSH port and username. They appear immediately on reconnect, take priority over detection and apply to newly started mappings.
+
 | Add a mapping in | Local tool | Server tool | Local port 336 and server port 99 |
 | --- | --- | --- | --- |
 | Top row · Local → Server | frpc | frps | Server listens on `0.0.0.0:99` for the local service on `127.0.0.1:336` |

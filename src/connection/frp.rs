@@ -2,6 +2,7 @@
 //! Each mapping owns a private frpc/frps pair. The multiplexed control link
 //! uses standard SSH forwarding on loopback, including when the PC is behind NAT.
 use super::{Emit, Session, Storage, client, tr};
+use crate::store::FrpPaths;
 use anyhow::{Context, Result, bail, ensure};
 use russh::{Channel, ChannelMsg};
 use serde_json::{Value, json};
@@ -27,6 +28,15 @@ use tokio::{
 
 const LOOP: &str = "127.0.0.1";
 const START: Duration = Duration::from_secs(15);
+// Only read paths from stdin. Test permissions without executing either file.
+const VERIFY: &str = r#"# REEFSSH_FRP_VERIFY_V1
+for tool in frpc frps; do
+  IFS= read -r file || exit 1
+  if [ -z "$file" ] || { [ -f "$file" ] && [ -x "$file" ]; }; then
+    printf 'REEF_OK_%s\n' "$tool"
+  fi
+done
+"#;
 const DETECT: &str = r#"# REEFSSH_FRP_FIND_V1
 for tool in frpc frps; do
   for file in "$(command -v "$tool" 2>/dev/null)" "/usr/local/bin/$tool" "/usr/bin/$tool" "/opt/frp/$tool" "/usr/local/frp/$tool" "$HOME/frp/$tool" "$HOME/.local/bin/$tool" "$HOME/bin/$tool" /opt/frp_*/"$tool" "$HOME"/frp_*/"$tool"; do
@@ -125,14 +135,77 @@ async fn detect(session: &Session) -> Result<Value> {
     for role in ["frpc", "frps"] {
         let prefix = format!("REEF_{role}=");
         if let Some(path) = text.lines().find_map(|l| l.strip_prefix(&prefix))
-            && crate::files::remote_path(path)
-            && path.ends_with(&format!("/{role}"))
-            && !path.chars().any(char::is_control)
+            && valid_remote(path, role)
         {
             found[role] = path.into();
         }
     }
     Ok(found)
+}
+
+fn valid_remote(path: &str, role: &str) -> bool {
+    crate::files::remote_path(path)
+        && path.rsplit('/').next() == Some(role)
+        && !path.chars().any(char::is_control)
+}
+
+async fn verify_paths(session: &Session, value: Value) -> Result<FrpPaths> {
+    let mut paths: FrpPaths = serde_json::from_value(value)?;
+    paths.frpc = paths.frpc.trim().to_owned();
+    paths.frps = paths.frps.trim().to_owned();
+    if paths == FrpPaths::default() {
+        return Ok(paths);
+    }
+    for role in ["frpc", "frps"] {
+        if let Some(path) = paths.get(role) {
+            ensure!(
+                valid_remote(path, role),
+                "{} {role} {} /opt/frp/{role}",
+                tr("请填写服务器上", "Enter the absolute path to"),
+                tr("的绝对路径，例如", "on the server, e.g.")
+            );
+        }
+    }
+    let input = format!("{}\n{}\n", paths.frpc, paths.frps);
+    let response = timeout(
+        Duration::from_secs(6),
+        super::probe_with_input(session, VERIFY, input.as_bytes()),
+    )
+    .await
+    .ok()
+    .flatten()
+    .context(tr(
+        "无法验证路径，请检查 SSH 命令权限",
+        "Cannot verify paths. Check SSH exec access.",
+    ))?;
+    let output = String::from_utf8_lossy(&response);
+    for role in ["frpc", "frps"] {
+        if paths.get(role).is_some() {
+            let marker = format!("REEF_OK_{role}");
+            ensure!(
+                output.lines().any(|line| line == marker),
+                "{role} {}",
+                tr(
+                    "文件不存在或当前账号无执行权限",
+                    "is missing or not executable by this account"
+                )
+            );
+        }
+    }
+    Ok(paths)
+}
+
+fn save_paths(store: &Storage, account: &str, paths: FrpPaths) -> Result<FrpPaths> {
+    store.lock().unwrap().change(|settings| {
+        if paths == FrpPaths::default() {
+            settings.frp_remote_tools.remove(account);
+        } else {
+            settings
+                .frp_remote_tools
+                .insert(account.to_owned(), paths.clone());
+        }
+    })?;
+    Ok(paths)
 }
 
 #[derive(Clone, Copy)]
@@ -559,17 +632,29 @@ pub(super) async fn serve(
     session: &Arc<Session>,
     mut rx: mpsc::Receiver<Value>,
     store: Storage,
+    account: &str,
     forwards: Forwards,
     emit: &Emit,
 ) {
     let mut jobs = HashMap::<u64, Job>::new();
     let mut tasks = JoinSet::<(u64, Result<()>)>::new();
     let mut paths = Value::Null;
+    let mut verification = JoinSet::<Result<FrpPaths>>::new();
     let mut ping = JoinSet::new();
     let mut interval = tokio::time::interval(Duration::from_secs(3));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let cmd = tokio::select! {
+            Some(outcome) = verification.join_next() => {
+                let saved = outcome.context("FRP verification interrupted")
+                    .and_then(|result| result)
+                    .and_then(|paths| save_paths(&store, account, paths));
+                match saved {
+                    Ok(paths) => emit(json!({"type":"frpPaths","key":account,"paths":paths})),
+                    Err(e) => emit(json!({"type":"frp","state":"saveError","error":e.to_string()})),
+                }
+                continue;
+            }
             Some(ended) = tasks.join_next() => {
                 let Ok((id,result)) = ended else {return};
                 jobs.remove(&id);
@@ -597,6 +682,13 @@ pub(super) async fn serve(
         };
         let id = cmd["mapping"].as_u64().unwrap_or_default();
         match cmd["action"].as_str() {
+            Some("savePaths") => {
+                if verification.is_empty() {
+                    let session = session.clone();
+                    verification
+                        .spawn(async move { verify_paths(&session, cmd["paths"].clone()).await });
+                }
+            }
             Some("detect") => match detect(session).await {
                 Ok(found) => {
                     paths = found;
@@ -621,20 +713,24 @@ pub(super) async fn serve(
                     let map = Mapping::parse(&cmd)?;
                     check(map, &jobs)?;
                     let (here, there) = map.roles();
-                    let path = store
-                        .lock()
-                        .unwrap()
-                        .data
-                        .frp_tools
-                        .get(here)
-                        .cloned()
-                        .with_context(|| {
-                            format!("{} {here}", tr("请先指定本机", "Select local"))
-                        })?;
-                    local_tool(&path, here)?;
-                    let remote = paths[there].as_str().with_context(|| {
-                        format!("{} {there}", tr("服务器未找到", "Missing on server"))
+                    let db = store.lock().unwrap();
+                    let path = db.data.frp_tools.get(here).cloned().with_context(|| {
+                        format!("{} {here}", tr("请先指定本机", "Select local"))
                     })?;
+                    local_tool(&path, here)?;
+                    let remote = db
+                        .data
+                        .frp_remote_tools
+                        .get(account)
+                        .and_then(|saved| saved.get(there))
+                        .or_else(|| paths[there].as_str())
+                        .with_context(|| {
+                            format!("{} {there}", tr("服务器未找到", "Missing on server"))
+                        })?;
+                    ensure!(
+                        valid_remote(remote, there),
+                        "Invalid server path for {there}"
+                    );
                     Ok((map, path, remote.to_owned()))
                 })();
                 let (map, path, remote) = match request {
