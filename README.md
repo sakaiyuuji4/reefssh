@@ -15,20 +15,20 @@ The native Rust client uses [Iced](https://github.com/iced-rs/iced) for the inte
 
 ## Interface language
 
-ReefSSH **v0.5.3** adds in-app updates, in-place upgrades and interactive Docker terminals.
+ReefSSH **v0.6.0** adds bidirectional FRP port mapping, live log streaming and log level colors. It also improves Chinese text rendering and file renaming. [Changelog in Chinese](CHANGELOG.md)
 
 The default is Simplified Chinese. Click the gear in the upper-right corner to open **Settings**. In the **Language** row at the top, choose **English**, then click the blue **Save** button at the bottom right. The interface switches immediately and remembers your choice. Server output and plugin content stay in their original languages.
 
 ## Download and launch
 
-Get the installer for your system from [GitHub Releases](https://github.com/sakaiyuuji4/reefssh/releases/latest). The filenames below are examples for v0.5.3. To download a build for a specific commit, sign in to GitHub, open the matching [workflow run](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml), and look under **Artifacts**. Starting in v0.5.1, workflow downloads include the version in the filename. [Local builds](#build-from-source) keep the shorter names.
+Get the installer for your system from [GitHub Releases](https://github.com/sakaiyuuji4/reefssh/releases/latest). The filenames below are examples for v0.6.0. To download a build for a specific commit, sign in to GitHub, open the matching [workflow run](https://github.com/sakaiyuuji4/reefssh/actions/workflows/package.yml), and look under **Artifacts**. Starting in v0.5.1, workflow downloads include the version in the filename. [Local builds](#build-from-source) keep the shorter names.
 
 | Platform | Installer | Install location |
 | --- | --- | --- |
-| Windows x64 | `ReefSSH-v0.5.3-Windows-x64-Setup.exe` | The default installs for your account inside your user profile. All-user installations require UAC approval and a directory under `Program Files` or `Program Files (x86)` on a local fixed drive. Browse to a parent such as `C:\Program Files` or `D:\Program Files` to append the `ReefSSH` subfolder. |
-| macOS 13+ · Apple silicon and Intel | `ReefSSH-v0.5.3-macOS-universal.dmg` | Open the disk image and launch the installer inside. The default is `~/Applications`, with custom paths inside your home folder. All-user installs require administrator privileges and use `/Applications` or `/Volumes/<volume>/Applications`, including their subfolders. |
+| Windows x64 | `ReefSSH-v0.6.0-Windows-x64-Setup.exe` | The default installs for your account inside your user profile. All-user installations require UAC approval and a directory under `Program Files` or `Program Files (x86)` on a local fixed drive. Browse to a parent such as `C:\Program Files` or `D:\Program Files` to append the `ReefSSH` subfolder. |
+| macOS 13+ · Apple silicon and Intel | `ReefSSH-v0.6.0-macOS-universal.dmg` | Open the disk image and launch the installer inside. The default is `~/Applications`, with custom paths inside your home folder. All-user installs require administrator privileges and use `/Applications` or `/Volumes/<volume>/Applications`, including their subfolders. |
 
-Both installers let you open ReefSSH when installation finishes. Neither has a verified publisher signature. The macOS build uses ad hoc signing and has no Apple notarization. Verify the build source before running it. If the release lists SHA-256 digests, compare your file using `Get-FileHash .\ReefSSH-v0.5.3-Windows-x64-Setup.exe -Algorithm SHA256` in PowerShell or `shasum -a 256 ReefSSH-v0.5.3-macOS-universal.dmg` in Terminal.
+Both installers let you open ReefSSH when installation finishes. Neither has a verified publisher signature. The macOS build uses ad hoc signing and has no Apple notarization. Verify the build source before running it. If the release lists SHA-256 digests, compare your file using `Get-FileHash .\ReefSSH-v0.6.0-Windows-x64-Setup.exe -Algorithm SHA256` in PowerShell or `shasum -a 256 ReefSSH-v0.6.0-macOS-universal.dmg` in Terminal.
 
 **Upgrading** from v0.5.2 or earlier? Quit ReefSSH and open the new installer. Confirm the detected location and scope, or select the original location if your custom path was missed. Settings and external plugins are preserved. Windows Setup installs separately from portable copies.
 
