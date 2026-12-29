@@ -12,6 +12,88 @@ fn changed_pixels(a: &[u8], b: &[u8]) -> usize {
         .count()
 }
 
+fn assert_text_clipped(r: &mut iced::Renderer, clip: Rectangle) {
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        let size = Size::new((216. * scale) as u32, (408. * scale) as u32);
+        let frame = r.screenshot(size, scale, Color::WHITE);
+        let bounds = clip * scale;
+        let mut ink = 0;
+        for (i, pixel) in frame.chunks_exact(4).enumerate() {
+            if pixel == [255; 4] {
+                continue;
+            }
+            let x = (i % size.width as usize) as f32;
+            let y = (i / size.width as usize) as f32;
+            assert!(
+                x >= bounds.x.round()
+                    && x < (bounds.x + bounds.width).round()
+                    && y >= bounds.y.round()
+                    && y < (bounds.y + bounds.height).round(),
+                "text outside {bounds:?} at ({x}, {y}), scale {scale}"
+            );
+            ink += 1;
+        }
+        assert!(ink > 0, "no visible text at scale {scale}");
+    }
+}
+
+#[test]
+fn scrolled_editor_clips_partial_lines() {
+    use iced::advanced::{
+        Renderer as _,
+        text::{self, Editor as _, Renderer as _},
+    };
+    use iced_tiny_skia::graphics::text::Editor;
+
+    // The original 380px editor had 5px padding and room for 20.33 lines.
+    let clip = Rectangle::new(Point::new(12., 13.), Size::new(192., 370.));
+    let mut editor = Editor::with_text(&"日志 gy\nWWWW 文字\n".repeat(127));
+    let mut r = iced::Renderer::new(ui_font(), iced::Pixels(14.));
+    for lines in [0, 3, 240] {
+        if lines != 0 {
+            editor.perform(text::editor::Action::Scroll { lines });
+        }
+        editor.update(
+            clip.size(),
+            iced::Font::MONOSPACE,
+            iced::Pixels(14.),
+            text::LineHeight::default(),
+            text::Wrapping::None,
+            &mut text::highlighter::PlainText,
+        );
+        r.reset(Rectangle::with_size(Size::new(216., 408.)));
+        r.fill_editor(&editor, clip.position(), Color::BLACK, clip);
+        assert_text_clipped(&mut r, clip);
+    }
+}
+
+#[test]
+fn read_only_text_clips_glyphs_at_the_viewport_edge() {
+    use iced::advanced::{
+        Renderer as _,
+        text::{self, Paragraph as _, Renderer as _},
+    };
+    use iced_tiny_skia::graphics::text::Paragraph;
+
+    // A tight line box fits in the viewport even when the glyphs do not.
+    let clip = Rectangle::new(Point::new(12., 13.), Size::new(192., 12.));
+    let paragraph = Paragraph::with_text(text::Text {
+        content: "日志 Wgy",
+        bounds: clip.size(),
+        size: iced::Pixels(24.),
+        line_height: iced::Pixels(12.).into(),
+        font: iced::Font::MONOSPACE,
+        align_x: text::Alignment::Left,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: text::Shaping::Advanced,
+        wrapping: text::Wrapping::None,
+    });
+    let mut r = iced::Renderer::new(ui_font(), iced::Pixels(14.));
+    r.reset(Rectangle::with_size(Size::new(216., 408.)));
+    r.fill_paragraph(&paragraph, clip.position(), Color::BLACK, clip);
+    assert_text_clipped(&mut r, clip);
+}
+
 // Reuse the backing store just like a real window. A screenshot always starts
 // from a clean surface and cannot catch writes outside the damaged rectangles.
 #[test]

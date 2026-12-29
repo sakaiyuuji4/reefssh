@@ -2,7 +2,7 @@ use super::*;
 use crate::components::Column;
 use crate::native::{
     icons::icon,
-    view::{input_style, primary_style, rails, secondary_style},
+    view::{input_style, primary_style, rails, scrollable_text, secondary_style},
 };
 use iced::widget::{
     button, column, container, mouse_area, pick_list, row, scrollable, space, text, text_input,
@@ -31,12 +31,6 @@ impl std::fmt::Display for FilterChoice {
     }
 }
 
-fn both() -> scrollable::Direction {
-    scrollable::Direction::Both {
-        vertical: Default::default(),
-        horizontal: Default::default(),
-    }
-}
 fn line(label: impl Into<String>, msg: Event, enabled: bool) -> Element<'static, Event> {
     button(text(label.into()).size(13))
         .padding([4, 7])
@@ -598,12 +592,12 @@ fn read(content: &str, page: usize, wrap: bool) -> Element<'static, Event> {
     })
     .size(13)
     .color(color!(0xe1ecf8));
-    let mut content = scrollable(container(label).padding(9))
-        .height(Fill)
-        .width(Fill);
-    if !wrap {
-        content = content.direction(both());
-    }
+    let body = container(label).padding(9);
+    let content = if wrap {
+        scrollable(body).height(Fill).width(Fill).spacing(3)
+    } else {
+        scrollable_text(column![body], None)
+    };
     let mut result = column![
         container(content)
             .width(Fill)

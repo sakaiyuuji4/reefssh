@@ -268,6 +268,72 @@ fn wheel_continues_at_the_boundary_only_and_waits_for_the_reply() {
 }
 
 #[test]
+fn live_preview_keeps_the_final_line_clear_of_both_scrollbars() {
+    use iced::advanced::widget::operation::scrollable::{RelativeOffset, snap_to};
+    use iced::{Rectangle, Size, advanced::renderer::Style, mouse};
+    use iced_runtime::user_interface::{Cache, UserInterface};
+    use iced_tiny_skia::graphics::Text;
+
+    let last = format!("{}END", "日志 gy ".repeat(60));
+    let (f, _) = open_preview(
+        "live",
+        &format!("{}{last}\n", "line\n".repeat(253)),
+        0,
+        false,
+    );
+    let mut r = iced::Renderer::new(crate::native::ui_font(), iced::Pixels(14.));
+    let mut ui = UserInterface::build(
+        f.overlay().unwrap(),
+        Size::new(876., 574.),
+        Cache::new(),
+        &mut r,
+    );
+    ui.operate(
+        &r,
+        &mut snap_to(
+            PREVIEW.into(),
+            RelativeOffset {
+                x: Some(1.),
+                y: Some(1.),
+            },
+        ),
+    );
+    ui.draw(
+        &mut r,
+        &iced::Theme::Light,
+        &Style::default(),
+        mouse::Cursor::Unavailable,
+    );
+
+    for layer in r.layers() {
+        for item in layer.text.iter().flat_map(|g| g.as_slice()) {
+            let Text::Paragraph {
+                paragraph,
+                position,
+                transformation,
+                clip_bounds,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            if paragraph.upgrade().unwrap().buffer().lines[0].text() != last {
+                continue;
+            }
+            let row = Rectangle::new(*position, paragraph.min_bounds) * *transformation;
+            let visible = *clip_bounds * *transformation;
+            // Scroll offsets round to logical pixels, while text widths can be fractional.
+            assert!((row.y + row.height - visible.y - visible.height).abs() < 1.);
+            assert!((row.x + row.width - visible.x - visible.width).abs() < 1.);
+            assert!(visible.y + visible.height <= layer.bounds.y + layer.bounds.height - 9.);
+            assert!(visible.x + visible.width <= layer.bounds.x + layer.bounds.width - 9.);
+            return;
+        }
+    }
+    panic!("last log line was not rendered");
+}
+
+#[test]
 fn preview_native_wheel_requests_one_page_even_without_a_scrollbar() {
     use iced::{
         Event, Size,

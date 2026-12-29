@@ -300,17 +300,14 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = match physical_bounds.is_within(&clip_bounds) {
-                    true => None,
-                    false => Some(clip_mask.mask(clip_bounds)),
-                };
-
+                // Layout advances do not include glyph overhang. Respect the
+                // viewport even when the whole paragraph nominally fits.
                 self.text_pipeline.draw_paragraph(
                     paragraph,
                     *position,
                     *color,
                     pixels,
-                    clip_mask,
+                    Some(clip_mask.mask(clip_bounds)),
                     transformation,
                 );
             }
@@ -331,13 +328,11 @@ impl Engine {
                 let physical_bounds =
                     Rectangle::new(*position, editor.bounds) * transformation;
 
-                if !clip_bounds.intersects(&physical_bounds) {
+                // The editor bounds describe a viewport. The first and last
+                // layout runs can extend past it when scrolled.
+                let Some(visible) = clip_bounds.intersection(&physical_bounds)
+                else {
                     return;
-                }
-
-                let clip_mask = match physical_bounds.is_within(&clip_bounds) {
-                    true => None,
-                    false => Some(clip_mask.mask(clip_bounds)),
                 };
 
                 self.text_pipeline.draw_editor(
@@ -345,7 +340,7 @@ impl Engine {
                     *position,
                     *color,
                     pixels,
-                    clip_mask,
+                    Some(clip_mask.mask(visible)),
                     transformation,
                 );
             }

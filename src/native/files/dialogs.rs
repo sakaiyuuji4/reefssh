@@ -1,5 +1,8 @@
 use super::*;
-use crate::native::{icons::icon, view::input_style};
+use crate::native::{
+    icons::icon,
+    view::{input_style, scrollable_text},
+};
 use iced::{
     Alignment, Color, Fill, Font, Pixels,
     widget::{
@@ -660,14 +663,8 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
         );
     }
     lines = lines.push(space().height((p.rows.len() - end) as f32 * LINE));
-    let body = scrollable(lines)
+    let body = scrollable_text(lines, Some(p.height()))
         .id(PREVIEW)
-        .width(Fill)
-        .height(p.height())
-        .direction(scrollable::Direction::Both {
-            vertical: Default::default(),
-            horizontal: Default::default(),
-        })
         .on_scroll(|v| Msg::PreviewScroll(v.absolute_offset().y, v.absolute_offset_reversed().y));
     // The scrollable does not notify again if its offset no longer changes.
     // Handle the unconsumed wheel at either edge, even for a short first page.
@@ -676,6 +673,20 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
             Msg::PreviewWheel(y)
         }
     });
+    let framed = container(body).width(Fill).padding(7).style(|_| {
+        container::Style::default()
+            .background(iced::color!(0xf9fbfd))
+            .border(
+                iced::Border::default()
+                    .width(1)
+                    .rounded(4)
+                    .color(iced::color!(0xd5e1ed)),
+            )
+    });
+    column![tabs, framed].spacing(8).into()
+}
+
+fn preview_footer(p: &Preview) -> Element<'_, Msg> {
     let label = if let Some(sync) = p.sync {
         match sync {
             SyncState::Opening => tr("正在打开本地编辑器…", "Opening local editor…"),
@@ -722,17 +733,7 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
             .style(button::text)
             .on_press_maybe((!p.rows.is_empty()).then_some(Msg::Export)),
     );
-    let framed = container(body).width(Fill).padding(7).style(|_| {
-        container::Style::default()
-            .background(iced::color!(0xf9fbfd))
-            .border(
-                iced::Border::default()
-                    .width(1)
-                    .rounded(4)
-                    .color(iced::color!(0xd5e1ed)),
-            )
-    });
-    column![tabs, framed, footer].spacing(8).into()
+    footer.width(Fill).into()
 }
 
 impl Files {
@@ -740,6 +741,7 @@ impl Files {
         let dialog = self.dialog.as_ref()?;
         let mut width = if english() { 490. } else { 450. };
         let mut actions = row![].spacing(10).align_y(Alignment::Center);
+        let mut footer: Element<'_, Msg> = space().width(Fill).into();
         let mut close_label = tr("取消", "Cancel");
         let mut submit = None;
         let pending = self.pending.is_some();
@@ -887,6 +889,8 @@ impl Files {
                 }
             }
             Dialog::Editor(ed) | Dialog::Preview(Preview { edit: Some(ed), .. }) => {
+                const EDITOR_LINE: f32 = 18.;
+                const EDITOR_PADDING: f32 = 10.;
                 width = 920.;
                 let segment = ed.segment.is_some();
                 close_label = if segment {
@@ -899,7 +903,9 @@ impl Files {
                     .size(14)
                     .font(Font::MONOSPACE)
                     .on_action(Msg::Edit)
-                    .height(380)
+                    .line_height(Pixels(EDITOR_LINE))
+                    .padding(EDITOR_PADDING)
+                    .height(20. * EDITOR_LINE + 2. * EDITOR_PADDING)
                     .key_binding(|key| match key.key.as_ref() {
                         Key::Character(ch)
                             if key.modifiers.command() && ch.eq_ignore_ascii_case("s") =>
@@ -999,7 +1005,7 @@ impl Files {
                     ))
                     .push(preview_content(p));
                 if p.confirm_close {
-                    panel = panel.push(
+                    panel = panel.push(preview_footer(p)).push(
                         text(tr(
                             "关闭预览将停止全文同步，是否继续？",
                             "Closing the preview stops file sync. Continue?",
@@ -1012,6 +1018,8 @@ impl Files {
                         tr("停止同步并关闭", "Stop and close"),
                         (!self.saving()).then_some(Msg::StopExternal),
                     ));
+                } else {
+                    footer = preview_footer(p);
                 }
             }
         }
@@ -1022,7 +1030,7 @@ impl Files {
                     .color(Color::from_rgb8(181, 42, 42)),
             );
         }
-        actions = actions.push(space().width(Fill));
+        actions = actions.push(footer);
         if !matches!(dialog,Dialog::Preview(p) if p.confirm_close) {
             actions = actions.push(
                 button(close_label)
@@ -1035,6 +1043,7 @@ impl Files {
         }
         let body = scrollable(panel.push(actions).width(Fill))
             .height(iced::Length::Shrink)
+            .spacing(4)
             .width(Fill);
         Some(
             container(body)

@@ -129,9 +129,89 @@ fn bg(c: Color) -> container::Style {
     container::Style::default().background(c)
 }
 
+const RAIL_WIDTH: f32 = 9.;
+
 pub(super) fn rail() -> scrollable::Scrollbar {
-    scrollable::Scrollbar::new().width(9).scroller_width(6)
+    scrollable::Scrollbar::new()
+        .width(RAIL_WIDTH)
+        .scroller_width(6)
 }
+
+// Iced overlays both scrollbars on the content in two-axis mode. Leave
+// matching space in the content and viewport so the final row and column
+// can scroll completely into view without changing the vertical offsets.
+pub(super) fn scrollable_text<'a, M: 'a>(
+    lines: iced::widget::Column<'a, M>,
+    visible_height: Option<f32>,
+) -> scrollable::Scrollable<'a, M> {
+    use iced::advanced::{Layout, Widget, layout, renderer, widget::Tree};
+
+    const GUTTER: f32 = RAIL_WIDTH + 3.;
+    const INSET: Padding = Padding {
+        right: GUTTER,
+        bottom: GUTTER,
+        ..Padding::ZERO
+    };
+    struct Lines<'a, M>(iced::widget::Column<'a, M>);
+    impl<M> Widget<M, Theme, iced::Renderer> for Lines<'_, M> {
+        fn children(&self) -> Vec<Tree> {
+            self.0.children()
+        }
+        fn diff(&self, tree: &mut Tree) {
+            self.0.diff(tree)
+        }
+        fn size(&self) -> Size<Length> {
+            self.0.size()
+        }
+        fn layout(
+            &mut self,
+            tree: &mut Tree,
+            r: &iced::Renderer,
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            self.0.layout(tree, r, limits)
+        }
+        fn operate(
+            &mut self,
+            tree: &mut Tree,
+            layout: Layout<'_>,
+            r: &iced::Renderer,
+            operation: &mut dyn iced::advanced::widget::Operation,
+        ) {
+            self.0.operate(tree, layout, r, operation)
+        }
+        fn draw(
+            &self,
+            tree: &Tree,
+            r: &mut iced::Renderer,
+            theme: &Theme,
+            style: &renderer::Style,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &iced::Rectangle,
+        ) {
+            self.0.draw(
+                tree,
+                r,
+                theme,
+                style,
+                layout,
+                cursor,
+                &viewport.shrink(INSET),
+            );
+        }
+    }
+
+    scrollable(Element::new(Lines(lines.padding(INSET))))
+        .width(Fill)
+        .height(visible_height.map_or(Fill, |h| Length::Fixed(h + GUTTER)))
+        .direction(scrollable::Direction::Both {
+            vertical: rail(),
+            horizontal: rail(),
+        })
+        .style(rails)
+}
+
 pub(super) fn rails(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
     let mut style = scrollable::default(theme, status);
     let (x, y) = match status {

@@ -11,6 +11,9 @@ Cargo patch. The implementation stays on the native tiny-skia backend.
 * `lib.rs`, `clip.rs` and `engine.rs` bound shadows to the intersection of the
   layer and the current damage region, reuse rectangular masks and avoid
   rasterizing covered surfaces. The gradient coordinate system is unchanged.
+* `engine.rs` clips editor and paragraph glyphs to the visible area even when
+  their layout bounds fit. Partially visible lines and glyph overhangs can
+  otherwise paint beyond the area cleared on the next scroll.
 * `window/compositor.rs` reuses the previous layer snapshot for an unchanged
   single-buffer surface. Window presentation still follows softbuffer.
 
