@@ -19,10 +19,24 @@ pub enum AuthMethod {
     Interactive,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServerMarker {
+    Red,
+    Amber,
+    Green,
+    Cyan,
+    Violet,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", from = "StoredProfile")]
 pub struct Profile {
     pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker: Option<ServerMarker>,
     pub host: String,
     pub port: u16,
     pub user: String,
@@ -35,6 +49,10 @@ pub struct Profile {
 struct StoredProfile {
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    group: String,
+    #[serde(default)]
+    marker: Option<ServerMarker>,
     host: String,
     port: u16,
     user: String,
@@ -60,6 +78,8 @@ impl From<StoredProfile> for Profile {
         });
         Self {
             name: p.name,
+            group: p.group.trim().to_owned(),
+            marker: p.marker,
             host: p.host,
             port: p.port,
             user: p.user,
@@ -81,6 +101,17 @@ impl Profile {
     }
     pub fn validate(&self) -> Result<()> {
         Self::validate_account(&self.user, &self.host, self.port)?;
+        ensure!(
+            self.group.chars().count() <= 32
+                && !self
+                    .group
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+            tr(
+                "分组名限 32 个字符，不可换行",
+                "Use a single line of up to 32 characters for the group."
+            )
+        );
         ensure!(
             self.name.len() <= 256 && self.key_path.len() <= 4096,
             tr("名称或路径过长", "Name or path too long")

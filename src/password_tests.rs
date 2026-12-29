@@ -35,6 +35,8 @@ async fn only_the_verified_profile_can_reuse_a_password_after_restart() {
         port: 22,
         user: "demo".into(),
         name: "Work".into(),
+        group: String::new(),
+        marker: None,
         auth_method: crate::store::AuthMethod::Password,
         key_path: String::new(),
     };
@@ -57,6 +59,8 @@ async fn only_the_verified_profile_can_reuse_a_password_after_restart() {
     assert!(Credential::snapshot(&db, &p, "replacement").is_none());
     let mut renamed = p.clone();
     renamed.name = "Renamed".into();
+    renamed.group = "Testing".into();
+    renamed.marker = Some(crate::store::ServerMarker::Green);
     let restored = Credential::snapshot(&db, &renamed, "original").unwrap();
     assert!(restored.load(&db).await.unwrap().as_deref() == Some(&*password));
     let mut wrong = p.clone();

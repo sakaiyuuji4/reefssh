@@ -1,6 +1,81 @@
 use super::*;
 
 #[test]
+fn server_groups_and_markers_survive_save_edit_and_removal() {
+    let (mut app, rx) = client();
+    let old = &app.profiles[0];
+    assert!(old.group.is_empty() && old.marker.is_none());
+    assert!(app.server_rows("").next().unwrap().2.is_none());
+    step(&mut app, Msg::New);
+    step(&mut app, Msg::Field(Field::Host, "db.example.org".into()));
+    step(&mut app, Msg::Field(Field::Group, "a\nb".into()));
+    assert!(app.build_profile().is_err());
+    step(&mut app, Msg::Field(Field::Group, "测".repeat(33)));
+    assert!(app.build_profile().is_err());
+    step(&mut app, Msg::Field(Field::Group, "  生产  ".into()));
+    step(&mut app, Msg::Marker(Some(ServerMarker::Red)));
+    step(&mut app, Msg::Submit);
+    let save = rx.try_iter().find(|cmd| cmd["op"] == "profile").unwrap();
+    assert_eq!(save["profile"]["group"], "生产");
+    assert_eq!(save["profile"]["marker"], "red");
+    app.receive(json!({"type":"profiles","profiles":[save["profile"]]}));
+    let id = app.profiles[0].id();
+    step(&mut app, Msg::Edit(0));
+    assert_eq!(app.login.group, "生产");
+    assert_eq!(app.login.marker, Some(ServerMarker::Red));
+    step(&mut app, Msg::Field(Field::Group, " ".into()));
+    step(&mut app, Msg::Marker(None));
+    step(&mut app, Msg::Submit);
+    let edit = rx
+        .try_iter()
+        .find(|cmd| cmd["op"] == "editProfile")
+        .unwrap();
+    assert_eq!(edit["previous"], save["profile"]);
+    let cleared: Profile = serde_json::from_value(edit["profile"].clone()).unwrap();
+    assert!(cleared.group.is_empty() && cleared.marker.is_none());
+    assert_eq!(cleared.id(), id);
+}
+
+#[test]
+fn server_groups_sort_and_filter_without_changing_quick_connect_target() {
+    for language in [Language::English, Language::Chinese] {
+        let (mut app, _rx) = client_in(language);
+        app.receive(json!({"type":"profiles","profiles":[
+            {"host":"plain","user":"ops","port":22},
+            {"host":"z","user":"ops","port":22,"group":"Testing"},
+            {"host":"db","user":"ops","port":22,"group":"Production","marker":"red"},
+            {"host":"api","user":"svc","port":22,"group":"Production","marker":"amber"}
+        ]}));
+        assert_eq!(
+            app.server_rows("")
+                .map(|(_, p, h)| (p.host.as_str(), h))
+                .collect::<Vec<_>>(),
+            [
+                ("db", Some("Production")),
+                ("api", None),
+                ("z", Some("Testing")),
+                ("plain", Some(tr("未分组", "Ungrouped")))
+            ]
+        );
+        assert_eq!(app.server_rows(" PROD ").count(), 2);
+        let (i, _, header) = app.server_rows("svc").next().unwrap();
+        assert_eq!(header, Some("Production"));
+        app.size = Size::new(900., 598.);
+        let mut renderer = iced::Renderer::new(ui_font(), iced::Pixels(14.));
+        let mut cache = Cache::new();
+        draw(&mut app, &mut renderer, &mut cache, "group-home");
+        step(&mut app, Msg::Panel(Panel::Servers));
+        draw(&mut app, &mut renderer, &mut cache, "group-menu");
+        step(&mut app, Msg::Edit(i));
+        draw(&mut app, &mut renderer, &mut cache, "group-edit");
+        assert_eq!(app.login.host, "api");
+        step(&mut app, Msg::Cancel);
+        step(&mut app, Msg::Quick(i));
+        assert_eq!(app.sessions[&app.active].profile.host, "api");
+    }
+}
+
+#[test]
 fn queued_dialog_events_cannot_answer_the_next_authentication_prompt() {
     let (mut app, rx) = client();
     let first = connect(&mut app);

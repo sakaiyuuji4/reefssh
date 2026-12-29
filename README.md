@@ -51,6 +51,8 @@ From v0.5.3 onward, select **Check for updates** in Settings. ReefSSH checks sta
 
 Right-click a server and choose **Edit** to change how it connects. Existing profiles keep their original password or private key setting.
 
+When creating or editing a connection, enter or choose a group and optionally pick one of five colors. Quick Connect lists servers by group. Search by group name in the server list.
+
 | Method | What to use |
 | --- | --- |
 | Password | Your SSH account password. Only this method offers encrypted password storage. |

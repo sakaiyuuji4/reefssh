@@ -391,6 +391,102 @@ fn label_text(name: &str, n: usize) -> String {
         name.into()
     }
 }
+
+fn marker_color(marker: ServerMarker) -> Color {
+    match marker {
+        ServerMarker::Red => color!(0xd7414c),
+        ServerMarker::Amber => color!(0xd47708),
+        ServerMarker::Green => color!(0x078455),
+        ServerMarker::Cyan => color!(0x008fa9),
+        ServerMarker::Violet => color!(0x8256d1),
+    }
+}
+
+fn group_title(group: &str, gutter: f32) -> El<'_> {
+    container(
+        row![
+            icon("Folder", 14, DIM),
+            text(group)
+                .size(12)
+                .font(bold())
+                .color(DIM)
+                .wrapping(text::Wrapping::None)
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center),
+    )
+    .width(Fill)
+    .clip(true)
+    .padding([5., gutter])
+    .style(|_| bg(BAR))
+    .into()
+}
+
+fn profile_tags<'a>(login: &'a Login, profiles: &'a [Profile]) -> El<'a> {
+    use ServerMarker::*;
+    let mut groups = profiles
+        .iter()
+        .map(|p| p.group.as_str())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    groups.dedup();
+    let mut fields = row![field(
+        tr("分组（可选）", "Group (optional)"),
+        &login.group,
+        Field::Group
+    )]
+    .spacing(8)
+    .align_y(Alignment::End);
+    if !groups.is_empty() {
+        fields = fields.push(
+            iced::widget::pick_list(groups, None::<&str>, |name: &str| {
+                Msg::Field(Field::Group, name.into())
+            })
+            .placeholder(tr("已有分组", "Existing"))
+            .width(105)
+            .padding([9, 7])
+            .text_size(12),
+        );
+    }
+    let mut swatches = row![].spacing(3).align_y(Alignment::Center);
+    for marker in [
+        None,
+        Some(Red),
+        Some(Amber),
+        Some(Green),
+        Some(Cyan),
+        Some(Violet),
+    ] {
+        let selected = login.marker == marker;
+        let swatch: El<'a> = if let Some(tone) = marker.map(marker_color) {
+            container(space())
+                .width(14)
+                .height(14)
+                .style(move |_| bg(tone).border(Border::default().rounded(7)))
+                .into()
+        } else {
+            icon("X", 15, DIM)
+        };
+        swatches = swatches.push(
+            button(container(swatch).center(26))
+                .padding(0)
+                .on_press(Msg::Marker(marker))
+                .style(move |_, status| button::Style {
+                    border: edge(if selected { BLUE } else { Color::TRANSPARENT }, 5.),
+                    ..panel_style(status, if selected { PALE } else { WHITE }, INK)
+                }),
+        );
+    }
+    fields
+        .push(
+            column![
+                text(tr("颜色标记", "Color marker")).size(13).color(DIM),
+                container(swatches).center_y(34)
+            ]
+            .spacing(5),
+        )
+        .into()
+}
 fn panel_style(state: button::Status, base: Color, foreground: Color) -> button::Style {
     let c = match state {
         button::Status::Hovered => PALE,
@@ -952,6 +1048,33 @@ impl App {
         .into()
     }
 
+    pub(super) fn server_rows(
+        &self,
+        query: &str,
+    ) -> impl Iterator<Item = (usize, &Profile, Option<&str>)> {
+        let query = query.trim().to_lowercase();
+        let grouped = self.profiles.first().is_some_and(|p| !p.group.is_empty());
+        let mut previous = None;
+        self.profiles.iter().enumerate().filter_map(move |(i, p)| {
+            let group = if p.group.is_empty() {
+                tr("未分组", "Ungrouped")
+            } else {
+                p.group.as_str()
+            };
+            if !query.is_empty()
+                && ![&p.name, &p.host, &p.user]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&query))
+                && !(grouped && group.to_lowercase().contains(&query))
+            {
+                return None;
+            }
+            let header = (grouped && previous != Some(&p.group)).then_some(group);
+            previous = Some(&p.group);
+            Some((i, p, header))
+        })
+    }
+
     fn home(&self) -> El<'_> {
         if self.profiles.is_empty() {
             let art = column![
@@ -1005,7 +1128,10 @@ impl App {
             title(tr("使用账号", "Username"), 26)
         ];
         let mut list = column![];
-        for (i, p) in self.profiles.iter().enumerate() {
+        for (i, p, header) in self.server_rows("") {
+            if let Some(group) = header {
+                list = list.push(group_title(group, gutter));
+            }
             let ip = if p.port == 22 {
                 p.host.clone()
             } else {
@@ -1023,9 +1149,16 @@ impl App {
                 .clip(true);
             let line = row![
                 container(
-                    row![icon("Server", 17, color!(0x397acc)), name]
-                        .spacing(10)
-                        .align_y(Alignment::Center)
+                    row![
+                        icon(
+                            "Server",
+                            17,
+                            p.marker.map_or(color!(0x397acc), marker_color)
+                        ),
+                        name
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center)
                 )
                 .width(Length::FillPortion(38))
                 .padding([0., gutter]),
@@ -1478,16 +1611,13 @@ impl App {
         };
         let pos = Padding::new(0.).top(49).left(left);
         if panel == Panel::Servers {
-            let q = self.filter.to_lowercase();
             let mut hosts = column![].spacing(2);
-            for (i, p) in self.profiles.iter().enumerate().filter(|(_, p)| {
-                q.is_empty()
-                    || format!("{} {} {}", p.name, p.host, p.user)
-                        .to_lowercase()
-                        .contains(&q)
-            }) {
+            for (i, p, header) in self.server_rows(&self.filter) {
+                if let Some(group) = header {
+                    hosts = hosts.push(group_title(group, 9.));
+                }
                 let line = row![
-                    icon("Server", 16, BLUE),
+                    icon("Server", 16, p.marker.map_or(BLUE, marker_color)),
                     column![
                         text(label_text(label(p), 22)).font(bold()),
                         text(label_text(&p.host, 31)).size(12).color(DIM)
@@ -1524,8 +1654,8 @@ impl App {
                 .align_y(Alignment::Center),
                 text_input(
                     tr(
-                        "搜索名称、地址或账号",
-                        "Search by name, address or username"
+                        "搜索分组、名称、地址或账号",
+                        "Search groups, names, hosts or users"
                     ),
                     &self.filter
                 )
@@ -1817,6 +1947,7 @@ impl App {
                         field(tr("用户名", "Username"), &l.user, Field::User)
                     ]
                     .spacing(12),
+                    profile_tags(l, &self.profiles),
                     row![
                         column![
                             text(tr("主机地址", "Host")).size(13).color(DIM),

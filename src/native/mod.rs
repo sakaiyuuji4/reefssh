@@ -19,7 +19,7 @@ use crate::{
     connection::{Emit, Storage},
     hub::Hub,
     i18n::{Language, english, tr},
-    store::{AuthMethod, Profile},
+    store::{AuthMethod, Profile, ServerMarker},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use fonts::{mono_font, ui_font};
@@ -222,6 +222,8 @@ impl Phase {
 struct Login {
     previous: Option<Profile>,
     name: String,
+    group: String,
+    marker: Option<ServerMarker>,
     host: String,
     port: String,
     user: String,
@@ -292,6 +294,7 @@ impl Prompt {
 #[derive(Clone, Copy)]
 enum Field {
     Name,
+    Group,
     Host,
     Port,
     User,
@@ -345,6 +348,7 @@ enum Msg {
     Field(Field, String),
     Switch(Toggle, bool),
     Auth(AuthMethod),
+    Marker(Option<ServerMarker>),
     SetLanguage(Language),
     Browse(&'static str),
     Cancel,
@@ -890,6 +894,8 @@ impl App {
                 .parse()
                 .map_err(|_| tr("端口应为 1 到 65535", "Port must be between 1 and 65535"))?,
             name: l.name.trim().to_owned(),
+            group: l.group.trim().to_owned(),
+            marker: l.marker,
             auth_method: l.auth_method,
             key_path: if l.auth_method == AuthMethod::PrivateKey {
                 l.key_path.trim().to_owned()
@@ -1251,6 +1257,10 @@ impl App {
         if matches!(kind, "init" | "profiles" | "savedPasswords") {
             if let Ok(profiles) = serde_json::from_value(m["profiles"].clone()) {
                 self.profiles = profiles;
+                // Keep the saved order inside each group. Empty groups come last.
+                self.profiles.sort_by(|a, b| {
+                    (a.group.is_empty(), &a.group).cmp(&(b.group.is_empty(), &b.group))
+                });
             }
             if let Some(data) = m.get("savedPasswords") {
                 self.init["savedPasswords"] = data.clone();
@@ -1760,6 +1770,7 @@ impl App {
                     | Msg::Submit
                     | Msg::Field(..)
                     | Msg::Auth(_)
+                    | Msg::Marker(_)
                     | Msg::SetLanguage(_)
                     | Msg::Browse(..)
                     | Msg::Switch(
@@ -1852,6 +1863,8 @@ impl App {
                 if let Some(p) = self.profiles.get(i).cloned() {
                     self.login = Login {
                         name: p.name.clone(),
+                        group: p.group.clone(),
+                        marker: p.marker,
                         host: p.host.clone(),
                         port: p.port.to_string(),
                         user: p.user.clone(),
@@ -1900,6 +1913,7 @@ impl App {
                 self.error.clear();
                 match f {
                     Field::Name => self.login.name = v,
+                    Field::Group => self.login.group = v,
                     Field::Host => self.login.host = v,
                     Field::Port => self.login.port = v,
                     Field::User => self.login.user = v,
@@ -1915,6 +1929,7 @@ impl App {
                     Field::Retries => self.settings.retries = v,
                 }
             }
+            Msg::Marker(marker) => self.login.marker = marker,
             Msg::Auth(method) => {
                 if matches!(self.prompt, Some(Prompt::Login)) && method != self.login.auth_method {
                     self.login.auth_method = method;
