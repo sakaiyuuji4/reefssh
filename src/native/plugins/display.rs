@@ -2,6 +2,7 @@ use super::*;
 use crate::components::Column;
 use crate::native::{
     icons::icon,
+    mono_font,
     view::{input_style, primary_style, rails, scrollable_text, secondary_style},
 };
 use iced::widget::{
@@ -591,6 +592,7 @@ fn read(content: &str, page: usize, wrap: bool) -> Element<'static, Event> {
         body
     })
     .size(13)
+    .font(mono_font())
     .color(color!(0xe1ecf8));
     let body = container(label).padding(9);
     let content = if wrap {

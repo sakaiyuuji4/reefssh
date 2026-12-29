@@ -3,7 +3,7 @@
 use super::*;
 use crate::native::view::{bold, rail};
 use iced::widget::{Row, column, tooltip};
-use iced::{Border, Color, Font};
+use iced::{Border, Color};
 
 const BLUE: Color = color!(0x116bda);
 const GREEN: Color = color!(0x008465);
@@ -133,7 +133,7 @@ fn text_cell<'a>(
         let id: String = raw.chars().take(12).collect();
         let copy = button(
             row![
-                text(id).font(Font::MONOSPACE).size(12).color(DIM),
+                text(id).font(mono_font()).size(12).color(DIM),
                 icon("Copy", 12, DIM)
             ]
             .align_y(Alignment::Center)

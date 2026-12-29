@@ -1,9 +1,12 @@
 use crate::i18n::{english, tr};
-use crate::native::{icons::icon, view::input_style};
+use crate::native::{
+    icons::icon,
+    view::{bold, input_style},
+};
 use iced::widget::{
     button, column, container, progress_bar, row, scrollable, space, text, text_input,
 };
-use iced::{Alignment, Border, Color, Element, Fill, Font, Shadow, Vector, color, font};
+use iced::{Alignment, Border, Color, Element, Fill, Shadow, Vector, color};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -508,10 +511,6 @@ impl Transfers {
                     .size(13)
                     .color(INK)
                     .wrapping(text::Wrapping::None)
-                    .font(Font {
-                        weight: font::Weight::Medium,
-                        ..super::ui_font()
-                    })
             )
             .width(Fill)
             .clip(true),
@@ -695,10 +694,7 @@ impl Transfers {
             text(tr("传输", "Transfers"))
                 .size(14)
                 .color(INK)
-                .font(Font {
-                    weight: font::Weight::Semibold,
-                    ..super::ui_font()
-                }),
+                .font(bold()),
             container(space())
                 .width(1)
                 .height(15)

@@ -1,5 +1,6 @@
 mod commands;
 mod files;
+mod fonts;
 mod icons;
 mod monitor;
 mod plugin_terminal;
@@ -19,8 +20,9 @@ use crate::{
     store::{AuthMethod, Profile},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use fonts::{mono_font, ui_font};
 use iced::{
-    Font, Size, Subscription, Task, Theme, event, keyboard, mouse,
+    Size, Subscription, Task, Theme, event, keyboard, mouse,
     widget::{self, operation},
     window,
 };
@@ -136,14 +138,6 @@ pub fn run(store: Storage, runtime: Handle) -> anyhow::Result<()> {
     .subscription(App::subscription)
     .run()
     .map_err(|e| anyhow::anyhow!("{e}"))
-}
-
-fn ui_font() -> Font {
-    if cfg!(target_os = "macos") {
-        Font::with_name("PingFang SC")
-    } else {
-        Font::with_name("Microsoft YaHei UI")
-    }
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]

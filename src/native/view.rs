@@ -1,10 +1,11 @@
+pub(super) use super::fonts::bold;
 use super::icons::icon;
 use super::*;
 use iced::widget::{
     button, canvas, checkbox, column, container, mouse_area, opaque, pin, row, scrollable, space,
     stack, text, text_input, tooltip,
 };
-use iced::{Alignment, Border, Color, Element, Fill, Length, Padding, Shadow, Vector, color, font};
+use iced::{Alignment, Border, Color, Element, Fill, Length, Padding, Shadow, Vector, color};
 use iced::{Degrees, gradient};
 
 const INK: Color = color!(0x20334a);
@@ -118,12 +119,6 @@ pub(super) fn theme() -> Theme {
             danger: ERROR,
         },
     )
-}
-pub(super) fn bold() -> Font {
-    Font {
-        weight: font::Weight::Semibold,
-        ..ui_font()
-    }
 }
 fn bg(c: Color) -> container::Style {
     container::Style::default().background(c)
@@ -995,7 +990,7 @@ impl App {
                 space().width(1),
                 container(
                     text(ip)
-                        .font(Font::MONOSPACE)
+                        .font(mono_font())
                         .size(13)
                         .wrapping(text::Wrapping::None)
                 )
@@ -2027,7 +2022,7 @@ impl App {
                         "Verify the server fingerprint before trusting this key."
                     ))
                     .color(if changed { ERROR } else { DIM }),
-                    text(val(key, "fingerprint")).font(Font::MONOSPACE)
+                    text(val(key, "fingerprint")).font(mono_font())
                 ]
                 .spacing(11);
                 if changed {
@@ -2119,7 +2114,7 @@ impl App {
                                 })
                                 .collect::<String>()
                         )
-                        .font(Font::MONOSPACE)
+                        .font(mono_font())
                     )
                     .height(160),
                     text(crate::trf!(

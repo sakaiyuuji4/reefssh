@@ -1,9 +1,12 @@
 //! Card layout and inline editing for brace-delimited configuration readers.
 use super::grid::{elide, hint};
 use super::*;
-use crate::native::view::{bold, rail};
+use crate::native::{
+    ui_font,
+    view::{bold, rail},
+};
 use iced::widget::{Row, column, keyed_column, text_editor};
-use iced::{Border, Color, Font, Padding, Shadow, Vector};
+use iced::{Border, Color, Padding, Shadow, Vector};
 
 const INK: Color = color!(0x1b3755);
 const DIM: Color = color!(0x60768f);
@@ -181,7 +184,7 @@ impl Board {
         panel
             .push(
                 text_editor(&ed.content)
-                    .font(Font::MONOSPACE)
+                    .font(mono_font())
                     .size(14)
                     .padding(9)
                     .height(Fill)
@@ -315,7 +318,7 @@ impl Board {
             let side = if main { "FileCog" } else { "FileText" };
             let name = text(elide(file, w - 61.))
                 .size(13)
-                .font(if active { bold() } else { Font::DEFAULT })
+                .font(if active { bold() } else { ui_font() })
                 .color(tint)
                 .wrapping(text::Wrapping::None);
             let mut line = row![
@@ -656,7 +659,7 @@ impl Board {
                     .wrapping(text::Wrapping::Glyph),
                 text(value)
                     .size(13)
-                    .font(Font::MONOSPACE)
+                    .font(mono_font())
                     .color(INK)
                     .width(Fill)
                     .wrapping(text::Wrapping::Glyph)

@@ -3,6 +3,7 @@ use super::{
     ansi,
 };
 use crate::i18n::tr;
+use crate::native::{fonts::bold, mono_font, ui_font};
 use alacritty_terminal::term::{cell::Flags, color::Colors};
 use iced::{
     Color, Event, Font, Length, Pixels, Point, Rectangle, Renderer, Size, Theme,
@@ -28,13 +29,6 @@ const MENU_ITEMS: [(&str, &str); 4] = [
     ("全选", "Select all"),
     ("清屏", "Clear screen"),
 ];
-const BASE_FONT: Font = if cfg!(target_os = "windows") {
-    Font::with_name("Consolas")
-} else if cfg!(target_os = "macos") {
-    Font::with_name("Menlo")
-} else {
-    Font::MONOSPACE
-};
 
 #[derive(Default)]
 struct State {
@@ -389,7 +383,7 @@ impl Widget<Msg, Theme, Renderer> for Screen<'_> {
                 "0000000000000000",
                 Size::new(w * 32.0, h),
                 state.font,
-                BASE_FONT,
+                mono_font(),
             );
             let width = <Renderer as text::Renderer>::Paragraph::with_text(run).min_width() / 16.0;
             state.width = if width.is_finite() && width >= w * 0.8 && width <= w * 1.25 {
@@ -527,7 +521,7 @@ impl Widget<Msg, Theme, Renderer> for Screen<'_> {
                         if cursor.is_over(row) {
                             quad(r, row, rgb(0xe0eeff));
                         }
-                        let run = paragraph(tr(zh, en).to_owned(), row.size(), 14, Font::DEFAULT);
+                        let run = paragraph(tr(zh, en).to_owned(), row.size(), 14, ui_font());
                         r.fill_text(
                             run,
                             Point::new(row.x + 15.0, row.y),
@@ -784,13 +778,24 @@ impl Screen<'_> {
                 if let Some(extra) = cell.zerowidth() {
                     glyphs.extend(extra);
                 }
-                let mut face = BASE_FONT;
-                if flags.contains(Flags::BOLD) {
-                    face.weight = font::Weight::Bold;
-                }
-                if flags.contains(Flags::ITALIC) {
-                    face.style = font::Style::Italic;
-                }
+                // Wide cells have their own two-column bounds. Use real CJK
+                // weights here; asking for a Latin italic can lose Han glyphs.
+                let face = if flags.contains(Flags::WIDE_CHAR) {
+                    if flags.contains(Flags::BOLD) {
+                        bold()
+                    } else {
+                        ui_font()
+                    }
+                } else {
+                    let mut face = mono_font();
+                    if flags.contains(Flags::BOLD) {
+                        face.weight = font::Weight::Bold;
+                    }
+                    if flags.contains(Flags::ITALIC) {
+                        face.style = font::Style::Italic;
+                    }
+                    face
+                };
                 let text = paragraph(
                     glyphs,
                     Size::new(width + 1.0, grid.h),

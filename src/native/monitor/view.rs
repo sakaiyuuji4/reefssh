@@ -1,15 +1,18 @@
 use super::model::{FIELDS, Field, NETWORK, STATES, Sort, bytes};
 use super::{Monitor, Msg, ProcessMenu};
 use crate::i18n::{english, tr};
-use crate::native::{Phase, icons::icon, view::input_style};
+use crate::native::{
+    Phase,
+    icons::icon,
+    view::{bold, input_style},
+};
 use crate::trf;
 use iced::widget::{
     Column, Row, button, canvas, checkbox, column, container, mouse_area, opaque, pick_list, pin,
     progress_bar, responsive, row, scrollable, space, stack, text, text_input, tooltip,
 };
 use iced::{
-    Alignment, Border, Color, Element, Fill, Font, Point, Rectangle, Renderer, Theme, color, font,
-    mouse,
+    Alignment, Border, Color, Element, Fill, Point, Rectangle, Renderer, Theme, color, mouse,
 };
 
 type View<'a> = Element<'a, Msg>;
@@ -111,18 +114,11 @@ fn glyph_button<'a>(name: &'static str, msg: Msg) -> button::Button<'a, Msg> {
 fn heading<'a>(glyph: &'static str, label: &'static str) -> View<'a> {
     row![
         icon(glyph, 16, GLYPH),
-        text(label).font(face()).size(14).color(INK)
+        text(label).font(bold()).size(14).color(INK)
     ]
     .spacing(7)
     .align_y(Alignment::Center)
     .into()
-}
-
-fn face() -> Font {
-    Font {
-        weight: font::Weight::Semibold,
-        ..super::super::ui_font()
-    }
 }
 
 fn strip(c: Color) -> container::Style {
@@ -174,7 +170,7 @@ fn status_line<'a>(label: &'static str, value: String) -> View<'a> {
 }
 
 fn title(label: &'static str) -> text::Text<'static> {
-    text(label).size(15).font(face()).color(INK)
+    text(label).size(15).font(bold()).color(INK)
 }
 
 fn bar(value: f64, tone: Color, height: u16) -> View<'static> {
@@ -231,7 +227,7 @@ fn meter(
         text(tag)
             .width(49)
             .size(12.5)
-            .font(face())
+            .font(bold())
             .color(if loaded { INK } else { DIM })
             .align_x(Alignment::End)
     ]
@@ -497,7 +493,7 @@ impl Monitor {
                         host.to_owned()
                     })
                     .size(14)
-                    .font(face())
+                    .font(bold())
                     .wrapping(text::Wrapping::None)
                     .color(if host.is_empty() { DIM } else { INK })
                 )
@@ -1156,7 +1152,7 @@ impl Monitor {
         let mut facts = Row::new().spacing(12).align_y(Alignment::Center);
         let p = self.current();
         if let Some(p) = p {
-            facts = facts.push(text(&p.command).color(INK).font(face()).size(14))
+            facts = facts.push(text(&p.command).color(INK).font(bold()).size(14))
                 .push(text(trf!("PID {}    父 PID {}    线程 {}    CPU {:.1}%    常驻内存 {}    虚拟内存 {}    已运行 {}",
                     "PID {}    Parent PID {}    Threads {}    CPU {:.1}%    Resident RAM {}    Virtual memory {}    Elapsed {}",
                     p.pid,p.cell("ppid"),p.cell("threads"),p.cpu,p.cell("rss"),p.cell("vms"),p.cell("elapsed"))).color(INK).size(13));

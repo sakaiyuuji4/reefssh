@@ -1,10 +1,11 @@
 use super::*;
 use crate::native::{
     icons::icon,
+    mono_font,
     view::{input_style, scrollable_text},
 };
 use iced::{
-    Alignment, Color, Fill, Font, Pixels,
+    Alignment, Color, Fill, Pixels,
     widget::{
         button, checkbox, column, container, mouse_area, pick_list, row, scrollable, space, text,
         text_editor, text_input,
@@ -656,7 +657,7 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
         lines = lines.push(
             text(displayed_line(line))
                 .size(14)
-                .font(Font::MONOSPACE)
+                .font(mono_font())
                 .height(LINE)
                 .line_height(Pixels(LINE))
                 .wrapping(text::Wrapping::None),
@@ -901,7 +902,7 @@ impl Files {
                 let editor = text_editor(&ed.content)
                     .id("sftp-editor")
                     .size(14)
-                    .font(Font::MONOSPACE)
+                    .font(mono_font())
                     .on_action(Msg::Edit)
                     .line_height(Pixels(EDITOR_LINE))
                     .padding(EDITOR_PADDING)

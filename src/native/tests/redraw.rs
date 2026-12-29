@@ -12,6 +12,65 @@ fn changed_pixels(a: &[u8], b: &[u8]) -> usize {
         .count()
 }
 
+#[test]
+fn editor_and_log_share_han_and_punctuation_faces() {
+    use iced::advanced::text::{self, Editor as _, Paragraph as _};
+    use iced::font::Family;
+    use iced_tiny_skia::graphics::text::{Editor, Paragraph, font_system};
+
+    // Minimal CI images may have no CJK fonts installed.
+    let Family::Name(han) = ui_font().family else {
+        return;
+    };
+    let Family::Name(latin) = mono_font().family else {
+        return;
+    };
+    let content = "正在识别当前 QQ。时间，请稍候（还没有就绪）\n。";
+    let bounds = Size::new(800., 80.);
+    let log = Paragraph::with_text(text::Text {
+        content,
+        bounds,
+        size: iced::Pixels(14.),
+        line_height: iced::Pixels(21.).into(),
+        font: mono_font(),
+        align_x: text::Alignment::Left,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: text::Shaping::Auto,
+        wrapping: text::Wrapping::None,
+    });
+    let mut editor = Editor::with_text(content);
+    editor.update(
+        bounds,
+        mono_font(),
+        iced::Pixels(14.),
+        iced::Pixels(18.).into(),
+        text::Wrapping::None,
+        &mut text::highlighter::PlainText,
+    );
+    for buffer in [log.buffer(), editor.buffer()] {
+        let mut seen = String::new();
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                let part = &run.text[glyph.start..glyph.end];
+                let expected = if part.is_ascii() { latin } else { han };
+                let matches = font_system()
+                    .write()
+                    .unwrap()
+                    .raw()
+                    .db()
+                    .face(glyph.font_id)
+                    .is_some_and(|face| face.families.iter().any(|(name, _)| name == expected));
+                assert!(
+                    matches && glyph.glyph_id != 0,
+                    "{part:?} should use {expected}"
+                );
+                seen.push_str(part);
+            }
+        }
+        assert_eq!(seen, content.replace('\n', ""));
+    }
+}
+
 fn assert_text_clipped(r: &mut iced::Renderer, clip: Rectangle) {
     for scale in [1., 1.25, 1.5, 1.75, 2.] {
         let size = Size::new((216. * scale) as u32, (408. * scale) as u32);
@@ -55,7 +114,7 @@ fn scrolled_editor_clips_partial_lines() {
         }
         editor.update(
             clip.size(),
-            iced::Font::MONOSPACE,
+            mono_font(),
             iced::Pixels(14.),
             text::LineHeight::default(),
             text::Wrapping::None,
@@ -82,7 +141,7 @@ fn read_only_text_clips_glyphs_at_the_viewport_edge() {
         bounds: clip.size(),
         size: iced::Pixels(24.),
         line_height: iced::Pixels(12.).into(),
-        font: iced::Font::MONOSPACE,
+        font: mono_font(),
         align_x: text::Alignment::Left,
         align_y: iced::alignment::Vertical::Top,
         shaping: text::Shaping::Advanced,

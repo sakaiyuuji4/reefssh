@@ -2,10 +2,11 @@ use super::model::EntryKind;
 use super::*;
 use crate::native::{
     icons::icon,
+    mono_font,
     view::{input_style, rail, rails},
 };
 use iced::{
-    Alignment, Border, Color, Fill, Font, Rectangle, Renderer, Size, Theme, color, mouse,
+    Alignment, Border, Color, Fill, Rectangle, Renderer, Size, Theme, color, mouse,
     widget::{
         button, canvas, column, container, hover, mouse_area, opaque, pin, responsive, row,
         scrollable, space, stack, text, text_input, tooltip,
@@ -148,7 +149,7 @@ fn glyph(kind: EntryKind) -> Element<'static, Msg> {
 fn clip(value: String, w: f32, mono: bool) -> Element<'static, Msg> {
     let mut label = text(value).wrapping(text::Wrapping::None).size(13);
     if mono {
-        label = label.font(Font::MONOSPACE);
+        label = label.font(mono_font());
     }
     container(label)
         .width(w)

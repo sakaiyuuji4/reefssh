@@ -1,12 +1,14 @@
 use crate::i18n::{english, tr};
-use crate::native::{icons::icon, view::input_style};
+use crate::native::{
+    icons::icon,
+    mono_font,
+    view::{bold, input_style},
+};
 use crate::store::{CommandGroup, recordable};
 use iced::widget::{
     button, column, container, row, scrollable, space, stack, text, text_editor, text_input,
 };
-use iced::{
-    Alignment, Border, Color, Element, Fill, Font, Length, Padding, Shadow, Vector, color, font,
-};
+use iced::{Alignment, Border, Color, Element, Fill, Length, Padding, Shadow, Vector, color};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -618,7 +620,7 @@ impl Commands {
         column![
             head,
             text_editor(&draft.script)
-                .font(Font::MONOSPACE)
+                .font(mono_font())
                 .style(|_, s| text_editor::Style {
                     background: color!(0xf9fbfd).into(),
                     value: INK,
@@ -734,10 +736,7 @@ impl Commands {
                     text(&g.name)
                         .size(14)
                         .wrapping(text::Wrapping::None)
-                        .font(Font {
-                            weight: font::Weight::Semibold,
-                            ..super::ui_font()
-                        }),
+                        .font(bold()),
                     row![
                         icon("Folder", 13, DIM),
                         text(line(dir, 48))
@@ -754,7 +753,7 @@ impl Commands {
                     container(summary).width(Length::FillPortion(2)).clip(true),
                     container(
                         text(line(g.commands.trim(), 140))
-                            .font(Font::MONOSPACE)
+                            .font(mono_font())
                             .size(13)
                             .wrapping(text::Wrapping::None)
                             .color(color!(0x52687f))
@@ -793,7 +792,7 @@ impl Commands {
                     icon("Terminal", 16, BLUE),
                     text(line(cmd, 175))
                         .size(13)
-                        .font(Font::MONOSPACE)
+                        .font(mono_font())
                         .wrapping(text::Wrapping::None)
                 ]
                 .align_y(Alignment::Center)
@@ -850,10 +849,7 @@ impl Commands {
             text(tr("历史命令", "History"))
                 .size(14)
                 .color(INK)
-                .font(Font {
-                    weight: font::Weight::Semibold,
-                    ..super::ui_font()
-                }),
+                .font(bold()),
             space::horizontal(),
             action("Trash2", tr("清空", "Clear"), Msg::Clear(true))
                 .on_press_maybe((!self.history.is_empty()).then_some(Msg::Clear(true))),
@@ -878,7 +874,7 @@ impl Commands {
                 let body = row![
                     icon("Terminal", 14, if active { BLUE } else { DIM }),
                     text(line(&self.history[i], 86))
-                        .font(Font::MONOSPACE)
+                        .font(mono_font())
                         .wrapping(text::Wrapping::None)
                         .size(13)
                 ]

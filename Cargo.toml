@@ -35,6 +35,7 @@ alacritty_terminal = "0.26"
 kurbo = "0.10.4"
 rfd = "0.15"
 arboard = { version = "3", default-features = false }
+unicode-script = "0.5"
 zeroize = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
