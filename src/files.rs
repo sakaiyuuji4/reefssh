@@ -14,7 +14,7 @@ use std::{
 };
 use tokio::{
     fs,
-    io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt, SeekFrom},
+    io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncWriteExt},
     sync::mpsc,
     time::{Duration, timeout},
 };
@@ -610,6 +610,33 @@ async fn file_request<T>(
     timeout(SAVE_IDLE, request)
         .await
         .unwrap_or(Err(SftpError::Timeout))
+}
+
+// Multiple reads in flight on one handle, yielded in file order. A server
+// may return fewer bytes than requested even before EOF.
+fn read_blocks<'a>(
+    file: &'a RemoteFile,
+    range: std::ops::Range<u64>,
+    block: usize,
+    window: usize,
+    early_eof: &'static str,
+) -> impl iced::futures::Stream<Item = Result<Vec<u8>>> + 'a {
+    use iced::futures::{StreamExt, stream};
+    let end = range.end;
+    stream::iter(range.step_by(block))
+        .map(move |start| async move {
+            let len = (end - start).min(block as u64) as usize;
+            let mut bytes = file_request(file.read_at(start, len)).await?;
+            while bytes.len() < len {
+                ensure!(!bytes.is_empty(), early_eof);
+                let at = start + bytes.len() as u64;
+                let more = file_request(file.read_at(at, len - bytes.len())).await?;
+                ensure!(!more.is_empty(), early_eof);
+                bytes.extend_from_slice(&more);
+            }
+            Ok(bytes)
+        })
+        .buffered(window)
 }
 
 fn file_error(action: FileAction, error: SftpError) -> anyhow::Error {
@@ -1554,6 +1581,36 @@ pub(crate) async fn prepare(cmd: &Value) -> Result<Option<Queue>> {
     Ok(Some(queue))
 }
 
+// A live append is a byte window, independent of the number of newlines.
+// Include the rotation check in the same read as the first new bytes.
+const LIVE_WINDOW: usize = 256 * 1024;
+
+trait PreviewSource: AsyncRead + AsyncSeek + Unpin {
+    async fn live_bytes(&self, range: std::ops::Range<u64>) -> Result<Vec<u8>>;
+}
+
+impl PreviewSource for RemoteFile {
+    async fn live_bytes(&self, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
+        use iced::futures::StreamExt;
+        let mut data = Vec::with_capacity((range.end - range.start) as usize);
+        let chunks = read_blocks(
+            self,
+            range,
+            32 * 1024,
+            4,
+            tr(
+                "读取时日志已变短，请刷新",
+                "Log shortened during read. Refresh to retry.",
+            ),
+        );
+        tokio::pin!(chunks);
+        while let Some(chunk) = chunks.next().await {
+            data.extend_from_slice(&chunk?);
+        }
+        Ok(data)
+    }
+}
+
 // A preview is a cursor, not an open SFTP handle. Static pages keep the
 // original byte boundary. Live pages remember at most the last 64 bytes to
 // distinguish an append from a rotation when the metadata changes.
@@ -1612,7 +1669,7 @@ impl Preview {
 
     async fn read(
         &mut self,
-        file: &mut (impl AsyncRead + AsyncSeek + Unpin),
+        file: &mut impl PreviewSource,
         attrs: &FileAttributes,
         start: bool,
     ) -> Result<(String, bool)> {
@@ -1651,33 +1708,35 @@ impl Preview {
         }
 
         let mut reset = !start && size < self.end;
-        if !start && !reset && !self.unchanged(attrs) && !self.anchor.is_empty() {
-            let mut previous = [0u8; 64];
-            let len = self.anchor.len();
-            file.seek(SeekFrom::Start(self.next - len as u64)).await?;
-            file.read_exact(&mut previous[..len]).await.context(tr(
-                "无法核对日志尾部",
-                "Could not verify the end of the log.",
-            ))?;
-            reset = previous[..len] != self.anchor[..];
+        let mut text = String::new();
+        if !start && !reset {
+            let overlap = if self.unchanged(attrs) {
+                0
+            } else {
+                self.anchor.len()
+            };
+            let from = self.next - overlap as u64;
+            let end = from.saturating_add(LIVE_WINDOW as u64).min(size);
+            let data = file.live_bytes(from..end).await?;
+            reset = overlap > 0 && data[..overlap] != self.anchor[..];
+            if !reset {
+                text = crate::preview::live_text(&data[overlap..])?.to_owned();
+                // Re-read at most three incomplete UTF-8 bytes next time.
+                self.next += text.len() as u64;
+                self.more = end < size;
+            }
         }
-        let reverse = start || reset;
-        let (offset, count) = if reverse {
+        if start || reset {
+            let (page, consumed) = crate::preview::live_page(file, size, size, true, 20).await?;
             self.anchor.clear();
-            (size, 20)
-        } else {
-            (self.next, 1024)
-        };
-        let (page, consumed_end) =
-            crate::preview::live_page(file, offset, size, reverse, count).await?;
+            self.next = consumed;
+            self.more = false;
+            text = page.text;
+        }
         self.end = size;
         self.stamp = (attrs.mtime, attrs.uid, attrs.gid);
-        // Keep a split trailing UTF-8 code point for the next append. Older
-        // lines preceding the initial tail are not pending live updates.
-        self.next = consumed_end;
-        self.more = !reverse && page.more;
-        self.remember(&page.text);
-        Ok((page.text, reset))
+        self.remember(&text);
+        Ok((text, reset))
     }
 }
 
@@ -1993,6 +2052,12 @@ mod tests {
         assert!(crate::stream::retryable(&timeout));
     }
 
+    impl PreviewSource for std::io::Cursor<&[u8]> {
+        async fn live_bytes(&self, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
+            Ok(self.get_ref()[range.start as usize..range.end as usize].to_vec())
+        }
+    }
+
     async fn read_preview(
         view: &mut Preview,
         bytes: &[u8],
@@ -2049,13 +2114,15 @@ mod tests {
             "日志\n".repeat(20)
         );
         assert!(!view.more);
-        let appended = format!("{old}{}end", "abc\n".repeat(1025));
+        let dense = "abc\n".repeat((LIVE_WINDOW - 64) / 4 - 1);
+        // Split inside the emoji after enough short lines to fill the window.
+        let appended = format!("{old}{dense}xy🐚中文\nend");
         let first = read_preview(&mut view, appended.as_bytes(), false, 2).await;
-        assert_eq!(first, ("abc\n".repeat(1024), false));
+        assert_eq!(first, (format!("{dense}xy"), false));
         assert!(view.more);
         assert_eq!(
             read_preview(&mut view, appended.as_bytes(), false, 2).await,
-            ("abc\nend".into(), false)
+            ("🐚中文\nend".into(), false)
         );
         assert!(!view.more);
         assert_eq!(view.next as usize, appended.len());

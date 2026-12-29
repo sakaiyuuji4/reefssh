@@ -12,21 +12,7 @@ pub(super) fn blocks(
     range: Range<u64>,
     block: usize,
 ) -> impl Stream<Item = Result<Vec<u8>>> + '_ {
-    let end = range.end;
-    stream::iter(range.step_by(block))
-        .map(move |start| async move {
-            let len = (end - start).min(block as u64) as usize;
-            let mut bytes = file_request(file.read_at(start, len)).await?;
-            while bytes.len() < len {
-                ensure!(!bytes.is_empty(), conflict());
-                let at = start + bytes.len() as u64;
-                let more = file_request(file.read_at(at, len - bytes.len())).await?;
-                ensure!(!more.is_empty(), conflict());
-                bytes.extend_from_slice(&more);
-            }
-            Ok(bytes)
-        })
-        .buffered(WINDOW)
+    crate::files::read_blocks(file, range, block, WINDOW, conflict())
 }
 
 impl Save<'_> {

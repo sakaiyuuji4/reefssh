@@ -314,6 +314,13 @@ impl Files {
         matches!(&self.dialog,Some(Dialog::Preview(p)) if p.stream.is_none() && p.mode=="live"&&!p.failed&&!p.paused&&p.sync.is_none())
     }
 
+    pub fn live_interval(&self) -> Option<Duration> {
+        match &self.dialog {
+            Some(Dialog::Preview(p)) if self.following() => Some(p.interval),
+            _ => None,
+        }
+    }
+
     pub fn dismiss(&mut self) {
         self.context = None;
         self.blank_context = false;
@@ -351,21 +358,7 @@ impl Files {
             && p.mode == "live"
             && p.stream.is_none()
         {
-            return p.poll();
-        }
-        vec![]
-    }
-
-    pub fn catch_up(&mut self, reply: &Value) -> Vec<Value> {
-        if let Some(Dialog::Preview(p)) = &mut self.dialog
-            && p.stream.is_none()
-            && reply["token"] == p.token
-            && reply["path"] == p.path
-            && reply["mode"] == "live"
-            && reply["more"] == true
-            && !field(reply, "text").is_empty()
-        {
-            return p.catch_up();
+            return p.request(false);
         }
         vec![]
     }

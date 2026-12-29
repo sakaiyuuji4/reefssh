@@ -548,7 +548,7 @@ impl Files {
                 {
                     if p.mode == "live" {
                         p.paused = !p.paused;
-                        return p.poll();
+                        return p.request(false);
                     }
                     return p.request(false);
                 }

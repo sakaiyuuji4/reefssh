@@ -101,9 +101,10 @@ put(previewPath, logLines(1, logCount)).mode = 0o100444;
 put('/tmp/denied.txt', 'not readable\n').mode = 0o100000;
 function updateLog(action) {
   const file = files.get(previewPath);
-  if (action === 'append') {
-    file.data = Buffer.concat([file.data, logLines(logCount + 1, 2)]);
-    logCount += 2;
+  if (action === 'append' || action === 'append-burst') {
+    const count = action === 'append' ? 2 : 20000;
+    file.data = Buffer.concat([file.data, logLines(logCount + 1, count)]);
+    logCount += count;
   } else if (action === 'truncate-preview') {
     logCount = 25;
     file.data = logLines(1, logCount);
@@ -848,6 +849,6 @@ control.on('line', (line) => {
     const { mode, uid, gid } = attrs(file);
     console.log(JSON.stringify({ text: file.data.toString(), mode, uid, gid, names, writes: editWrites }));
   }
-  if (['append', 'truncate-preview', 'rotate-preview'].includes(line)) updateLog(line);
+  if (['append', 'append-burst', 'truncate-preview', 'rotate-preview'].includes(line)) updateLog(line);
 });
 control.on('close', () => process.exit(0));

@@ -478,24 +478,22 @@ impl App {
                 _ => None,
             }));
         }
-        if self.toast.is_some()
-            || self.checking.is_some()
-            || self.current().is_some_and(|s| {
-                s.phase == Phase::Ready
-                    && self.bottom_visible()
-                    && !s.monitor.overlay_open()
-                    && (s.files.following()
-                        || (!s.files.overlay_open() && s.pane.starts_with("extra-")))
-            })
+        let foreground = self.current().filter(|s| {
+            s.phase == Phase::Ready && self.bottom_visible() && !s.monitor.overlay_open()
+        });
+        let interval = if self.checking.is_some() {
+            Some(Duration::from_millis(200))
+        } else if let Some(interval) = foreground.and_then(|s| s.files.live_interval()) {
+            Some(interval)
+        } else if self.toast.is_some()
+            || foreground.is_some_and(|s| !s.files.overlay_open() && s.pane.starts_with("extra-"))
         {
-            subs.push(
-                iced::time::every(Duration::from_millis(if self.checking.is_some() {
-                    200
-                } else {
-                    1000
-                }))
-                .map(|_| Msg::Tick),
-            );
+            Some(Duration::from_secs(1))
+        } else {
+            None
+        };
+        if let Some(interval) = interval {
+            subs.push(iced::time::every(interval).map(|_| Msg::Tick));
         }
         Subscription::batch(subs)
     }
@@ -1355,7 +1353,6 @@ impl App {
                 }
             }
             _ => {
-                let catch_up = kind == "preview" && self.active == id && self.bottom_visible();
                 let low = self.low();
                 let s = self.sessions.get_mut(&id).unwrap();
                 match kind {
@@ -1433,9 +1430,6 @@ impl App {
                     }
                     _ => {
                         out.extend(s.files.receive(&m));
-                        if catch_up && s.phase == Phase::Ready && !s.monitor.overlay_open() {
-                            out.extend(s.files.catch_up(&m));
-                        }
                         if matches!(kind, "files" | "fileBatch") {
                             s.commands.set_path(s.files.path());
                         }

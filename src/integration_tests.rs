@@ -1151,6 +1151,43 @@ async fn sftp_preview_rejects_unread_stale_and_concurrently_edited_lines() {
 
 #[tokio::test]
 #[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn sftp_preview_live_dense_log_batches() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    h.preview("live", 8, true).await;
+    let before = h.fixture("preview-reads").await["bytes"].as_u64().unwrap();
+    let mut pages = 0;
+    let mut elapsed = Duration::ZERO;
+    let mut lines = 12345;
+    for _ in 0..5 {
+        let end = lines + 20_000;
+        assert_eq!(h.fixture("append-burst").await["lines"], end);
+        let start = std::time::Instant::now();
+        let mut text = String::new();
+        loop {
+            let page = h.preview("live", 8, false).await;
+            assert_eq!(page["reset"], false);
+            let chunk = page["text"].as_str().unwrap();
+            assert!(!chunk.is_empty());
+            text.push_str(chunk);
+            pages += 1;
+            if page["more"] == false {
+                break;
+            }
+        }
+        elapsed += start.elapsed();
+        assert_eq!(text, log_lines(lines + 1, end));
+        lines = end;
+    }
+    let bytes = h.fixture("preview-reads").await["bytes"].as_u64().unwrap() - before;
+    eprintln!("100000 live rows: {pages} replies, {bytes} SFTP bytes, {elapsed:?} reading");
+    assert_eq!(pages, 5);
+    assert_eq!(bytes, log_lines(12346, lines).len() as u64 + 5 * 64);
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
 async fn sftp_preview_live_handles_append_truncation_and_same_size_rotation() {
     let mut h = Harness::new().await;
     h.connect(PASSWORD, false);

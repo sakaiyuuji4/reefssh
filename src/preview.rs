@@ -102,6 +102,12 @@ pub(crate) async fn live_page<R: AsyncRead + AsyncSeek + Unpin>(
     read(reader, offset, end, reverse, count, true).await
 }
 
+/// An append can end anywhere, including inside a UTF-8 character or line.
+pub(crate) fn live_text(bytes: &[u8]) -> Result<&str> {
+    check_bytes(bytes)?;
+    decode(complete_prefix(bytes), true)
+}
+
 fn complete_prefix(bytes: &[u8]) -> &[u8] {
     // An unfinished UTF-8 scalar has one to three bytes. Only defer a prefix
     // that can still become valid. Malformed input must fail normal decoding.

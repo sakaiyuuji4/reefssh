@@ -15,10 +15,9 @@ use iced::{
 const LINE: f32 = 21.;
 const MAX_LOG: usize = 2 * 1024 * 1024;
 const MAX_LOG_ROWS: usize = 2000;
-// A poll and up to three follow-up pages. The server caps each response at
-// 256 KiB, so a burst advances by at most 1 MiB before yielding to the timer.
-const LIVE_BURST_PAGES: u8 = 4;
-const LIVE_BURST_TIME: Duration = Duration::from_millis(300);
+const IDLE: Duration = Duration::from_secs(1);
+const ACTIVE: Duration = Duration::from_millis(250);
+const CATCH_UP: Duration = Duration::from_millis(100);
 
 pub(super) enum Dialog {
     Name {
@@ -245,7 +244,8 @@ pub(super) struct Preview {
     partial: bool,
     trimmed: bool,
     size: usize,
-    burst: Option<(Instant, u8)>,
+    pub interval: Duration,
+    behind_since: Option<Instant>,
 }
 
 impl Preview {
@@ -275,7 +275,8 @@ impl Preview {
             partial: false,
             trimmed: false,
             size: 0,
-            burst: None,
+            interval: IDLE,
+            behind_since: None,
         }
     }
 
@@ -312,23 +313,9 @@ impl Preview {
         ]
     }
 
-    pub fn poll(&mut self) -> Vec<Value> {
-        if !self.pending {
-            self.burst = None;
-        }
-        self.request(false)
-    }
-
-    pub fn catch_up(&mut self) -> Vec<Value> {
-        if self.mode != "live" || !self.more || self.pending {
-            return vec![];
-        }
-        let (start, count) = self.burst.get_or_insert_with(|| (Instant::now(), 1));
-        if *count >= LIVE_BURST_PAGES || start.elapsed() >= LIVE_BURST_TIME {
-            return vec![];
-        }
-        *count += 1;
-        self.request(false)
+    fn catching_up(&self) -> bool {
+        self.behind_since
+            .is_some_and(|start| start.elapsed() >= Duration::from_secs(1))
     }
 
     pub fn receive(&mut self, m: &Value) -> Vec<Value> {
@@ -343,6 +330,21 @@ impl Preview {
         self.pending = false;
         self.checked = true;
         self.more = m["more"] == true;
+        if self.mode == "live" {
+            // The tick is also the render budget. Never chain unbounded reads
+            // from a reply or queue a second request while one is pending.
+            self.interval = if self.more {
+                self.behind_since.get_or_insert_with(Instant::now);
+                CATCH_UP
+            } else {
+                self.behind_since = None;
+                if field(m, "text").is_empty() {
+                    IDLE
+                } else {
+                    ACTIVE
+                }
+            };
+        }
         if m["reset"] == true {
             self.rows.clear();
             self.dropped_rows = 0;
@@ -721,8 +723,8 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
     column![tabs, framed].spacing(8).into()
 }
 
-fn preview_footer(p: &Preview) -> Element<'_, Msg> {
-    let label = if let Some(sync) = p.sync {
+pub(super) fn preview_status(p: &Preview) -> &'static str {
+    if let Some(sync) = p.sync {
         match sync {
             SyncState::Opening => tr("正在打开本地编辑器…", "Opening local editor…"),
             SyncState::Watching => tr("本地保存后自动同步", "Syncing on local save"),
@@ -734,24 +736,28 @@ fn preview_footer(p: &Preview) -> Element<'_, Msg> {
         tr("已停止", "Stopped")
     } else if p.paused {
         tr("已暂停", "Paused")
-    } else if p.mode == "live" && p.more {
+    } else if p.catching_up() {
         tr("追读中…", "Catching up…")
+    } else if p.mode == "live" {
+        // A routine check for new bytes is not a visible state transition.
+        tr("实时", "Live")
     } else if p.pending {
         tr("读取中…", "Loading…")
-    } else if p.mode == "live" {
-        tr("实时", "Live")
     } else if p.trimmed {
         tr("仅保留部分内容", "Partial preview")
     } else {
         ""
-    };
-    let mut footer = row![text(label).size(13), space().width(Fill)]
+    }
+}
+
+fn preview_footer(p: &Preview) -> Element<'_, Msg> {
+    let mut footer = row![text(preview_status(p)).size(13), space().width(Fill)]
         .spacing(5)
         .align_y(Alignment::Center);
     if p.sync.is_none()
         && !p.failed
         && p.mode == "live"
-        && (!p.follow || p.more || (p.paused && p.stream.is_none()))
+        && (!p.follow || p.catching_up() || (p.paused && p.stream.is_none()))
     {
         footer = footer.push(button(tr("回到最新", "Jump to latest")).on_press(Msg::Follow));
     }

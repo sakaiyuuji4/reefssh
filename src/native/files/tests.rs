@@ -927,19 +927,35 @@ fn directory_link_completion_releases_log_preview_only_for_the_current_open() {
 }
 
 #[test]
-fn live_preview_bounds_follow_up_requests_and_jumps_to_the_remote_tail() {
+fn live_preview_paces_reads_without_flashing_and_can_jump_to_the_remote_tail() {
     let (mut f, token) = open_preview("live", "initial\n", 0, false);
+    let status = |f: &Files| {
+        let Some(Dialog::Preview(p)) = &f.dialog else {
+            panic!("no preview")
+        };
+        dialogs::preview_status(p)
+    };
+    let live = tr("实时", "Live");
+    assert_eq!(status(&f), live);
+    assert_eq!(f.live_interval(), Some(Duration::from_millis(250)));
+    f.tick();
+    assert_eq!(status(&f), live);
+    f.receive(&json!({"type":"preview","path":"/srv/file.log","mode":"live","token":token,"more":false,"text":""}));
+    assert_eq!(status(&f), live);
+    assert_eq!(f.live_interval(), Some(Duration::from_secs(1)));
     assert_eq!(f.tick()[0]["op"], "preview");
     let page = json!({"type":"preview","path":"/srv/file.log","token":token,"mode":"live","more":true,"text":"more\n"});
-    for i in 0..4 {
+    for _ in 0..6 {
+        assert!(f.tick().is_empty());
         f.receive(&page);
-        assert_eq!(f.catch_up(&page).len(), usize::from(i < 3));
-        assert!(f.catch_up(&page).is_empty());
+        assert_eq!(f.live_interval(), Some(Duration::from_millis(100)));
+        assert_eq!(status(&f), live);
+        assert_eq!(f.tick()[0]["op"], "preview");
     }
-    assert_eq!(f.tick()[0]["op"], "preview");
     f.update(Msg::More);
     f.receive(&page);
-    assert!(f.catch_up(&page).is_empty());
+    assert_eq!(f.live_interval(), None);
+    assert_eq!(status(&f), tr("已暂停", "Paused"));
     assert!(f.tick().is_empty());
     let jump = f.update(Msg::Follow);
     assert_eq!(jump[0]["start"], true);
@@ -947,7 +963,7 @@ fn live_preview_bounds_follow_up_requests_and_jumps_to_the_remote_tail() {
     assert_ne!(jump[0]["token"], token);
     assert!(jump.iter().any(|v| v["op"] == "toast"));
     f.receive(&page);
-    assert!(f.catch_up(&page).is_empty());
+    assert_eq!(status(&f), live);
     f.receive(&json!({"type":"preview","path":"/srv/file.log","token":jump[0]["token"],"mode":"live","more":false,"text":"latest\n"}));
     assert_eq!(exported(&mut f), "latest");
 }
