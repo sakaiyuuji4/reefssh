@@ -82,6 +82,8 @@ pub enum Msg {
     Export,
     Discard,
     Preview(&'static str),
+    LogQuery(String),
+    LogLevel(log::Level),
     StreamLines(u64),
     More,
     Follow,

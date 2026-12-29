@@ -232,6 +232,7 @@ pub(super) struct Preview {
     pub offset: f32,
     pub min_width: f32,
     pub rows: VecDeque<String>,
+    pub filter: log::Filter,
     // Head/live drop the oldest rows; reverse pages drop rows nearest EOF.
     pub dropped_rows: u64,
     pub edit: Option<Box<Editor>>,
@@ -273,6 +274,7 @@ impl Preview {
             offset: 0.,
             min_width: 0.,
             rows: VecDeque::new(),
+            filter: log::Filter::default(),
             dropped_rows: 0,
             edit: None,
             sync: None,
@@ -299,6 +301,10 @@ impl Preview {
             && old.stream.is_some() == self.stream.is_some()
         {
             self.min_width = old.min_width;
+            if self.mode == "live" && old.mode == "live" {
+                self.filter.query.clone_from(&old.filter.query);
+                self.filter.level = old.filter.level;
+            }
             self.scroll_vertical()
         } else {
             scroll(PREVIEW, 0.)
@@ -384,6 +390,7 @@ impl Preview {
         }
         if m["reset"] == true {
             self.rows.clear();
+            self.filter.hits.clear();
             self.rendered.take();
             self.offset = 0.;
             self.dropped_rows = 0;
@@ -399,10 +406,11 @@ impl Preview {
         let mut raw = field(m, "text");
         let tail = self.mode == "tail";
         let live = self.mode == "live";
+        let previous_scroll = self.max_scroll();
         let at_capacity = live
             && self.follow
             && self.rows.len() == MAX_LOG_ROWS
-            && self.offset == self.max_scroll();
+            && self.offset == previous_scroll;
         // A burst of short lines can replace the whole live window. Skip
         // discarded lines before allocating strings or growing the deque.
         if live
@@ -448,6 +456,8 @@ impl Preview {
             return vec![];
         }
         self.rendered.take();
+        let changed =
+            self.dropped_rows + self.rows.len().saturating_sub(usize::from(self.partial)) as u64;
         let mut lines = raw.split_inclusive('\n');
         if live
             && self.partial
@@ -499,16 +509,19 @@ impl Preview {
             }
         }
         self.dropped_rows = self.dropped_rows.saturating_add(removed);
+        if self.filter.active() {
+            removed = self.filter.update(&self.rows, self.dropped_rows, changed) as u64;
+        }
         if (tail && first) || (live && self.follow) {
             self.offset = self.max_scroll();
             // A rolling window keeps the same height and bottom position.
-            if at_capacity && self.rows.len() == MAX_LOG_ROWS {
+            if at_capacity && self.offset == previous_scroll {
                 return vec![];
             }
         } else if tail {
             self.offset = (self.offset + added as f32 * LINE).min(self.max_scroll());
-        } else if removed > 0 {
-            self.offset = (self.offset - removed as f32 * LINE).max(0.);
+        } else if removed > 0 || self.offset > self.max_scroll() {
+            self.offset = (self.offset - removed as f32 * LINE).clamp(0., self.max_scroll());
         } else if !first {
             return vec![];
         }
@@ -524,7 +537,39 @@ impl Preview {
     }
 
     pub fn max_scroll(&self) -> f32 {
-        (self.rows.len() as f32 * LINE - self.height()).max(0.)
+        (self.shown_count() as f32 * LINE - self.height()).max(0.)
+    }
+
+    pub fn shown_count(&self) -> usize {
+        if self.filter.active() {
+            self.filter.hits.len()
+        } else {
+            self.rows.len()
+        }
+    }
+
+    pub fn shown_rows(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = &String> {
+        let filtered = self.filter.active();
+        range.map(move |i| {
+            let index = if filtered {
+                (self.filter.hits[i] - self.dropped_rows) as usize
+            } else {
+                i
+            };
+            &self.rows[index]
+        })
+    }
+
+    pub fn refilter(&mut self) -> Vec<Value> {
+        self.filter.hits.clear();
+        if self.filter.active() {
+            self.filter
+                .update(&self.rows, self.dropped_rows, self.dropped_rows);
+        }
+        self.rendered.take();
+        self.min_width = 0.;
+        self.offset = if self.follow { self.max_scroll() } else { 0. };
+        vec![scroll(PREVIEW, self.offset)]
     }
 
     pub fn set_offset(&mut self, y: f32) {
@@ -709,6 +754,22 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
         }
     }
     tabs = tabs.push(space().width(Fill));
+    if p.mode == "live" {
+        tabs = tabs
+            .push(
+                text_input(tr("筛选日志", "Filter logs"), &p.filter.query)
+                    .on_input(Msg::LogQuery)
+                    .style(input_style)
+                    .size(13)
+                    .padding([5, 7])
+                    .width(160),
+            )
+            .push(
+                pick_list(log::LEVELS, Some(p.filter.level), Msg::LogLevel)
+                    .text_size(13)
+                    .padding([5, 7]),
+            );
+    }
     if p.mode != "live" && p.sync.is_none() {
         tabs = tabs.push(
             button(tr("编辑本段", "Edit visible lines"))
@@ -725,8 +786,9 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
     // and text layout are only needed near the viewport.
     const MARGIN: usize = 12;
     let top = (p.offset / LINE) as usize;
-    let first = top.saturating_sub(MARGIN).min(p.rows.len());
-    let end = (top + (p.height() / LINE).ceil() as usize + 1 + MARGIN).min(p.rows.len());
+    let count = p.shown_count();
+    let first = top.saturating_sub(MARGIN).min(count);
+    let end = (top + (p.height() / LINE).ceil() as usize + 1 + MARGIN).min(count);
     let mut lines = column![space().height(first as f32 * LINE)];
     // Stream titles can also end in ".log", but they are not file paths.
     let is_log = p.stream.is_none()
@@ -736,8 +798,7 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
     // Reuse ANSI decoding and JSON level parsing across unrelated redraws.
     // Cache only the visible window and borrow ordinary lines from the deque.
     let rendered = p.rendered.get_or_init(|| {
-        p.rows
-            .range(first..end)
+        p.shown_rows(first..end)
             .map(|raw| {
                 let line = displayed_line(raw);
                 let color = if is_log { log::line_color(&line) } else { None };
@@ -749,7 +810,7 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
             })
             .collect()
     });
-    for (raw, line) in p.rows.range(first..end).zip(rendered) {
+    for (raw, line) in p.shown_rows(first..end).zip(rendered) {
         let shown = line
             .decoded
             .as_deref()
@@ -764,7 +825,7 @@ fn preview_content(p: &Preview) -> Element<'_, Msg> {
                 .wrapping(text::Wrapping::None),
         );
     }
-    lines = lines.push(space().height((p.rows.len() - end) as f32 * LINE));
+    lines = lines.push(space().height((count - end) as f32 * LINE));
     let body = scrollable_text(lines, Some(p.height()), p.min_width)
         .id(PREVIEW)
         .on_scroll(|v| {
@@ -824,9 +885,14 @@ pub(super) fn preview_status(p: &Preview) -> &'static str {
 }
 
 fn preview_footer(p: &Preview) -> Element<'_, Msg> {
-    let mut footer = row![text(preview_status(p)).size(13), space().width(Fill)]
+    let mut footer = row![text(preview_status(p)).size(13)]
         .spacing(5)
         .align_y(Alignment::Center);
+    if p.filter.active() {
+        let count = p.shown_count();
+        footer = footer.push(text(crate::trf!("匹配 {count} 行", "Matches: {count}")).size(13));
+    }
+    footer = footer.push(space().width(Fill));
     if p.sync.is_none()
         && !p.failed
         && p.mode == "live"
@@ -845,7 +911,7 @@ fn preview_footer(p: &Preview) -> Element<'_, Msg> {
     footer = footer.push(
         button(tr("导出内容", "Export content"))
             .style(button::text)
-            .on_press_maybe((!p.rows.is_empty()).then_some(Msg::Export)),
+            .on_press_maybe((p.shown_count() > 0).then_some(Msg::Export)),
     );
     footer.width(Fill).into()
 }

@@ -26,6 +26,88 @@ fn exported(f: &mut Files) -> String {
 }
 
 #[test]
+fn live_log_filters_are_local_and_export_only_displayed_matches() {
+    let (mut f, _) = open_preview(
+        "live",
+        concat!(
+            "[INFO] error in message · API\n",
+            "\x1b[31m[ERROR]\x1b[0m API 失败\n",
+            "{\"level\":\"warn\",\"msg\":\"api slow\"}\n",
+            "错误：启动失败\n"
+        ),
+        0,
+        false,
+    );
+    for msg in [
+        Msg::LogQuery("api".into()),
+        Msg::LogLevel(log::Level::Error),
+    ] {
+        let out = f.update(msg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["op"], "fileScroll");
+    }
+    assert_eq!(exported(&mut f), "[ERROR] API 失败");
+    assert!(f.export_preview().unwrap().name.contains("筛选"));
+    f.update(Msg::LogLevel(log::Level::Warn));
+    assert_eq!(exported(&mut f), r#"{"level":"warn","msg":"api slow"}"#);
+    f.update(Msg::LogQuery("失败".into()));
+    assert!(f.export_preview().is_none());
+    f.update(Msg::LogLevel(log::Level::All));
+    assert_eq!(exported(&mut f), "[ERROR] API 失败\n错误：启动失败");
+    f.update(Msg::LogQuery(String::new()));
+    assert_eq!(exported(&mut f).lines().count(), 4);
+    let (mut head, _) = open_preview("head", "plain\n", 0, false);
+    assert!(head.update(Msg::LogLevel(log::Level::Warn)).is_empty());
+    assert_eq!(exported(&mut head), "plain");
+}
+
+#[test]
+fn live_log_filters_track_partial_rows_eviction_and_rotation() {
+    let (mut f, token) = open_preview("live", "[WARN] old\n[WA", 0, false);
+    f.update(Msg::LogLevel(log::Level::Warn));
+    let page = |f: &mut Files, text: &str, reset: bool| {
+        f.tick();
+        f.receive(
+            &json!({"type":"preview","path":"/srv/file.log","mode":"live",
+            "token":token,"text":text,"reset":reset}),
+        );
+    };
+    page(&mut f, "RN] new", false);
+    page(&mut f, "!\n", false);
+    assert_eq!(exported(&mut f), "[WARN] old\n[WARN] new!");
+    page(&mut f, &"debug\n".repeat(1999), false);
+    assert_eq!(exported(&mut f), "[WARN] new!");
+    page(&mut f, &"warn: match\n".repeat(2100), false);
+    assert_eq!(exported(&mut f).lines().count(), 2000);
+    page(&mut f, "INFO fresh\n", true);
+    assert!(f.export_preview().is_none());
+    page(&mut f, "WARN fresh\n", false);
+    assert_eq!(exported(&mut f), "WARN fresh");
+}
+
+#[test]
+fn docker_stream_keeps_local_log_filters_after_restart() {
+    let mut f = files();
+    let request = json!({"op":"componentStream","tool":"docker","action":"logs",
+        "name":"app","target":"a".repeat(64),"lines":200});
+    let started = f.preview_stream(request);
+    f.update(Msg::LogQuery("disk".into()));
+    f.update(Msg::LogLevel(log::Level::Error));
+    for restart in [false, true] {
+        let start = if restart {
+            f.update(Msg::StreamLines(500))
+        } else {
+            started.clone()
+        };
+        let id = &start[0]["streamId"];
+        let out = f.receive(&json!({"type":"streamData","streamId":id,
+            "text":"WARN disk\nERROR disk\nERROR other\n","done":false}));
+        assert!(out.iter().any(|cmd| cmd["op"] == "streamAck"));
+        assert_eq!(exported(&mut f), "ERROR disk");
+    }
+}
+
+#[test]
 fn export_threshold_counts_displayed_unicode_including_newlines() {
     let exact = format!("\x1b[32m{}\x1b[0m\n🙂", "中".repeat(9998));
     let (mut f, _) = open_preview("head", &exact, 0, false);

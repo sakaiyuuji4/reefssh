@@ -337,7 +337,7 @@ impl Files {
                     p.set_offset(p.max_scroll());
                     return vec![p.scroll_vertical()];
                 }
-                Msg::Export | Msg::PreviewScroll { .. } => {}
+                Msg::Export | Msg::PreviewScroll { .. } | Msg::LogQuery(_) | Msg::LogLevel(_) => {}
                 _ => return vec![],
             }
         }
@@ -345,6 +345,8 @@ impl Files {
             && !matches!(
                 &msg,
                 Msg::Preview(_)
+                    | Msg::LogQuery(_)
+                    | Msg::LogLevel(_)
                     | Msg::PreviewScroll { .. }
                     | Msg::PreviewWheel(_)
                     | Msg::More
@@ -535,6 +537,23 @@ impl Files {
                 }
             }
             Msg::StreamLines(_) => {}
+            Msg::LogQuery(mut q) => {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog
+                    && p.mode == "live"
+                {
+                    q.truncate(q.floor_char_boundary(1024));
+                    p.filter.query = q;
+                    return p.refilter();
+                }
+            }
+            Msg::LogLevel(level) => {
+                if let Some(Dialog::Preview(p)) = &mut self.dialog
+                    && p.mode == "live"
+                {
+                    p.filter.level = level;
+                    return p.refilter();
+                }
+            }
             Msg::Preview(mode) => {
                 if let Some(Dialog::Preview(p)) = &self.dialog
                     && p.edit.is_none()

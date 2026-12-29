@@ -14,12 +14,16 @@ impl Files {
         let Dialog::Preview(p) = self.dialog.as_ref()? else {
             return None;
         };
-        if p.edit.is_some() || p.rows.is_empty() {
+        let count = p.shown_count();
+        if p.edit.is_some() || count == 0 {
             return None;
         }
         let first = p.dropped_rows.saturating_add(1);
         let last = p.dropped_rows.saturating_add(p.rows.len() as u64);
         let range = match p.mode {
+            "live" if p.filter.active() => {
+                crate::trf!("筛选自第{first}-{last}行", "filtered-from-{first}-{last}")
+            }
             "tail" => crate::trf!("倒数第{first}-{last}行", "from-end-{first}-{last}"),
             "live" => crate::trf!("已加载第{first}-{last}行", "loaded-{first}-{last}"),
             _ => crate::trf!("第{first}-{last}行", "lines-{first}-{last}"),
@@ -33,7 +37,7 @@ impl Files {
         let stem = &stem[..stem.floor_char_boundary(228 - range.len() - ext.len() - 2)];
         Some(Snapshot {
             name: format!("{stem}-{range}.{ext}"),
-            rows: p.rows.clone(),
+            rows: p.shown_rows(0..count).cloned().collect(),
         })
     }
 }
