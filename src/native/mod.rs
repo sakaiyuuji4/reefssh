@@ -181,8 +181,10 @@ impl Session {
         commands.configure(&key, init);
         let mut monitor = monitor::Monitor::default();
         monitor.configure(&key, o, &init["notes"]);
+        let mut frp = frp::Panel::default();
+        frp.presets_changed(&init["frpPresets"][&key]);
         Self {
-            frp: frp::Panel::default(),
+            frp,
             peer: profile.host.clone(),
             profile,
             key,
@@ -1232,6 +1234,14 @@ impl App {
         }
         match kind {
             "frpTools" => self.init["frpTools"] = m["frpTools"].clone(),
+            "frpPresets" => {
+                if let Some(key) = m["key"].as_str() {
+                    self.init["frpPresets"][key] = m["items"].clone();
+                    for session in self.sessions.values_mut().filter(|s| s.key == key) {
+                        session.frp.presets_changed(&m["items"]);
+                    }
+                }
+            }
             "frpPaths" => {
                 if let Ok(paths) =
                     serde_json::from_value::<crate::store::FrpPaths>(m["paths"].clone())

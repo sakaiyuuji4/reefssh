@@ -268,6 +268,28 @@ impl Hub {
     fn route(&mut self, op: &str, id: u64, cmd: &mut Value) -> Result<()> {
         let emit = self.emit.clone();
         match op {
+            "frpPreset" => {
+                let key = &self
+                    .sessions
+                    .get(&id)
+                    .context(tr("会话未连接", "Not connected"))?
+                    .key;
+                let preset = serde_json::from_value(cmd["preset"].take())?;
+                let save = cmd["save"]
+                    .as_bool()
+                    .context(tr("无效的收藏操作", "Invalid favorite action"))?;
+                let mut db = self.storage.lock().unwrap();
+                db.set_frp_preset(key, preset, save)?;
+                let items = db
+                    .data
+                    .frp_presets
+                    .get(key)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let reply = json!({"type":"frpPresets","key":key,"items":items});
+                drop(db);
+                emit(reply);
+            }
             "chooseFrp" => {
                 let tool = cmd["tool"].as_str().unwrap_or_default().to_owned();
                 let storage = self.storage.clone();
@@ -297,6 +319,7 @@ impl Hub {
                 let init = json!({
                     "type":"init", "profiles":db.data.profiles, "options":db.data.options,
                     "frpTools":db.data.frp_tools,
+                    "frpPresets":db.data.frp_presets,
                     "savedPasswords":db.data.saved_passwords(),
                     "downloadPath":db.data.download_dir, "customDownload":db.data.download_dir.is_some(),
                     "commands":db.data.commands, "notes":db.data.notes, "groups":db.data.groups
@@ -593,6 +616,7 @@ impl Hub {
                 }
                 let clear = op == "remove" || !p.uses_password();
                 let removed_paths = op == "remove" && db.data.frp_remote_tools.contains_key(&key);
+                let removed_presets = op == "remove" && db.data.frp_presets.contains_key(&key);
                 db.change(|d| {
                     if clear {
                         d.encrypted_passwords.remove(&key);
@@ -603,6 +627,7 @@ impl Hub {
                     } else {
                         d.commands.remove(&key);
                         d.frp_remote_tools.remove(&key);
+                        d.frp_presets.remove(&key);
                     }
                 })?;
                 if clear {
@@ -616,6 +641,9 @@ impl Hub {
                 );
                 if op == "remove" {
                     emit(json!({"type":"historyCleared","key":key}));
+                    if removed_presets {
+                        emit(json!({"type":"frpPresets","key":key,"items":[]}));
+                    }
                     if removed_paths {
                         emit(
                             json!({"type":"frpPaths","key":key,"paths":crate::store::FrpPaths::default()}),
@@ -930,6 +958,58 @@ mod tests {
         for field in ["hosts", "commands", "groups", "notes"] {
             assert_eq!(persisted[field], initial[field]);
         }
+    }
+
+    #[tokio::test]
+    async fn frp_presets_persist_per_account_and_follow_explicit_removal() {
+        use crate::store::FrpPreset;
+        let scratch = Scratch::new("frp-presets");
+        let key = "dev@[host]:22";
+        let other = "ops@[host]:22";
+        let p = FrpPreset {
+            local: 8000,
+            remote: 8080,
+            to_server: true,
+            direct: false,
+        };
+        let ssh = FrpPreset { direct: true, ..p };
+        {
+            let mut db = Store::load(scratch.0.clone()).unwrap();
+            db.set_frp_preset(key, p, true).unwrap();
+            db.set_frp_preset(key, p, true).unwrap();
+            db.set_frp_preset(other, ssh, true).unwrap();
+            assert!(
+                db.set_frp_preset(key, FrpPreset { local: 0, ..p }, true)
+                    .is_err()
+            );
+            for local in 1..FrpPreset::LIMIT as u16 {
+                db.set_frp_preset(key, FrpPreset { local, ..p }, true)
+                    .unwrap();
+            }
+            assert!(db.set_frp_preset(key, ssh, true).is_err());
+            db.set_frp_preset(key, p, false).unwrap();
+            assert!(!db.data.frp_presets[key].contains(&p));
+        }
+        let db = Store::load(scratch.0.clone()).unwrap();
+        assert_eq!(db.data.frp_presets[key].len(), FrpPreset::LIMIT - 1);
+        assert_eq!(db.data.frp_presets[other], [ssh]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut hub = Hub::new(
+            Arc::new(Mutex::new(db)),
+            Arc::new(move |msg| tx.send(msg).unwrap()),
+            Handle::current(),
+        );
+        hub.handle_value(json!({"op":"frpPreset","id":999,"key":other,"preset":ssh,"save":false}));
+        assert_eq!(rx.try_recv().unwrap()["type"], "notice");
+        hub.handle_value(json!({"op":"remove","profile":{"host":"host","user":"dev","port":22}}));
+        assert!(
+            rx.try_iter()
+                .any(|m| m["type"] == "frpPresets" && m["key"] == key && m["items"] == json!([]))
+        );
+        drop(hub);
+        let saved = Store::load(scratch.0.clone()).unwrap().data.frp_presets;
+        assert!(!saved.contains_key(key));
+        assert_eq!(saved[other], [ssh]);
     }
 
     #[tokio::test]

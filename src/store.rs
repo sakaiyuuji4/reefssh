@@ -224,6 +224,19 @@ pub struct FrpPaths {
     pub frps: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrpPreset {
+    pub local: u16,
+    pub remote: u16,
+    pub to_server: bool,
+    pub direct: bool,
+}
+
+impl FrpPreset {
+    // One click can start the entire list. Match the live session limit.
+    pub const LIMIT: usize = 16;
+}
+
 impl FrpPaths {
     pub fn get(&self, role: &str) -> Option<&str> {
         let path = match role {
@@ -242,6 +255,8 @@ pub struct Settings {
     pub frp_tools: BTreeMap<String, PathBuf>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub frp_remote_tools: BTreeMap<String, FrpPaths>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub frp_presets: BTreeMap<String, Vec<FrpPreset>>,
     pub plugin_source: Option<crate::components::Source>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub plugin_autoload_disabled: bool,
@@ -591,6 +606,42 @@ impl Store {
             .map(Vec::as_slice)
             .unwrap_or_default())
     }
+    pub fn set_frp_preset(&mut self, key: &str, preset: FrpPreset, save: bool) -> Result<()> {
+        ensure!(
+            preset.local > 0 && preset.remote > 0,
+            tr("端口范围为 1–65535", "Port must be 1–65535")
+        );
+        let current = self
+            .data
+            .frp_presets
+            .get(key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if current.contains(&preset) == save {
+            return Ok(());
+        }
+        ensure!(
+            !save || current.len() < FrpPreset::LIMIT,
+            tr(
+                "每个账号最多收藏 16 个映射",
+                "Up to 16 favorites per account"
+            )
+        );
+        self.change(|data| {
+            if save {
+                data.frp_presets
+                    .entry(key.to_owned())
+                    .or_default()
+                    .push(preset);
+            } else if let Some(list) = data.frp_presets.get_mut(key) {
+                list.retain(|p| *p != preset);
+                if list.is_empty() {
+                    data.frp_presets.remove(key);
+                }
+            }
+        })
+    }
+
     pub fn change(&mut self, update: impl FnOnce(&mut Settings)) -> Result<()> {
         let mut next = self.data.clone();
         update(&mut next);

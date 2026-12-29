@@ -5,7 +5,7 @@ use super::{
     view::{bold, input_style, primary_style, rails, secondary_style},
 };
 use crate::i18n::tr;
-use crate::store::FrpPaths;
+use crate::store::{FrpPaths, FrpPreset};
 use iced::{
     Alignment, Border, Color, Element, Fill, Point, Rectangle, Renderer, Theme, color, mouse,
     widget::{
@@ -30,6 +30,10 @@ pub enum Msg {
     ServerPath(&'static str, String),
     SwapPaths,
     SavePaths,
+    Presets,
+    Favorite(FrpPreset, bool),
+    StartPresets(Option<FrpPreset>),
+    ConfirmPublic(bool),
     Detect,
     Add(bool),
     Direct(bool),
@@ -80,6 +84,15 @@ fn address(host: &str, port: u16) -> String {
 }
 
 impl Card {
+    fn preset(&self) -> FrpPreset {
+        FrpPreset {
+            local: self.local,
+            remote: self.remote,
+            to_server: self.to_server,
+            direct: self.direct,
+        }
+    }
+
     fn start(&mut self) -> Value {
         self.state = State::Starting;
         self.up = 0.;
@@ -123,6 +136,9 @@ pub struct Panel {
     saving: bool,
     path_error: String,
     error: String,
+    presets: Vec<FrpPreset>,
+    show_presets: bool,
+    pending_presets: Vec<FrpPreset>,
     draft: Option<bool>,
     direct: bool,
     local: String,
@@ -137,6 +153,7 @@ impl Panel {
     pub fn visibility(&mut self, visible: bool) -> Option<Value> {
         if !visible {
             self.cancel_drag();
+            self.pending_presets.clear();
         }
         if self.visible == visible {
             return None;
@@ -201,6 +218,69 @@ impl Panel {
             self.saving = false;
         }
     }
+
+    pub fn presets_changed(&mut self, items: &Value) {
+        self.pending_presets.clear();
+        self.presets.clear();
+        if let Some(items) = items.as_array() {
+            for item in items.iter().take(FrpPreset::LIMIT) {
+                if let Ok(preset) = serde_json::from_value::<FrpPreset>(item.clone())
+                    && preset.local != 0
+                    && preset.remote != 0
+                    && !self.presets.contains(&preset)
+                {
+                    self.presets.push(preset);
+                }
+            }
+        }
+        self.show_presets &= !self.presets.is_empty();
+    }
+
+    fn add_card(&mut self, preset: FrpPreset) -> Value {
+        self.next += 1;
+        let mut card = Card {
+            id: self.next,
+            local: preset.local,
+            remote: preset.remote,
+            to_server: preset.to_server,
+            direct: preset.direct,
+            state: State::Stopped,
+            pending: None,
+            up: 0.,
+            down: 0.,
+            error: String::new(),
+        };
+        let cmd = card.start();
+        self.cards.push(card);
+        cmd
+    }
+
+    fn start_presets(&mut self, items: Vec<FrpPreset>) -> Vec<Value> {
+        let mut commands = Vec::new();
+        self.error.clear();
+        for preset in items {
+            if let Some(card) = self.cards.iter_mut().find(|c| c.preset() == preset) {
+                if card.inactive() && !card.stopping() {
+                    commands.push(card.start());
+                }
+            } else if self
+                .cards
+                .iter()
+                .any(|c| c.local == preset.local && c.remote == preset.remote)
+            {
+                self.error = tr(
+                    "已跳过方向或模式不同的同端口映射",
+                    "Skipped a port pair with a different mode or direction",
+                )
+                .into();
+            } else {
+                commands.push(self.add_card(preset));
+            }
+        }
+        self.show_presets = !self.error.is_empty();
+        commands
+    }
+
     pub fn reset(&mut self) {
         // The session can still deliver replies for the removed panel.
         *self = Self {
@@ -208,6 +288,7 @@ impl Panel {
             saving: self.saving,
             editing: self.saved.clone(),
             saved: std::mem::take(&mut self.saved),
+            presets: std::mem::take(&mut self.presets),
             ..Self::default()
         };
     }
@@ -219,6 +300,7 @@ impl Panel {
     }
     pub fn disconnected(&mut self) {
         self.cancel_drag();
+        self.pending_presets.clear();
         self.latency = None;
         self.saving = false;
         for card in &mut self.cards {
@@ -282,6 +364,44 @@ impl Panel {
 
     pub fn update(&mut self, msg: Msg, host: &str, local_tools: &Value) -> Vec<Value> {
         match msg {
+            Msg::Presets => {
+                self.show_presets = !self.show_presets;
+                self.pending_presets.clear();
+            }
+            Msg::Favorite(preset, save) => {
+                if save != self.presets.contains(&preset)
+                    && (!save || self.cards.iter().any(|c| c.preset() == preset))
+                {
+                    return vec![json!({"op":"frpPreset", "preset":preset,"save":save})];
+                }
+            }
+            Msg::StartPresets(selected) => {
+                self.pending_presets.clear();
+                let items: Vec<_> = self
+                    .presets
+                    .iter()
+                    .copied()
+                    .filter(|p| selected.is_none_or(|s| s == *p))
+                    .filter(|p| {
+                        !self
+                            .cards
+                            .iter()
+                            .any(|c| c.preset() == *p && (!c.inactive() || c.stopping()))
+                    })
+                    .collect();
+                if items.iter().any(|p| p.to_server && !p.direct) {
+                    self.pending_presets = items;
+                    self.show_presets = true;
+                } else {
+                    return self.start_presets(items);
+                }
+            }
+            Msg::ConfirmPublic(confirm) => {
+                let items = std::mem::take(&mut self.pending_presets);
+                if confirm && !items.is_empty() {
+                    return self.start_presets(items);
+                }
+            }
             Msg::Settings => self.settings = !self.settings,
             Msg::Pick(tool) => return vec![json!({"op":"chooseFrp","tool":tool})],
             Msg::ServerPath(role, path) => {
@@ -357,22 +477,12 @@ impl Panel {
                 }
                 self.draft = None;
                 self.error.clear();
-                self.next += 1;
-                let mut card = Card {
-                    id: self.next,
+                return vec![self.add_card(FrpPreset {
                     local,
                     remote,
                     to_server,
                     direct: self.direct,
-                    state: State::Stopped,
-                    pending: None,
-                    up: 0.,
-                    down: 0.,
-                    error: String::new(),
-                };
-                let cmd = card.start();
-                self.cards.push(card);
-                return vec![cmd];
+                })];
             }
             Msg::Grab(id) => {
                 self.dragging = self
@@ -555,7 +665,7 @@ impl Card {
         .into()
     }
 
-    fn view(&self, host: &str, latency: Option<u64>, dragging: bool) -> El<'_> {
+    fn view(&self, host: &str, latency: Option<u64>, dragging: bool, favorite: bool) -> El<'_> {
         let running = self.state == State::Running && !self.stopping();
         let rate = |n: f64| {
             if running {
@@ -600,6 +710,16 @@ impl Card {
             text(label).size(12).color(tone),
             text(time).size(11).color(DIM),
             space().width(Fill),
+            small(
+                "Save",
+                if favorite { BLUE } else { DIM },
+                if favorite {
+                    tr("取消收藏", "Remove favorite")
+                } else {
+                    tr("收藏映射", "Save favorite")
+                },
+                (!self.stopping()).then_some(Msg::Favorite(self.preset(), !favorite))
+            ),
         ]
         .align_y(Alignment::Center)
         .spacing(5);
@@ -760,7 +880,12 @@ impl Panel {
         for pair in cards.chunks(2) {
             let mut line = row![].spacing(9);
             for card in pair {
-                line = line.push(card.view(host, self.latency, self.dragging == Some(card.id)));
+                line = line.push(card.view(
+                    host,
+                    self.latency,
+                    self.dragging == Some(card.id),
+                    self.presets.contains(&card.preset()),
+                ));
             }
             if pair.len() == 1 {
                 line = line.push(space().width(Fill));
@@ -800,6 +925,98 @@ impl Panel {
         responsive(move |size| self.layout(local, host, ((size.height - 77.) / 2.).max(94.))).into()
     }
 
+    fn favorites(&self) -> El<'_> {
+        if !self.pending_presets.is_empty() {
+            let ports = self
+                .pending_presets
+                .iter()
+                .filter(|p| p.to_server && !p.direct)
+                .map(|p| p.remote.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return row![
+                text(format!(
+                    "{} {ports}",
+                    tr("将对外开放服务器端口", "Expose server ports")
+                ))
+                .size(13)
+                .color(RED)
+                .width(Fill),
+                button(text(tr("取消", "Cancel")).size(12))
+                    .style(secondary_style)
+                    .on_press(Msg::ConfirmPublic(false)),
+                button(text(tr("确认启动", "Confirm start")).size(12))
+                    .style(primary_style)
+                    .on_press(Msg::ConfirmPublic(true)),
+            ]
+            .spacing(6)
+            .padding([3, 7])
+            .align_y(Alignment::Center)
+            .into();
+        }
+        let mut rows = column![].spacing(2);
+        let mut any = false;
+        for &p in &self.presets {
+            let mode = if p.direct { "SSH" } else { "FRP" };
+            let local = tr("本地", "Local");
+            let remote = if p.to_server && !p.direct {
+                tr("服务器（对外）", "Server (public)")
+            } else {
+                tr("服务器", "Server")
+            };
+            let active = self
+                .cards
+                .iter()
+                .any(|c| c.preset() == p && (!c.inactive() || c.stopping()));
+            any |= !active;
+            rows = rows.push(
+                row![
+                    text(mode).color(BLUE).font(bold()).size(12).width(42),
+                    text(format!("{local} {}", p.local)).size(13).width(95),
+                    icon(
+                        if p.to_server {
+                            "ArrowRight"
+                        } else {
+                            "ArrowLeft"
+                        },
+                        16,
+                        DIM
+                    ),
+                    text(format!("{remote} {}", p.remote)).size(13).width(Fill),
+                    button(
+                        text(if active {
+                            tr("已添加", "Added")
+                        } else {
+                            tr("启动", "Start")
+                        })
+                        .size(12)
+                    )
+                    .style(secondary_style)
+                    .on_press_maybe((!active).then_some(Msg::StartPresets(Some(p)))),
+                    small(
+                        "Trash2",
+                        DIM,
+                        tr("取消收藏", "Remove favorite"),
+                        Some(Msg::Favorite(p, false))
+                    ),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+            );
+        }
+        row![
+            container(scrollable(rows).style(rails))
+                .width(Fill)
+                .max_height(116),
+            button(text(tr("启动收藏", "Start all")).size(12))
+                .style(primary_style)
+                .on_press_maybe(any.then_some(Msg::StartPresets(None))),
+        ]
+        .spacing(10)
+        .padding([4, 7])
+        .into()
+    }
+
     fn layout<'a>(&'a self, local: &'a Value, host: &str, height: f32) -> El<'a> {
         let roles = ["frpc", "frps"];
         let manual = roles
@@ -820,7 +1037,15 @@ impl Panel {
                     .count()
             )
         };
-        let paths = if self.settings || manual.is_empty() {
+        let paths = if self.dragging() {
+            tr("拖到另一排切换方向", "Drop in the other row to reverse").to_owned()
+        } else if manual.is_empty() && !self.settings {
+            tr(
+                "TCP  ·  跨排拖动换向",
+                "TCP  ·  Drag between rows to reverse",
+            )
+            .to_owned()
+        } else if self.settings {
             String::new()
         } else {
             format!("{}  {}", tr("已保存", "Saved"), manual.join("   ·   "))
@@ -837,21 +1062,26 @@ impl Panel {
             container(
                 text(paths)
                     .size(12)
-                    .color(GREEN)
+                    .color(if manual.is_empty() || self.dragging() {
+                        DIM
+                    } else {
+                        GREEN
+                    })
                     .wrapping(text::Wrapping::None)
             )
             .width(Fill)
             .clip(true),
-            text(if self.dragging() {
-                tr("拖到另一排切换方向", "Drop in the other row to reverse")
-            } else {
-                tr(
-                    "TCP  ·  跨排拖动换向",
-                    "TCP  ·  Drag between rows to reverse",
-                )
-            })
-            .size(12)
-            .color(DIM),
+            button(
+                text(format!(
+                    "{} {}",
+                    tr("收藏", "Favorites"),
+                    self.presets.len()
+                ))
+                .size(12)
+            )
+            .style(secondary_style)
+            .padding([3, 7])
+            .on_press_maybe((!self.presets.is_empty()).then_some(Msg::Presets)),
             button(
                 row![
                     icon("Settings", 14, BLUE),
@@ -867,6 +1097,9 @@ impl Panel {
         .spacing(6)
         .align_y(Alignment::Center);
         let mut area = column![container(top).padding([0, 7])].spacing(2);
+        if self.show_presets {
+            area = area.push(self.favorites());
+        }
         if self.settings {
             for tool in roles {
                 let lp = local[tool].as_str().unwrap_or(tr("点击选择", "Choose…"));
@@ -1155,6 +1388,82 @@ mod tests {
         p.update(Msg::Local(here.to_string()), HOST, &both_tools());
         p.update(Msg::Remote(there.to_string()), HOST, &both_tools());
         p.update(Msg::Submit, HOST, &both_tools()).remove(0)
+    }
+
+    #[test]
+    fn frp_favorites_never_start_on_load_or_unconfirmed_public_restore() {
+        let mut p = Panel::default();
+        let public = FrpPreset {
+            local: 3000,
+            remote: 8080,
+            to_server: true,
+            direct: false,
+        };
+        let private = FrpPreset {
+            local: 3001,
+            remote: 8081,
+            direct: true,
+            ..public
+        };
+        let tools = both_tools();
+        p.presets_changed(&json!([public,private,public,{"local":22}]));
+        assert!(p.cards.is_empty());
+        assert_eq!(p.presets, [public, private]);
+        p.reset();
+        assert!(p.update(Msg::StartPresets(None), HOST, &tools).is_empty());
+        assert!(p.cards.is_empty() && p.show_presets);
+        assert!(p.update(Msg::ConfirmPublic(false), HOST, &tools).is_empty());
+        assert!(p.update(Msg::ConfirmPublic(true), HOST, &tools).is_empty());
+        assert!(p.update(Msg::StartPresets(None), HOST, &tools).is_empty());
+        p.presets_changed(&json!([private]));
+        assert!(p.update(Msg::ConfirmPublic(true), HOST, &tools).is_empty());
+        let start = p.update(Msg::StartPresets(None), HOST, &tools);
+        assert_eq!(start.len(), 1);
+        assert_eq!(start[0]["direct"], true);
+        p.presets_changed(&json!([private, public]));
+        assert!(p.update(Msg::StartPresets(None), HOST, &tools).is_empty());
+        let start = p.update(Msg::ConfirmPublic(true), HOST, &tools);
+        assert_eq!(start.len(), 1);
+        assert_eq!(start[0]["remote"], 8080);
+        assert_ne!(start[0]["direct"], true);
+        assert!(p.update(Msg::StartPresets(None), HOST, &tools).is_empty());
+        let remove = p.update(Msg::Favorite(public, false), HOST, &tools);
+        assert_eq!(
+            remove,
+            [json!({"op":"frpPreset","save":false,"preset":public})]
+        );
+        p.presets_changed(&json!([private]));
+        assert!(p.cards.iter().all(|c| c.state == State::Starting));
+        assert_eq!(
+            p.update(Msg::Favorite(public, true), HOST, &tools)[0]["save"],
+            true
+        );
+    }
+
+    #[test]
+    fn frp_favorites_reuse_paused_cards_without_reversing_other_mappings() {
+        let mut p = Panel::default();
+        let tools = both_tools();
+        let cmd = add(&mut p, 3000, 8080, false);
+        let saved = p.cards[0].preset();
+        let opposite = FrpPreset {
+            to_server: true,
+            ..saved
+        };
+        p.presets_changed(&json!([saved, opposite]));
+        p.cards[0].state = State::Stopped;
+        assert_eq!(
+            p.update(Msg::StartPresets(Some(saved)), HOST, &tools),
+            [cmd]
+        );
+        assert!(
+            p.update(Msg::StartPresets(Some(opposite)), HOST, &tools)
+                .is_empty()
+        );
+        assert!(p.update(Msg::ConfirmPublic(true), HOST, &tools).is_empty());
+        assert!(!p.error.is_empty());
+        assert_eq!(p.cards.len(), 1);
+        assert_eq!(p.cards[0].preset(), saved);
     }
 
     #[test]

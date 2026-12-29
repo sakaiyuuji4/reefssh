@@ -145,6 +145,8 @@ Choose **New group**, name it, and enter one or more commands. Use the folder op
 
 In the FRP panel, choose **Add**, then **SSH** or **FRP**. SSH mode reuses the current session without starting frpc or frps. The bottom row listens on local 127.0.0.1 for a server service. The top row requests a listener on the server's 127.0.0.1 for a local service. The server must permit that forwarding direction. Each SSH mapping handles up to 32 simultaneous connections.
 
+Click **Save favorite** on a card to remember its mode, direction and ports for this SSH account. After reconnecting, open **Favorites** to start one mapping or choose **Start all**. ReefSSH asks for confirmation before exposing any public FRP ports from this list. Removing a favorite leaves an active mapping running.
+
 ### FRP mode
 
 Connect to a server and choose **+ → FRP → Add** in the lower pane. This optional component is built in. Install TOML-compatible [frp binaries](https://github.com/fatedier/frp/releases) separately. Select trusted local executables in **Tools**. ReefSSH remembers these paths. The first time you open FRP in a session, it checks PATH and common installation directories on that server.
