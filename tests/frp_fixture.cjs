@@ -13,18 +13,21 @@ const pipe = (ch, socket) => {
 };
 module.exports = (client, folder) => {
   let listener, control, child;
+  const ports = path.resolve(__dirname, '../.build', folder, 'direct.json');
+  const direct = fs.existsSync(ports) ? JSON.parse(fs.readFileSync(ports, 'utf8')) : {};
   client.on('tcpip', (accept, reject, info) => {
-    if (info.destIP !== addr || info.destPort !== control) return reject();
-    pipe(accept(), net.connect(control, addr));
+    if (info.destIP !== addr || (info.destPort !== control && info.destPort !== direct.service)) return reject();
+    pipe(accept(), net.connect(info.destPort, addr));
   });
   client.on('request', (accept, reject, name, info) => {
     if (info?.bindAddr !== addr) return reject?.();
-    if (name === 'tcpip-forward' && info.bindPort === 0 && !listener) {
+    if (name === 'tcpip-forward' && (info.bindPort === 0 || info.bindPort === direct.listener) && !listener) {
       listener = net.createServer((socket) => {
         client.forwardOut(addr, listener.address().port, addr, socket.remotePort,
           (err, ch) => err ? socket.destroy() : pipe(ch, socket));
       });
-      listener.listen(0, addr, () => accept(listener.address().port));
+      listener.once('error', () => { listener = undefined; reject(); });
+      listener.listen(info.bindPort, addr, () => accept(listener.address().port));
     } else if (name === 'cancel-tcpip-forward' && info.bindPort === listener?.address()?.port) {
       listener.close();
       listener = undefined;

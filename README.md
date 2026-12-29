@@ -140,7 +140,11 @@ Choose **New group**, name it, and enter one or more commands. Use the folder op
 
 **Only send commands at an idle shell prompt.** The command bar, history, and saved groups block execution when a full-screen terminal app is detected. Other programs may still be waiting for input.
 
-## FRP port mapping
+## SSH and FRP port mapping
+
+In the FRP panel, choose **Add**, then **SSH** or **FRP**. SSH mode reuses the current session without starting frpc or frps. The bottom row listens on local 127.0.0.1 for a server service. The top row requests a listener on the server's 127.0.0.1 for a local service. The server must permit that forwarding direction. Each SSH mapping handles up to 32 simultaneous connections.
+
+### FRP mode
 
 Connect to a server and choose **+ → FRP → Add** in the lower pane. This optional component is built in. Install TOML-compatible [frp binaries](https://github.com/fatedier/frp/releases) separately. Select trusted local executables in **Tools**. ReefSSH remembers these paths. The first time you open FRP in a session, it checks PATH and common installation directories on that server.
 

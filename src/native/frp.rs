@@ -32,6 +32,7 @@ pub enum Msg {
     SavePaths,
     Detect,
     Add(bool),
+    Direct(bool),
     Local(String),
     Remote(String),
     Submit,
@@ -62,6 +63,7 @@ struct Card {
     local: u16,
     remote: u16,
     to_server: bool,
+    direct: bool,
     state: State,
     pending: Option<Stop>,
     up: f64,
@@ -83,8 +85,12 @@ impl Card {
         self.up = 0.;
         self.down = 0.;
         self.error.clear();
-        json!({"op":"frp","action":"start","mapping":self.id,"local":self.local,
-            "remote":self.remote,"toServer":self.to_server})
+        let mut request = json!({"op":"frp","action":"start","mapping":self.id,"local":self.local,
+            "remote":self.remote,"toServer":self.to_server});
+        if self.direct {
+            request["direct"] = true.into();
+        }
+        request
     }
     fn stop(&mut self, action: Stop) -> Value {
         self.pending = Some(action);
@@ -101,7 +107,7 @@ impl Card {
         if local {
             address("127.0.0.1", self.local)
         } else {
-            address(host, self.remote)
+            address(if self.direct { "127.0.0.1" } else { host }, self.remote)
         }
     }
 }
@@ -118,6 +124,7 @@ pub struct Panel {
     path_error: String,
     error: String,
     draft: Option<bool>,
+    direct: bool,
     local: String,
     remote: String,
     cards: Vec<Card>,
@@ -156,10 +163,10 @@ impl Panel {
         } else {
             ("frps", "frpc")
         };
-        if !local_tools[here].is_string() {
+        if !card.direct && !local_tools[here].is_string() {
             return Err(format!("{} {here}", tr("请先指定本机", "Select local")));
         }
-        if self.saved.get(there).is_none() && !self.tools[there].is_string() {
+        if !card.direct && self.saved.get(there).is_none() && !self.tools[there].is_string() {
             return Err(if self.tools.is_null() {
                 tr("正在检测服务器…", "Detecting server tools…").into()
             } else {
@@ -242,6 +249,9 @@ impl Panel {
                 };
                 match state {
                     "running" if card.state == State::Starting => card.state = State::Running,
+                    "warning" if card.state == State::Running => {
+                        card.error = super::val(event, "error")
+                    }
                     "traffic" if card.state == State::Running => {
                         card.up = event["up"].as_f64().unwrap_or_default();
                         card.down = event["down"].as_f64().unwrap_or_default();
@@ -306,6 +316,7 @@ impl Panel {
                 self.error.clear();
                 return vec![json!({"op":"frp","action":"detect"})];
             }
+            Msg::Direct(direct) => self.direct = direct,
             Msg::Add(direction) => {
                 self.draft = Some(direction);
                 self.local.clear();
@@ -352,6 +363,7 @@ impl Panel {
                     local,
                     remote,
                     to_server,
+                    direct: self.direct,
                     state: State::Stopped,
                     pending: None,
                     up: 0.,
@@ -621,6 +633,10 @@ impl Card {
         };
         let inactive = self.inactive();
         let direction = row![
+            text(if self.direct { "SSH" } else { "FRP" })
+                .size(11)
+                .font(bold())
+                .color(tint),
             text(left).size(11).color(tint),
             icon(
                 if self.to_server {
@@ -712,8 +728,8 @@ impl Panel {
                 tr("松开后切换方向并启动", "Drop to reverse and start")
             } else if direction {
                 tr(
-                    "将本机服务映射到服务器对外端口",
-                    "Expose a local service on the server",
+                    "将本机服务映射到服务器",
+                    "Forward a local service to the server",
                 )
             } else {
                 tr(
@@ -949,13 +965,29 @@ impl Panel {
             } else {
                 tr("本地监听", "Local listener")
             };
-            let remote = if direction {
+            let remote = if direction && self.direct {
+                tr("服务器本机端口", "Server loopback port")
+            } else if direction {
                 tr("服务器对外端口", "Public server port")
             } else {
                 tr("服务器服务", "Server service")
             };
             area = area.push(
                 row![
+                    button(text("SSH").size(13))
+                        .style(if self.direct {
+                            primary_style
+                        } else {
+                            secondary_style
+                        })
+                        .on_press(Msg::Direct(true)),
+                    button(text("FRP").size(13))
+                        .style(if self.direct {
+                            secondary_style
+                        } else {
+                            primary_style
+                        })
+                        .on_press(Msg::Direct(false)),
                     text_input(hint, &self.local)
                         .size(13)
                         .style(input_style)
@@ -1123,6 +1155,17 @@ mod tests {
         p.update(Msg::Local(here.to_string()), HOST, &both_tools());
         p.update(Msg::Remote(there.to_string()), HOST, &both_tools());
         p.update(Msg::Submit, HOST, &both_tools()).remove(0)
+    }
+
+    #[test]
+    fn frp_direct_needs_no_tools_and_copies_loopback_on_both_sides() {
+        let mut p = Panel::default();
+        p.update(Msg::Direct(true), HOST, &Value::Null);
+        assert_eq!(add(&mut p, 3001, 9001, false)["direct"], true);
+        let card = &p.cards[0];
+        assert!(p.check_reverse(card, &Value::Null).is_ok());
+        assert_eq!(card.endpoint(false, HOST), "127.0.0.1:9001");
+        assert_eq!(card.endpoint(true, HOST), "127.0.0.1:3001");
     }
 
     #[test]

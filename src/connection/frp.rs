@@ -1,5 +1,5 @@
 //! Native FRP component. Only the desktop picker can select a local executable.
-//! Each mapping owns a private frpc/frps pair. The multiplexed control link
+//! FRP mappings own a private frpc/frps pair. The multiplexed control link
 //! uses standard SSH forwarding on loopback, including when the PC is behind NAT.
 use super::{Emit, Session, Storage, client, tr};
 use crate::store::FrpPaths;
@@ -54,8 +54,15 @@ printf 'REEF_FRP_DONE\n'
 type Link = Channel<client::Msg>;
 type ForwardRequest<T> = std::pin::Pin<Box<dyn Future<Output = Result<T, russh::Error>> + Send>>;
 
+mod direct;
+
+enum Listener {
+    Control(oneshot::Sender<Link>),
+    Direct(mpsc::Sender<Link>),
+}
+
 #[derive(Clone, Default)]
-pub(super) struct Forwards(Arc<Mutex<HashMap<u32, oneshot::Sender<Link>>>>);
+pub(super) struct Forwards(Arc<Mutex<HashMap<u32, Listener>>>);
 
 impl Forwards {
     pub(super) async fn accept(
@@ -73,12 +80,19 @@ impl Forwards {
         {
             return;
         }
-        let tx = self.0.lock().unwrap().remove(&port);
+        let accepted = {
+            let mut listeners = self.0.lock().unwrap();
+            match listeners.get(&port) {
+                Some(Listener::Direct(tx)) => tx.try_send(ch).is_ok(),
+                _ => match listeners.remove(&port) {
+                    Some(Listener::Control(tx)) => tx.send(ch).is_ok(),
+                    _ => false,
+                },
+            }
+        };
         // Dropping the reply rejects a late connection. Never await a channel
         // write from inside the SSH handler that drains that same queue.
-        if let Some(tx) = tx
-            && tx.send(ch).is_ok()
-        {
+        if accepted {
             reply.accept().await;
         }
     }
@@ -647,7 +661,11 @@ async fn connect(
             .filter(|p| *p != 0)
             .context("Invalid SSH forwarding port")?;
         let (tx, rx) = oneshot::channel();
-        forwards.0.lock().unwrap().insert(assigned, tx);
+        forwards
+            .0
+            .lock()
+            .unwrap()
+            .insert(assigned, Listener::Control(tx));
         pair.start(session, path, remote, &map.config(false, port, &key), false)
             .await?;
         let link = client_connection(pair, false, rx).await?;
@@ -663,7 +681,7 @@ async fn run(
     forwards: &Forwards,
     map: Mapping,
     tools: (PathBuf, String),
-    mut visible: watch::Receiver<bool>,
+    visible: watch::Receiver<bool>,
     emit: &Emit,
 ) -> Result<()> {
     let deadline = Instant::now() + START;
@@ -690,6 +708,27 @@ async fn run(
     let local = pair.local.as_mut().unwrap().0.stdout.as_mut().unwrap();
     let remote = pair.remote.as_mut().unwrap();
     let mut buffer = [0; 4096];
+    let rates = traffic(id, visible, &up, &down, emit);
+    tokio::pin!(rates);
+    loop {
+        tokio::select! {
+            result = &mut transfer => return result,
+            result = &mut rates => return result,
+            n = local.read(&mut buffer) => if n? == 0 { bail!(tr("本地 frp 已退出","Local frp exited")); },
+            event = remote.wait() => if matches!(event, None | Some(ChannelMsg::Eof | ChannelMsg::Close | ChannelMsg::Failure | ChannelMsg::ExitStatus { .. } | ChannelMsg::ExitSignal { .. })) {
+                bail!(tr("远端 frp 已退出","Remote frp exited"));
+            },
+        }
+    }
+}
+
+async fn traffic(
+    id: u64,
+    mut visible: watch::Receiver<bool>,
+    up: &AtomicU64,
+    down: &AtomicU64,
+    emit: &Emit,
+) -> Result<()> {
     let mut last = Instant::now();
     let mut sample =
         tokio::time::interval_at(last + Duration::from_secs(1), Duration::from_secs(1));
@@ -700,11 +739,6 @@ async fn run(
     let mut observing = *visible.borrow_and_update();
     loop {
         tokio::select! {
-            result = &mut transfer => return result,
-            n = local.read(&mut buffer) => if n? == 0 { bail!(tr("本地 frp 已退出","Local frp exited")); },
-            event = remote.wait() => if matches!(event, None | Some(ChannelMsg::Eof | ChannelMsg::Close | ChannelMsg::Failure | ChannelMsg::ExitStatus { .. } | ChannelMsg::ExitSignal { .. })) {
-                bail!(tr("远端 frp 已退出","Remote frp exited"));
-            },
             changed = visible.changed() => {
                 changed?;
                 observing = *visible.borrow_and_update();
@@ -722,7 +756,7 @@ async fn run(
                 let secs = (now - last).as_secs_f64().max(0.001);
                 last = now;
                 let rate = |counter: &AtomicU64| counter.swap(0,Ordering::Relaxed) as f64 * 8.0 / (1000.0*secs);
-                let (up, down) = (rate(&up), rate(&down));
+                let (up, down) = (rate(up), rate(down));
                 if !idle || up != 0.0 || down != 0.0 {
                     emit(json!({"type":"frp","state":"traffic","mapping":id,"up":up,"down":down}));
                 }
@@ -922,13 +956,18 @@ pub(super) async fn serve(
                 let (session, forwards, emit) = (session.clone(), forwards.clone(), emit.clone());
                 let tools = map.tools(store.clone(), account.to_owned(), paths.subscribe());
                 let observing = visible.subscribe();
+                let direct = cmd["direct"] == true;
                 tasks.spawn(async move {
                     let mut pair = Pair::default();
                     let result = tokio::select! {
                         biased;
                         _ = stop => Ok(()),
                         result = async {
-                            run(&mut pair, &session, &forwards, map, tools.await?, observing, &emit).await
+                            if direct {
+                                direct::run(&mut pair, &session, &forwards, map, observing, &emit).await
+                            } else {
+                                run(&mut pair, &session, &forwards, map, tools.await?, observing, &emit).await
+                            }
                         } => result,
                     };
                     let closed = timeout(Duration::from_secs(5),pair.close(&session,&forwards)).await;

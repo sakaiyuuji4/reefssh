@@ -23,6 +23,7 @@ use tokio::{
 const WAIT: Duration = Duration::from_secs(15);
 const PASSWORD: &str = "local-test-42";
 
+mod direct;
 mod live;
 mod queue;
 mod safe_save;
