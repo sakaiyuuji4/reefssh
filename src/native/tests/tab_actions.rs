@@ -1,6 +1,141 @@
 use super::*;
 
 #[test]
+fn split_terminals_drop_old_inputs_when_the_background_side_reconnects() {
+    let (mut app, rx) = client();
+    app.profiles[0].auth_method = AuthMethod::Agent;
+    let other = connect(&mut app);
+    let active = connect(&mut app);
+    step(&mut app, Msg::TabAction(other, TabAction::Split));
+    assert_eq!(app.split, Some([active, other]));
+    drop_network(&mut app, other);
+    assert_eq!(app.split, None);
+    let due = app.sessions[&other].retry.at.unwrap();
+    app.retry_due(due);
+    assert_eq!(app.active, active);
+    assert!(!app.sessions.contains_key(&other));
+    rx.try_iter().for_each(drop);
+    step(
+        &mut app,
+        Msg::CommandBar(other, Box::new(Msg::Line("stale".into()))),
+    );
+    step(
+        &mut app,
+        Msg::Terminal(other, terminal::Msg::Commit("stale".into())),
+    );
+    assert!(app.sessions[&active].line.is_empty());
+    assert!(!rx.try_iter().any(|m| m["op"] == "input"));
+}
+
+#[test]
+fn split_terminals_route_resize_input_and_late_messages_to_the_correct_session() {
+    let (mut app, rx) = client();
+    let left = connect(&mut app);
+    assert!(!app.tab_action_enabled(left, TabAction::Split));
+    let right = connect(&mut app);
+    step(&mut app, Msg::Tab(left));
+    rx.try_iter().for_each(drop);
+    step(&mut app, Msg::TabAction(right, TabAction::Split));
+    assert_eq!(app.split, Some([left, right]));
+    assert_eq!(app.active, left);
+    let mut renderer = iced::Renderer::new(ui_font(), iced::Pixels(14.));
+    let mut cache = Cache::new();
+    layout_frame(&mut app, &mut renderer, &mut cache);
+    let sent: Vec<_> = rx.try_iter().collect();
+    for id in [left, right] {
+        let (cols, rows) = app.sessions[&id].term.size();
+        assert!(cols > 10 && cols < 95 && rows > 2);
+        assert!(sent.iter().any(|m| m["op"] == "resize"
+            && m["id"] == id
+            && m["cols"] == cols
+            && m["rows"] == rows));
+    }
+    assert!(
+        !sent
+            .iter()
+            .any(|m| m["op"] == "connect" || m["op"] == "close")
+    );
+    // Click inside the second terminal, without touching its tab or title.
+    let mut ui = UserInterface::build(app.view(), app.size, cache, &mut renderer);
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(Point::new(1090., 160.)),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    cache = ui.into_cache();
+    for msg in messages {
+        step(&mut app, msg);
+    }
+    assert_eq!(app.active, right);
+    assert_eq!(app.split, Some([left, right]));
+    assert_eq!(app.sessions[&left].sampling.0, "background");
+    assert_eq!(app.sessions[&right].sampling.0, "summary");
+    step(
+        &mut app,
+        Msg::CommandBar(left, Box::new(Msg::Line("stale".into()))),
+    );
+    assert!(app.sessions[&right].line.is_empty());
+    step(
+        &mut app,
+        Msg::Terminal(left, terminal::Msg::Commit("stale".into())),
+    );
+    app.receive(json!({"type":"paste","id":left,"text":"stale"}));
+    step(
+        &mut app,
+        Msg::Terminal(right, terminal::Msg::Commit("ok".into())),
+    );
+    let keys: Vec<_> = rx.try_iter().filter(|m| m["op"] == "input").collect();
+    assert_eq!(keys, [json!({"op":"input","id":right,"data":"ok"})]);
+    let split_width = app.sessions[&right].term.size().0;
+    step(&mut app, Msg::TabAction(right, TabAction::Unsplit));
+    assert_eq!(app.split, None);
+    layout_frame(&mut app, &mut renderer, &mut cache);
+    assert!(app.sessions[&right].term.size().0 > split_width);
+    assert_eq!(app.pages, [left, right]);
+}
+
+#[test]
+fn split_terminals_dissolve_on_disconnect_reconnect_and_other_tab_selection() {
+    let (mut app, rx) = client();
+    let first = connect(&mut app);
+    let other = connect(&mut app);
+    let last = connect(&mut app);
+    step(&mut app, Msg::TabAction(last, TabAction::Split));
+    assert_eq!(app.split, Some([last, other]));
+    step(&mut app, Msg::Tab(first));
+    assert!(app.split.is_none());
+    step(&mut app, Msg::TabAction(last, TabAction::Split));
+    step(&mut app, Msg::Close(first));
+    assert_eq!(app.active, last);
+    assert!(app.split.is_none());
+    step(&mut app, Msg::TabAction(other, TabAction::Split));
+    step(&mut app, Msg::TabAction(last, TabAction::Disconnect));
+    assert!(app.split.is_none());
+    assert_eq!(app.active, last);
+    assert!(!app.tab_action_enabled(other, TabAction::Split));
+    step(&mut app, Msg::Reconnect);
+    let replacement = app.active;
+    assert_ne!(replacement, last);
+    app.receive(json!({"type":"ready","id":replacement}));
+    assert!(app.split.is_none());
+    step(&mut app, Msg::TabAction(other, TabAction::Split));
+    app.receive(json!({"type":"closed","id":other}));
+    assert!(app.split.is_none());
+    assert_eq!(app.active, replacement);
+    step(
+        &mut app,
+        Msg::Terminal(other, terminal::Msg::Commit("old".into())),
+    );
+    assert!(!rx.try_iter().any(|m| m["op"] == "input"));
+}
+
+#[test]
 fn duplicate_uses_the_clicked_profile_and_a_fresh_transport() {
     let (mut app, rx) = client();
     let first = connect(&mut app);

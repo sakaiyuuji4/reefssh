@@ -47,6 +47,8 @@ From v0.5.3 onward, select **Check for updates** in Settings. ReefSSH checks sta
 
 **Server tabs in the [source build](#build-from-source)** · Right-click a tab and choose **Duplicate tab** to open a separate SSH session on the same server. **Disconnect** keeps the tab and its terminal output. **Connect** becomes available after disconnection. **Close other tabs** keeps the tab you right-clicked. **Close all tabs** returns to Quick connect without quitting ReefSSH.
 
+**Split terminal** · With two connected tabs, right-click the second tab and select **Split terminal**. Click a pane to direct input to that session. **Exit split** keeps both sessions open.
+
 ### Authentication
 
 Right-click a server and choose **Edit** to change how it connects. Existing profiles keep their original password or private key setting.

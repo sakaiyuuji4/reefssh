@@ -327,6 +327,7 @@ enum Msg {
     PreviewExported(Option<String>),
     Update(updates::Msg),
     Dialog(u64, Box<Msg>),
+    CommandBar(u64, Box<Msg>),
     Tick,
     Resize(Size),
     Key(keyboard::Event, bool),
@@ -389,6 +390,7 @@ struct App {
     profiles: Vec<Profile>,
     pages: Vec<u64>,
     active: u64,
+    split: Option<[u64; 2]>,
     sequence: u64,
     sessions: BTreeMap<u64, Session>,
     plugins: plugins::Plugins,
@@ -451,6 +453,7 @@ impl App {
             profiles: Vec::new(),
             pages: vec![1],
             active: 1,
+            split: None,
             sequence: 1,
             sessions: Default::default(),
             plugins: Default::default(),
@@ -579,7 +582,10 @@ impl App {
                 self.close_plugin_terminal();
             }
             self.active = id;
-            self.full = false;
+            if !self.in_split(id) {
+                self.split = None;
+                self.full = false;
+            }
             self.panel = None;
             self.focus_terminal();
         }
@@ -640,6 +646,9 @@ impl App {
         self.send(id, cmd);
     }
     fn remove_session(&mut self, id: u64) {
+        if self.in_split(id) {
+            self.split = None;
+        }
         if self
             .plugin_terminal
             .as_ref()
@@ -659,13 +668,16 @@ impl App {
         }
     }
     fn close_tab(&mut self, id: u64) {
+        let peer = self
+            .split
+            .and_then(|pair| pair.into_iter().find(|&p| p != id));
         self.remove_session(id);
         if let Some(i) = self.pages.iter().position(|p| *p == id) {
             self.pages.remove(i);
             if self.pages.is_empty() {
                 self.blank()
             } else if id == self.active {
-                self.activate(self.pages[i.min(self.pages.len() - 1)]);
+                self.activate(peer.unwrap_or(self.pages[i.min(self.pages.len() - 1)]));
             }
         }
     }
@@ -1486,6 +1498,11 @@ impl App {
                             && (s.phase == Phase::Ready || s.retry.attempt > 0);
                         s.frp.disconnected();
                         s.phase = Phase::Closed;
+                        // Keep focus on a disconnected tab. Never send the
+                        // user's next keystrokes to the surviving connection.
+                        if self.split.is_some_and(|pair| pair.contains(&id)) {
+                            self.split = None;
+                        }
                         if self
                             .plugin_terminal
                             .as_ref()
@@ -1742,6 +1759,12 @@ impl App {
         let msg = match msg {
             Msg::Dialog(id, action) if self.prompt.is_some() && id == self.prompt_id => *action,
             Msg::Dialog(..) => return Task::none(),
+            Msg::CommandBar(id, action)
+                if id == self.active && self.panel.is_none() && self.prompt.is_none() =>
+            {
+                *action
+            }
+            Msg::CommandBar(..) => return Task::none(),
             msg => msg,
         };
         if matches!(self.prompt, Some(Prompt::Prefs))
@@ -2036,17 +2059,26 @@ impl App {
                 None => {}
             },
             Msg::PluginTerminal(id, m) => self.plugin_terminal_action(id, m),
-            Msg::Terminal(id, m) if sid == id => {
+            Msg::Terminal(id, m) if sid == id || self.in_split(id) => {
+                if matches!(m, terminal::Msg::Commit(_)) && (sid != id || !self.term_focus) {
+                    return Task::none();
+                }
                 if m.focuses() && self.prompt.is_none() {
-                    self.focus_terminal();
-                    self.panel = None;
+                    if sid != id {
+                        self.activate(id);
+                    } else {
+                        self.focus_terminal();
+                        self.panel = None;
+                    }
                 }
                 let flushed = matches!(m, terminal::Msg::FlushSync) && !self.low();
                 if let Some(s) = self.sessions.get_mut(&id) {
-                    out = s.term.update(m);
+                    let mut commands = s.term.update(m);
                     if flushed && !s.term.busy() {
-                        out.extend(s.files.shell_prompt());
+                        commands.extend(s.files.shell_prompt());
                     }
+                    // Both panes resize, flush and receive mouse events.
+                    self.dispatch(id, commands);
                 }
             }
             Msg::Files(id, m) if sid == id => {

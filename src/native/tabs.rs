@@ -5,6 +5,8 @@ pub(super) enum TabAction {
     Duplicate,
     Disconnect,
     Connect,
+    Split,
+    Unsplit,
     Close,
     CloseOthers,
     CloseAll,
@@ -31,6 +33,33 @@ impl Close {
 }
 
 impl App {
+    pub(super) fn in_split(&self, id: u64) -> bool {
+        self.split.is_some_and(|panes| panes.contains(&id))
+    }
+
+    // Right-click a different tab to pick it explicitly. On the active tab
+    // prefer the next connected tab, falling back to the previous one.
+    fn split_pair(&self, id: u64) -> Option<[u64; 2]> {
+        let ready = |id: &u64| {
+            self.sessions
+                .get(id)
+                .is_some_and(|s| s.phase == Phase::Ready)
+        };
+        if !ready(&self.active) || !ready(&id) || self.in_split(id) {
+            return None;
+        }
+        let other = if id != self.active {
+            id
+        } else {
+            let i = self.pages.iter().position(|&p| p == id)?;
+            *self.pages[i + 1..]
+                .iter()
+                .chain(self.pages[..i].iter().rev())
+                .find(|p| ready(p))?
+        };
+        Some([self.active, other])
+    }
+
     pub(super) fn tab_action_enabled(&self, id: u64, action: TabAction) -> bool {
         if self.checking.is_some() || !self.pages.contains(&id) {
             return false;
@@ -42,6 +71,8 @@ impl App {
                 session.is_some_and(|s| s.phase != Phase::Closed || s.retry.at.is_some())
             }
             TabAction::Connect => session.is_some_and(|s| s.phase == Phase::Closed),
+            TabAction::Split => self.split_pair(id).is_some(),
+            TabAction::Unsplit => self.in_split(id),
             TabAction::Close => session.is_some() || self.pages.len() > 1,
             TabAction::CloseOthers => self.pages.len() > 1,
             TabAction::CloseAll => !self.sessions.is_empty() || self.pages.len() > 1,
@@ -98,6 +129,8 @@ impl App {
                 );
             }
             TabAction::Disconnect => self.request_close(Close::Disconnect(id)),
+            TabAction::Split => self.split = self.split_pair(id),
+            TabAction::Unsplit => self.split = None,
             TabAction::Close => self.request_close(Close::Tab(id)),
             TabAction::CloseOthers => self.request_close(Close::Others(id)),
             TabAction::CloseAll => self.request_close(Close::All),

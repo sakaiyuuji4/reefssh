@@ -650,6 +650,66 @@ impl canvas::Program<Msg> for MenuAnchor {
 }
 
 impl App {
+    fn terminal_pane(&self, id: u64, focus: bool) -> El<'_> {
+        let s = &self.sessions[&id];
+        let active = self.active == id;
+        let terminal = s
+            .term
+            .view_focused(active && focus)
+            .map(move |m| Msg::Terminal(id, m));
+        let screen = container(terminal).width(Fill).height(Fill).clip(true);
+        let Some([left, _]) = self.split else {
+            return screen.into();
+        };
+        let accent = if active {
+            color!(0x71e3ff)
+        } else {
+            color!(0xb5cbdf)
+        };
+        let title = row![
+            icon("Terminal", 15, accent),
+            text(format!(
+                "{}  ·  {}@{}:{}",
+                label(&s.profile),
+                s.profile.user,
+                s.profile.host,
+                s.profile.port
+            ))
+            .wrapping(text::Wrapping::None)
+            .size(13)
+            .color(accent),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(7);
+        let mut header = row![
+            button(container(title).width(Fill).clip(true))
+                .width(Fill)
+                .padding([4, 8])
+                .on_press(Msg::Tab(id))
+                .style(button::text)
+        ]
+        .align_y(Alignment::Center)
+        .height(28);
+        if id != left {
+            header = header.push(terminal_button(
+                tr("退出分屏", "Exit split"),
+                Msg::TabAction(id, TabAction::Unsplit),
+            ));
+        }
+        let header = container(header).width(Fill).style(move |_| {
+            bg(if active {
+                color!(0x225677)
+            } else {
+                color!(0x142f45)
+            })
+        });
+        column![header, screen]
+            .spacing(4)
+            .width(Fill)
+            .height(Fill)
+            .into()
+    }
+
     pub(super) fn view(&self) -> El<'_> {
         let id = self.active;
         let mut body = row![];
@@ -687,17 +747,28 @@ impl App {
         }
         let mut main = column![self.toolbar()];
         if let Some(s) = self.current() {
-            let terminal = s
-                .term
-                .view_focused(
-                    self.term_focus
-                        && !dimmed
-                        && self.panel.is_none()
-                        && !s.files.overlay_open()
-                        && !s.monitor.overlay_open(),
-                )
-                .map(move |m| Msg::Terminal(id, m));
-            let mut term_body = column![container(terminal).width(Fill).height(Fill).clip(true)];
+            let focus = self.term_focus
+                && !dimmed
+                && self.panel.is_none()
+                && !s.files.overlay_open()
+                && !s.monitor.overlay_open();
+            let terminal = if let Some([left, right]) = self.split {
+                row![
+                    self.terminal_pane(left, focus),
+                    container(space())
+                        .height(Fill)
+                        .width(1)
+                        .style(|_| bg(color!(0x476780))),
+                    self.terminal_pane(right, focus),
+                ]
+                .spacing(6)
+                .height(Fill)
+                .width(Fill)
+                .into()
+            } else {
+                self.terminal_pane(id, focus)
+            };
+            let mut term_body = column![terminal];
             if let Some(at) = s.retry.at {
                 let seconds = at
                     .saturating_duration_since(Instant::now())
@@ -755,7 +826,10 @@ impl App {
                     .color(LINE),
                 );
             }
-            term_body = term_body.push(self.command_bar(s));
+            let bar = self
+                .command_bar(s)
+                .map(move |m| Msg::CommandBar(id, Box::new(m)));
+            term_body = term_body.push(bar);
             main = main.push(
                 container(term_body.spacing(7))
                     .padding(Padding::new(13.).top(11.).bottom(12.))
@@ -1282,8 +1356,18 @@ impl App {
         if s.phase == Phase::Ready {
             input = input.on_input(Msg::Line).on_submit(Msg::Execute);
         }
+        let target: El<'_> = if let Some([left, _]) = self.split {
+            let side = if self.active == left {
+                tr("左侧", "Left")
+            } else {
+                tr("右侧", "Right")
+            };
+            text(side).size(13).color(color!(0x71e3ff)).into()
+        } else {
+            icon("Terminal", 17, color!(0x6bd5ff))
+        };
         let controls = row![
-            icon("Terminal", 17, color!(0x6bd5ff)),
+            target,
             mouse_area(input).on_press(Msg::FocusLine),
             terminal_tool(
                 "CornerDownLeft",
@@ -1571,8 +1655,21 @@ impl App {
                     tr("断开", "Disconnect"),
                 ))
                 .push(item(TabAction::Connect, "PlugZap", tr("连接", "Connect")))
+                .push(if self.in_split(id) {
+                    item(
+                        TabAction::Unsplit,
+                        "PanelLeft",
+                        tr("退出分屏", "Exit split"),
+                    )
+                } else {
+                    item(
+                        TabAction::Split,
+                        "PanelLeft",
+                        tr("终端分屏", "Split terminal"),
+                    )
+                })
                 .push(separator());
-            height += 3. * ROW + 2. * (1. + 2. * GAP);
+            height += 4. * ROW + 2. * (1. + 2. * GAP);
         }
         entries = entries
             .push(item(TabAction::Close, "X", tr("关闭", "Close")))
