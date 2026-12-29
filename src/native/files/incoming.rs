@@ -230,6 +230,27 @@ impl Files {
                 self.dialog = Some(Dialog::Editor(Box::new(Editor::new(m))));
                 return vec![json!({"op":"fileFocus","widget":"sftp-editor"})];
             }
+            "fileTail" => {
+                if let Some((token, id)) = self.tail
+                    && m["token"] == token
+                    && m["streamId"] == id
+                    && let Some(Dialog::Preview(p)) = &mut self.dialog
+                    && p.token == token
+                    && p.mode == "live"
+                    && p.stream.is_none()
+                {
+                    if m["done"] == true {
+                        // Resume from the last acknowledged byte. Only a new
+                        // preview or a verified rotation can re-enable tail.
+                        self.tail = None;
+                        p.tail_ready = false;
+                        return p.request(false);
+                    }
+                    let mut out = p.append(m);
+                    out.push(json!({"op":"fileTail","action":"ack","token":token,"streamId":id}));
+                    return out;
+                }
+            }
             "streamData" => {
                 if let Some(Dialog::Preview(p)) = &mut self.dialog
                     && p.stream.is_some()

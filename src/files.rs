@@ -23,6 +23,7 @@ const MAX_TEXT: usize = 2 * 1024 * 1024;
 const BOM: &str = "\u{feff}";
 
 mod segment;
+mod tail;
 pub(crate) use segment::replace_remote;
 
 fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str> {
@@ -1624,6 +1625,7 @@ struct Preview {
     more: bool,
     stamp: (Option<u32>, Option<u32>, Option<u32>),
     anchor: zeroize::Zeroizing<Vec<u8>>,
+    verify_anchor: bool,
     lines: segment::Lines,
 }
 
@@ -1638,6 +1640,7 @@ impl Preview {
             more: false,
             stamp: (None, None, None),
             anchor: Default::default(),
+            verify_anchor: false,
             lines: Default::default(),
         }
     }
@@ -1656,11 +1659,12 @@ impl Preview {
     }
 
     fn unchanged(&self, attrs: &FileAttributes) -> bool {
-        attrs.size == Some(self.end) && self.stamp == (attrs.mtime, attrs.uid, attrs.gid)
+        !self.verify_anchor
+            && attrs.size == Some(self.end)
+            && self.stamp == (attrs.mtime, attrs.uid, attrs.gid)
     }
 
-    fn remember(&mut self, text: &str) {
-        let bytes = text.as_bytes();
+    fn remember(&mut self, bytes: &[u8]) {
         let suffix = &bytes[bytes.len().saturating_sub(64)..];
         let discard = (self.anchor.len() + suffix.len()).saturating_sub(64);
         self.anchor.drain(..discard);
@@ -1735,7 +1739,8 @@ impl Preview {
         }
         self.end = size;
         self.stamp = (attrs.mtime, attrs.uid, attrs.gid);
-        self.remember(&text);
+        self.verify_anchor = false;
+        self.remember(text.as_bytes());
         Ok((text, reset))
     }
 }
@@ -1821,7 +1826,13 @@ async fn preview(
         ))?;
     let (text, reset) =
         result.map_err(|_| file_error(FileAction::ReadPreview, SftpError::Timeout))??;
-    let response = cursor.response(&text, reset);
+    let mut response = cursor.response(&text, reset);
+    // Retry a stopped tail only for a confirmed rotation. Some servers emit
+    // stderr and immediately exit on an unsupported -F. Never loop on that.
+    let rotated = reset && current.as_ref().is_some_and(|p| p.verify_anchor);
+    if (start || rotated) && tail::eligible(&cursor) {
+        response["tailReady"] = true.into();
+    }
     *current = Some(cursor);
     Ok(response)
 }
@@ -1835,19 +1846,25 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
 ) {
     let mut edits = segment::Edits::default();
     let mut preview_cursor = None;
+    let mut follower = tail::Follower::default();
     let mut cwd = String::from("/");
     // The initial failure has already been reported. Keep the receiver alive
     // and wait for an explicit request instead of retrying in a loop.
-    let mut next = if channel.is_some() {
-        Some(json!({"op":"list", "path":"."}))
-    } else {
-        rx.recv().await
-    };
-    while let Some(cmd) = next {
+    let mut initial = channel.is_some().then(|| json!({"op":"list", "path":"."}));
+    loop {
+        let cmd = if let Some(cmd) = initial.take() {
+            cmd
+        } else if let Some(cmd) = follower
+            .next_command(&mut rx, session, &mut preview_cursor, &dispatch)
+            .await
+        {
+            cmd
+        } else {
+            break;
+        };
         let op = cmd["op"].as_str().unwrap_or_default();
         if matches!(op, "saveSegment" | "cancelSegment") {
             edits.handle(session, &dispatch, preview_cursor.as_ref(), cmd);
-            next = rx.recv().await;
             continue;
         }
         let emit = |mut event: Value| {
@@ -1983,7 +2000,6 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
                 let _ = timeout(Duration::from_secs(1), old.close()).await;
             }
         }
-        next = rx.recv().await;
     }
     if let Some(sftp) = channel {
         let _ = sftp.close().await;

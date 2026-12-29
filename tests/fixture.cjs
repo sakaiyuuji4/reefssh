@@ -97,6 +97,27 @@ const logLines = (start, count, tag = 'line') =>
   Buffer.from(Array.from({ length: count }, (_, i) => tag + ' ' + (start + i) + '\n').join(''));
 let logCount = 12345;
 let previewBytes = 0;
+let liveTail, rejectTail = false;
+let tailStarts = 0, tailStops = 0;
+function startTail(ch) {
+  let input = '';
+  ch.on('data', (buf) => {
+    input += buf;
+    const [offset, path, end] = input.split('\n');
+    if (end === undefined) return;
+    if (path !== previewPath || !/^[1-9]\d*$/.test(offset) || liveTail) return ch.end();
+    liveTail = ch;
+    ch.write('REEF_');
+    ch.write('TAIL_V1\n');
+    const data = files.get(path).data.subarray(Number(offset) - 1);
+    ch.write(data.subarray(0, 1));
+    ch.write(data.subarray(1));
+  });
+  ch.once('close', () => {
+    if (liveTail === ch) liveTail = undefined;
+    tailStops++;
+  });
+}
 put(previewPath, logLines(1, logCount)).mode = 0o100444;
 put('/tmp/denied.txt', 'not readable\n').mode = 0o100000;
 function updateLog(action) {
@@ -113,6 +134,15 @@ function updateLog(action) {
     put(previewPath, logLines(1, logCount, 'roll')).mode = file.mode;
   }
   files.get(previewPath).mtime = file.mtime + 1;
+  if (liveTail) {
+    if (action.startsWith('append')) {
+      const count = action === 'append' ? 2 : 20000;
+      liveTail.write(logLines(logCount - count + 1, count));
+    } else {
+      liveTail.stderr.write('file replaced\n');
+      liveTail.write(files.get(previewPath).data);
+    }
+  }
   console.log(JSON.stringify({ lines: logCount }));
 }
 const attrs = (f) => ({
@@ -697,6 +727,12 @@ function server(hostKey) {
           sftpServer(ok());
         });
         session.on('exec', (ok, no, info) => {
+          if (info.command.startsWith('# REEFSSH_FILE_TAIL_V1\n')) {
+            tailStarts++;
+            if (rejectTail || info.command.includes(previewPath) ||
+                !info.command.includes('tail -F -c "+$offset" -- "$file"')) return no();
+            return startTail(ok());
+          }
           if (info.command.startsWith("sh -c '# unitlogs fixture\n' -- terminal ")) {
             if (!info.command.endsWith("target=" + "a".repeat(64) + " name=api shell=sh root=0"))
               return no();
@@ -824,6 +860,17 @@ control.on('line', (line) => {
     console.log(JSON.stringify({armed: true}));
   }
   if (line === 'preview-reads') console.log(JSON.stringify({ bytes: previewBytes }));
+  if (line === 'tail-state') console.log(JSON.stringify({ active: !!liveTail, starts: tailStarts, stops: tailStops }));
+  if (line === 'tail-reject') { rejectTail = true; console.log('{}'); }
+  if (line === 'tail-drop') { liveTail.end(); console.log('{}'); }
+  if (line === 'tail-prefix' || line === 'tail-suffix') {
+    const message = Buffer.from('中文日志 🐳\r\n');
+    const part = line === 'tail-prefix' ? message.subarray(0, 5) : message.subarray(5);
+    const log = files.get(previewPath);
+    log.data = Buffer.concat([log.data, part]);
+    if (liveTail) liveTail.write(part);
+    console.log('{}');
+  }
   if (line === 'edit-reject') rejectEditPublish = true;
   if (line.startsWith('fault:')) {
     saveFault = line.slice(6);

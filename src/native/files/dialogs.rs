@@ -245,6 +245,7 @@ pub(super) struct Preview {
     trimmed: bool,
     size: usize,
     pub interval: Duration,
+    pub tail_ready: bool,
     behind_since: Option<Instant>,
 }
 
@@ -276,6 +277,7 @@ impl Preview {
             trimmed: false,
             size: 0,
             interval: IDLE,
+            tail_ready: false,
             behind_since: None,
         }
     }
@@ -329,6 +331,9 @@ impl Preview {
         }
         self.pending = false;
         self.checked = true;
+        if m["tailReady"] == true {
+            self.tail_ready = true;
+        }
         self.more = m["more"] == true;
         if self.mode == "live" {
             // The tick is also the render budget. Never chain unbounded reads

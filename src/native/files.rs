@@ -137,6 +137,7 @@ pub struct Files {
     partial: bool,
     token: u64,
     stream_id: u64,
+    tail: Option<(u64, u64)>,
     cd_pid: Option<u32>,
     disconnected: bool,
     open_pending: Option<(u64, String)>,
@@ -316,9 +317,37 @@ impl Files {
 
     pub fn live_interval(&self) -> Option<Duration> {
         match &self.dialog {
-            Some(Dialog::Preview(p)) if self.following() => Some(p.interval),
+            Some(Dialog::Preview(p)) if self.following() && self.tail.is_none() => Some(p.interval),
             _ => None,
         }
+    }
+
+    // Reconcile after navigation as well as file events. Only the foreground
+    // reader can own a tail process. A new preview always has a fresh token.
+    pub fn sync_tail(&mut self, visible: bool) -> Vec<Value> {
+        let desired = match &self.dialog {
+            Some(Dialog::Preview(p))
+                if visible && self.following() && p.tail_ready && !p.pending && !p.more =>
+            {
+                Some(p.token)
+            }
+            _ => None,
+        };
+        if desired == self.tail.map(|(token, _)| token) {
+            return vec![];
+        }
+        let mut events = vec![];
+        if let Some((token, id)) = self.tail.take() {
+            events.push(json!({"op":"fileTail","action":"stop","token":token,"streamId":id}));
+        }
+        if let Some(token) = desired {
+            self.stream_id = self.stream_id.wrapping_add(1);
+            self.tail = Some((token, self.stream_id));
+            events.push(
+                json!({"op":"fileTail","action":"start","token":token,"streamId":self.stream_id}),
+            );
+        }
+        events
     }
 
     pub fn dismiss(&mut self) {
@@ -357,6 +386,7 @@ impl Files {
         if let Some(Dialog::Preview(p)) = &mut self.dialog
             && p.mode == "live"
             && p.stream.is_none()
+            && self.tail.is_none()
         {
             return p.request(false);
         }

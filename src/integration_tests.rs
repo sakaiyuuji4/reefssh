@@ -266,6 +266,20 @@ impl Harness {
         reply
     }
 
+    async fn tail_state(&mut self, active: bool) -> Value {
+        timeout(WAIT, async {
+            loop {
+                let state = self.fixture("tail-state").await;
+                if state["active"] == active {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("tail channel did not change state")
+    }
+
     async fn transfer_until(&mut self, state: &str, min_done: u64) -> Value {
         self.transfer_event("download", state, min_done).await
     }
@@ -1147,6 +1161,134 @@ async fn sftp_preview_rejects_unread_stale_and_concurrently_edited_lines() {
         assert_eq!(error["token"], requested);
         assert_eq!(h.fixture("edit-snapshot").await, expected);
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn file_tail_streams_bursts_without_sftp_and_recovers_after_exit() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    let initial = h.preview("live", 8, true).await;
+    assert_eq!(initial["tailReady"], true);
+    let before = h.fixture("preview-reads").await;
+    // Write during the handoff and send a forged path that must be ignored.
+    h.fixture("append").await;
+    h.send(json!({"op":"fileTail","action":"start","token":8,"streamId":1,"path":"/tmp/other"}));
+    let first = h.event("fileTail").await;
+    assert_eq!(first["text"], log_lines(12346, 12347));
+    let ack = json!({"op":"fileTail","action":"ack","token":8,"streamId":1});
+    h.send(ack.clone());
+    for _ in 0..5 {
+        h.fixture("append-burst").await;
+    }
+    let expected = log_lines(12348, 112347);
+    let mut all = String::new();
+    let mut frames = 0;
+    while all.len() < expected.len() {
+        let event = h.event("fileTail").await;
+        let chunk = event["text"].as_str().unwrap();
+        assert!(!chunk.is_empty() && chunk.len() <= 256 * 1024);
+        all.push_str(chunk);
+        frames += 1;
+        h.send(ack.clone());
+    }
+    assert_eq!(all, expected);
+    assert_eq!(h.fixture("preview-reads").await, before);
+    eprintln!("100000 live rows over SSH in {frames} batches, no additional SFTP reads");
+    h.fixture("tail-drop").await;
+    assert_eq!(h.event("fileTail").await["done"], true);
+    h.fixture("append").await;
+    assert_eq!(
+        h.preview("live", 8, false).await["text"],
+        log_lines(112348, 112349)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn file_tail_carries_split_utf8_across_batches_and_sftp_fallback() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    h.preview("live", 8, true).await;
+    h.send(json!({"op":"fileTail","action":"start","token":8,"streamId":1}));
+    h.tail_state(true).await;
+    let ack = json!({"op":"fileTail","action":"ack","token":8,"streamId":1});
+    for via_sftp in [false, true] {
+        h.fixture("tail-prefix").await;
+        assert_eq!(h.event("fileTail").await["text"], "中");
+        h.send(ack.clone());
+        if via_sftp {
+            h.fixture("tail-drop").await;
+            assert_eq!(h.event("fileTail").await["done"], true);
+            h.tail_state(false).await;
+            h.fixture("tail-suffix").await;
+            assert_eq!(h.preview("live", 8, false).await["text"], "文日志 🐳\r\n");
+        } else {
+            h.fixture("tail-suffix").await;
+            assert_eq!(h.event("fileTail").await["text"], "文日志 🐳\r\n");
+            h.send(ack.clone());
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn file_tail_stops_replays_unacknowledged_data_and_resyncs_rotated_logs() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    h.preview("live", 8, true).await;
+    let control = |id, action| json!({"op":"fileTail","action":action,"token":8,"streamId":id});
+    h.send(control(1, "start"));
+    h.tail_state(true).await;
+    h.fixture("append").await;
+    assert_eq!(h.event("fileTail").await["text"], log_lines(12346, 12347));
+    h.send(control(1, "stop"));
+    assert_eq!(h.tail_state(false).await["stops"], 1);
+    h.send(control(2, "start"));
+    h.send(control(1, "stop"));
+    assert_eq!(h.event("fileTail").await["text"], log_lines(12346, 12347));
+    h.send(control(2, "ack"));
+    h.fixture("rotate-preview").await;
+    let end = h.event("fileTail").await;
+    assert_eq!(end["done"], true);
+    let page = h.preview("live", 8, false).await;
+    assert_eq!(page["reset"], true);
+    assert_eq!(page["tailReady"], true);
+    assert_eq!(
+        page["text"],
+        log_lines(12328, 12347).replace("line", "roll")
+    );
+    h.tail_state(false).await;
+    h.send(control(3, "start"));
+    h.tail_state(true).await;
+    h.send(control(3, "stop"));
+    assert_eq!(h.tail_state(false).await["stops"], 3);
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn file_tail_rejects_static_previews_and_falls_back_on_denied_exec_or_bad_overlap() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    let start = |token| json!({"op":"fileTail","action":"start","token":token,"streamId":1});
+    assert_ne!(h.preview("head", 1, true).await["tailReady"], true);
+    assert_eq!(h.request(start(1), "fileTail").await["done"], true);
+    assert_eq!(h.tail_state(false).await["starts"], 0);
+    h.preview("live", 2, true).await;
+    h.fixture("rotate-preview").await;
+    assert_eq!(h.request(start(2), "fileTail").await["done"], true);
+    assert_eq!(h.preview("live", 2, false).await["reset"], true);
+    h.fixture("tail-reject").await;
+    assert_eq!(h.request(start(2), "fileTail").await["done"], true);
+    h.fixture("append").await;
+    let fallback = h.preview("live", 2, false).await;
+    assert_eq!(fallback["text"], log_lines(12346, 12347));
+    assert_ne!(fallback["tailReady"], true);
+    assert_eq!(h.tail_state(false).await["starts"], 2);
 }
 
 #[tokio::test]

@@ -1964,6 +1964,18 @@ impl App {
             }
             self.plugins.tick(0, "");
         }
+        if sid != self.active
+            && let Some(s) = self.sessions.get_mut(&sid)
+        {
+            let commands = s.files.sync_tail(false);
+            self.dispatch(sid, commands);
+        }
+        let visible = self.bottom_visible();
+        if let Some(s) = self.sessions.get_mut(&self.active) {
+            let active = visible && s.phase == Phase::Ready && !s.monitor.overlay_open();
+            let commands = s.files.sync_tail(active);
+            self.dispatch(self.active, commands);
+        }
         self.sampling();
         Task::batch(std::mem::take(&mut self.tasks))
     }

@@ -927,6 +927,79 @@ fn directory_link_completion_releases_log_preview_only_for_the_current_open() {
 }
 
 #[test]
+fn file_tail_suspends_polling_keeps_horizontal_scroll_and_ignores_stale_frames() {
+    let mut f = files();
+    let token = f.preview_log("/srv/file.log".into())[0]["token"].clone();
+    let page = |text| {
+        json!({"type":"preview","token":token,"mode":"live",
+        "path":"/srv/file.log","text":text,"tailReady":true})
+    };
+    assert!(f.sync_tail(true).is_empty());
+    f.receive(&page("开始\n"));
+    let start = f.sync_tail(true);
+    let id = start[0]["streamId"].clone();
+    assert_eq!(start[0]["action"], "start");
+    assert!(f.sync_tail(true).is_empty());
+    assert!(f.live_interval().is_none() && f.tick().is_empty());
+    f.update(Msg::PreviewScroll {
+        x: 150.,
+        y: 0.,
+        rest: 0.,
+        width: 1500.,
+    });
+    let event = json!({"type":"fileTail","streamId":id,"token":token,"text":"[ERROR] 内容\n"});
+    let out = f.receive(&event);
+    assert_eq!(out[0]["verticalOnly"], true);
+    assert_eq!(out[1]["action"], "ack");
+    assert!(
+        matches!(&f.dialog, Some(Dialog::Preview(p)) if p.min_width == 1500.
+        && dialogs::preview_status(p) == tr("实时", "Live"))
+    );
+    assert!(f.update(Msg::More).is_empty());
+    assert_eq!(f.sync_tail(true)[0]["action"], "stop");
+    assert!(f.receive(&event).is_empty());
+    assert_eq!(f.update(Msg::More)[0]["op"], "preview");
+    assert!(f.sync_tail(true).is_empty());
+    f.receive(&page("暂停时写入\n"));
+    let resumed = f.sync_tail(true);
+    assert_ne!(resumed[0]["streamId"], id);
+    assert_eq!(f.sync_tail(false)[0]["action"], "stop");
+    let restarted = f.sync_tail(true);
+    assert_eq!(restarted[0]["action"], "start");
+    assert!(f.receive(&event).is_empty());
+    assert_eq!(exported(&mut f), "开始\n[ERROR] 内容\n暂停时写入");
+    f.dismiss();
+    assert_eq!(f.sync_tail(true)[0]["action"], "stop");
+    assert!(f.sync_tail(true).is_empty());
+}
+
+#[test]
+fn file_tail_failure_switches_to_adaptive_sftp_without_repeated_exec() {
+    let mut f = files();
+    let token = f.preview_log("/srv/file.log".into())[0]["token"].clone();
+    let mut page = json!({"type":"preview","token":token,"mode":"live",
+        "path":"/srv/file.log","text":"old","tailReady":true});
+    f.receive(&page);
+    let start = f.sync_tail(true);
+    let done = json!({"type":"fileTail","streamId":start[0]["streamId"],"token":token,"done":true});
+    let resume = f.receive(&done);
+    assert_eq!(resume[0]["op"], "preview");
+    assert_eq!(resume[0]["start"], false);
+    assert!(f.receive(&done).is_empty());
+    page["tailReady"] = Value::Null;
+    page["text"] = " and new\n".into();
+    f.receive(&page);
+    assert_eq!(exported(&mut f), "old and new");
+    assert!(f.sync_tail(true).is_empty());
+    assert_eq!(f.live_interval(), Some(Duration::from_millis(250)));
+    assert_eq!(f.tick()[0]["op"], "preview");
+    page["text"] = "".into();
+    f.receive(&page);
+    assert_eq!(f.live_interval(), Some(Duration::from_secs(1)));
+    assert!(f.sync_tail(true).is_empty());
+}
+
+#[test]
 fn live_preview_paces_reads_without_flashing_and_can_jump_to_the_remote_tail() {
     let (mut f, token) = open_preview("live", "initial\n", 0, false);
     let status = |f: &Files| {

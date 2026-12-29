@@ -161,9 +161,10 @@ impl Hub {
     pub fn handle_value(&mut self, mut cmd: Value) {
         let id = cmd["id"].as_u64().unwrap_or(0);
         let op = cmd["op"].as_str().unwrap_or_default().to_owned();
+        let stream_id = cmd["streamId"].as_u64();
         let preview_token = matches!(
             op.as_str(),
-            "preview" | "saveSegment" | "externalEdit" | "externalStop"
+            "preview" | "saveSegment" | "externalEdit" | "externalStop" | "fileTail"
         )
         .then(|| cmd["token"].as_u64());
         // Dispatch takes ownership of the command even if the queue is full.
@@ -198,6 +199,12 @@ impl Hub {
                 return;
             }
             if let Some(token) = preview_token {
+                if op == "fileTail" {
+                    (self.emit)(
+                        json!({"type":"fileTail","id":id,"token":token,"streamId":stream_id,"done":true}),
+                    );
+                    return;
+                }
                 (self.emit)(
                     json!({"type":"fileError","id":id,"op":op,"path":path,"token":token,"text":format!("{e:#}")}),
                 );

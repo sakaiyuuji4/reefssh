@@ -414,6 +414,45 @@ fn binary_log_stays_closed_and_shows_a_notice_without_retrying() {
     draw(&mut app, &mut renderer, &mut Cache::new(), "binary-notice");
 }
 #[test]
+fn file_tail_is_active_only_in_the_foreground_session() {
+    let (mut app, rx) = client();
+    let id = connect(&mut app);
+    let path = "/srv/service.log";
+    let cmd = app
+        .sessions
+        .get_mut(&id)
+        .unwrap()
+        .files
+        .preview_log(path.into());
+    let token = &cmd[0]["token"];
+    let batch = |event| Msg::Events(Arc::new(vec![event]));
+    step(
+        &mut app,
+        batch(json!({"id":id,"type":"preview","mode":"live","path":path,
+        "token":token,"text":"first\n","tailReady":true})),
+    );
+    let action = || rx.try_iter().find(|cmd| cmd["op"] == "fileTail").unwrap();
+    let start = action();
+    assert_eq!(start["action"], "start");
+    step(&mut app, Msg::Tick);
+    assert!(!rx.try_iter().any(|cmd| cmd["op"] == "preview"));
+    step(
+        &mut app,
+        batch(json!({"id":id,"type":"fileTail","token":token,
+        "streamId":start["streamId"],"text":"second\n"})),
+    );
+    assert_eq!(action()["action"], "ack");
+    step(&mut app, Msg::Plus);
+    assert_eq!(action()["action"], "stop");
+    step(&mut app, Msg::Tab(id));
+    let restart = action();
+    assert_eq!(restart["action"], "start");
+    assert_ne!(restart["streamId"], start["streamId"]);
+    step(&mut app, Msg::Files(id, files::Msg::Cancel));
+    assert_eq!(action()["action"], "stop");
+}
+
+#[test]
 fn preview_layout_without_window() {
     let (mut app, _rx) = client();
     let id = connect(&mut app);

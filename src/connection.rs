@@ -194,7 +194,9 @@ impl Connection {
         cmd: &Value,
     ) -> Self {
         let (tx, rx) = mpsc::channel(512);
-        let (ftx, frx) = mpsc::channel(16);
+        // A single live preview can have one unacknowledged frame and one
+        // stop in flight. Reserve both slots even under heavy file activity.
+        let (ftx, frx) = mpsc::channel(16 + 2);
         let (external, edit_rx) = mpsc::channel(4);
         let (transfers, transfer_rx) = mpsc::channel(32);
         let (tools, requests) = mpsc::channel(2);
@@ -401,8 +403,9 @@ impl Connection {
                 })?
             }
             "list" | "tree" | "open" | "mkdir" | "move" | "rename" | "createFile"
-            | "permissions" | "chmod" | "preview" | "externalEdit"
-                if self.settings.borrow().low_load =>
+            | "permissions" | "chmod" | "preview" | "externalEdit" | "fileTail"
+                if self.settings.borrow().low_load
+                    && (cmd["op"] != "fileTail" || cmd["action"] == "start") =>
             {
                 bail!(tr(
                     "请先退出低负载模式再浏览文件",
@@ -412,12 +415,20 @@ impl Connection {
             "checkDirectory" if self.settings.borrow().low_load => {}
             "checkDirectory" | "list" | "tree" | "open" | "save" | "mkdir" | "move" | "rename"
             | "createFile" | "permissions" | "chmod" | "preview" | "saveSegment"
-            | "cancelSegment" => self.file.try_send(cmd).map_err(|_| {
-                anyhow::anyhow!(tr(
-                    "SFTP 不可用或队列已满",
-                    "SFTP unavailable or request queue full"
-                ))
-            })?,
+            | "cancelSegment" | "fileTail" => {
+                let control = cmd["op"] == "fileTail"
+                    && matches!(cmd["action"].as_str(), Some("ack" | "stop"));
+                let unavailable = || {
+                    anyhow::anyhow!(tr(
+                        "SFTP 不可用或队列已满",
+                        "SFTP unavailable or request queue full"
+                    ))
+                };
+                if !control && self.file.capacity() <= 2 {
+                    return Err(unavailable());
+                }
+                self.file.try_send(cmd).map_err(|_| unavailable())?;
+            }
             "externalEdit" | "externalStop" => self.external.try_send(cmd).map_err(|_| {
                 anyhow::anyhow!(tr(
                     "本地编辑同步不可用或队列已满",
