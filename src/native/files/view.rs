@@ -740,6 +740,12 @@ impl Files {
             ),
             (tr("复制路径", "Copy path"), "Copy", "copy", true),
             (
+                tr("分析占用", "Disk usage"),
+                "Folder",
+                "directoryUsage",
+                ctx.dir && !ctx.link && (single || self.blank_context),
+            ),
+            (
                 tr("下载到本机", "Download"),
                 "Download",
                 "download",

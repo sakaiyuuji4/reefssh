@@ -109,7 +109,7 @@ impl Active {
     }
 }
 
-async fn close(channel: Channel<client::Msg>) {
+pub(super) async fn close(channel: Channel<client::Msg>) {
     let _ = timeout(Duration::from_millis(500), async {
         let _ = channel.eof().await;
         let _ = channel.signal(Sig::TERM).await;

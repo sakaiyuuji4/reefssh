@@ -1805,6 +1805,29 @@ async fn upload_rejects_conflicts_without_modifying_remote_file() {
 
 #[tokio::test]
 #[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn directory_usage_rejects_partial_totals() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    for path in ["/tmp", "/restricted"] {
+        let m = h
+            .request(
+                json!({"op":"directoryUsage","path":path,"token":3}),
+                "directoryUsage",
+            )
+            .await;
+        assert_eq!(m["path"], path);
+        assert_eq!(m["token"], 3);
+        if path == "/tmp" {
+            assert_eq!(m["bytes"], 1572864);
+        } else {
+            assert!(m["bytes"].is_null() && m["text"].is_string());
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
 async fn download_folder_respects_parallel_file_setting() {
     let mut h = Harness::new().await;
     h.connect(PASSWORD, false);

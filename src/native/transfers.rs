@@ -160,7 +160,7 @@ pub struct Transfers {
     forgetting: Option<String>,
 }
 
-fn bytes(count: u64) -> String {
+pub(super) fn bytes(count: u64) -> String {
     if count < 1024 {
         return format!("{count} B");
     }

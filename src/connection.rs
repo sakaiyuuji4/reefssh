@@ -464,7 +464,7 @@ impl Connection {
             "checkDirectory" if self.settings.borrow().low_load => {}
             "checkDirectory" | "list" | "tree" | "open" | "save" | "mkdir" | "move" | "rename"
             | "createFile" | "permissions" | "chmod" | "preview" | "saveSegment"
-            | "cancelSegment" | "fileTail" => {
+            | "cancelSegment" | "fileTail" | "directoryUsage" | "cancelUsage" => {
                 let control = cmd["op"] == "fileTail"
                     && matches!(cmd["action"].as_str(), Some("ack" | "stop"));
                 let unavailable = || {

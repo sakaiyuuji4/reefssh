@@ -1,5 +1,23 @@
 use super::*;
 
+#[test]
+fn directory_usage_is_explicit_and_ignores_stale_results() {
+    let mut f = files();
+    f.context = Some(Target::folder("/srv/目标".into()));
+    let req = f.update(Msg::Action("directoryUsage"));
+    assert_eq!(req[0]["path"], "/srv/目标");
+    assert_eq!(f.update(Msg::Cancel)[0]["op"], "cancelUsage");
+    f.context = Some(Target::folder("/srv/目标".into()));
+    let next = f.update(Msg::Action("directoryUsage"));
+    let mut reply =
+        json!({"type":"directoryUsage","path":"/srv/目标","bytes":2048,"token":req[0]["token"]});
+    f.receive(&reply);
+    assert!(matches!(f.dialog, Some(Dialog::Usage { result: None, .. })));
+    reply["token"] = next[0]["token"].clone();
+    f.receive(&reply);
+    assert!(matches!(f.dialog,Some(Dialog::Usage {result:Some(ref s),..}) if s=="2.0 KiB"));
+}
+
 fn files() -> Files {
     let mut f = Files::default();
     f.receive(&json!({"type":"files","path":"/srv","entries":[

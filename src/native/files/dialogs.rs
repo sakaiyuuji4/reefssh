@@ -27,6 +27,11 @@ pub(super) enum Dialog {
     },
     Move(Move),
     Mode(Permissions),
+    Usage {
+        path: String,
+        token: u64,
+        result: Option<String>,
+    },
     Editor(Box<Editor>),
     Preview(Preview),
 }
@@ -1036,6 +1041,24 @@ impl Files {
                 } else {
                     submit = Some((tr("移动", "Move"), Some(Msg::ConfirmMove)));
                 }
+            }
+            Dialog::Usage { path, result, .. } => {
+                close_label = if result.is_some() {
+                    tr("关闭", "Close")
+                } else {
+                    tr("取消", "Cancel")
+                };
+                panel = panel
+                    .push(title_line("Folder", tr("分析占用", "Disk usage")))
+                    .push(text(display(path)).size(13))
+                    .push(
+                        text(
+                            result
+                                .as_deref()
+                                .unwrap_or_else(|| tr("正在分析…", "Scanning…")),
+                        )
+                        .size(18),
+                    );
             }
             Dialog::Mode(perms) => {
                 panel = panel

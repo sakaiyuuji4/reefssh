@@ -787,6 +787,15 @@ function server(hostKey) {
             ch.once('close', () => console.log('terminal-closed'));
             return;
           }
+          if (info.command.startsWith('# REEFSSH_USAGE\n')) {
+            const ch = ok();
+            const denied = info.command.includes("p='/restricted'");
+            if (denied) ch.stderr.write('du: Permission denied\n');
+            ch.write('1536\t/tmp\n');
+            ch.exit(denied ? 1 : 0);
+            ch.end();
+            return;
+          }
           if (info.command.startsWith('# REEF_COMPONENT unitlogs logs\n')) {
             if (!info.command.includes('\nsh -s -- logs follow=1 ') ||
                 !info.command.includes(' lines=200 name=api target=abc')) return no();

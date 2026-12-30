@@ -180,14 +180,21 @@ impl Hub {
             _ => None,
         };
         let open_id = cmd["openId"].as_u64();
+        let usage_token = cmd["token"].as_u64();
         let path = (preview_token.is_some()
             || block_edit.is_some()
             || matches!(
                 op.as_str(),
-                "open" | "permissions" | "chmod" | "tree" | "move"
+                "open" | "permissions" | "chmod" | "tree" | "move" | "directoryUsage"
             ))
         .then(|| cmd["path"].clone());
         if let Err(e) = self.route(&op, id, &mut cmd) {
+            if op == "directoryUsage" {
+                (self.emit)(
+                    json!({"type":"directoryUsage","id":id,"path":path,"token":usage_token,"text":e.to_string()}),
+                );
+                return;
+            }
             if op == "frp" {
                 (self.emit)(
                     json!({"type":"frp","id":id,"mapping":mapping,"state":frp_failure,"error":e.to_string()}),

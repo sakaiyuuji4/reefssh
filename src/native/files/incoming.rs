@@ -302,6 +302,23 @@ impl Files {
                 }
             }
             "externalEdit" => return self.sync_update(m),
+            "directoryUsage" => {
+                if let Some(Dialog::Usage {
+                    path: expected,
+                    token,
+                    result,
+                }) = &mut self.dialog
+                    && expected == path
+                    && m["token"] == *token
+                {
+                    *result = Some(
+                        m["bytes"]
+                            .as_u64()
+                            .map(crate::native::transfers::bytes)
+                            .unwrap_or_else(|| field(m, "text").to_owned()),
+                    );
+                }
+            }
             "permissions" => {
                 if let Some(Dialog::Mode(perms)) = &mut self.dialog
                     && perms.path == path

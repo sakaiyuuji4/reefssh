@@ -256,6 +256,16 @@ impl Files {
         }
         match op {
             "open" => self.open(item),
+            "directoryUsage" if item.dir && !item.link => {
+                self.token = self.token.wrapping_add(1);
+                self.error.clear();
+                self.dialog = Some(Dialog::Usage {
+                    path: item.path.clone(),
+                    token: self.token,
+                    result: None,
+                });
+                vec![json!({"op":op,"path":item.path,"token":self.token})]
+            }
             "bookmark" | "unbookmark" if item.dir => self.bookmark(item.path, op == "bookmark"),
             "preview" if !item.dir && !item.link => self.start_preview(item.path, "head"),
             "mkdir" | "rename" | "createFile" => self.start_name(op, item),
@@ -697,6 +707,10 @@ impl Files {
                 }
             }
             Msg::Cancel => {
+                if matches!(self.dialog, Some(Dialog::Usage { result: None, .. })) {
+                    self.dismiss();
+                    return vec![json!({"op":"cancelUsage"})];
+                }
                 if let Some(Dialog::Preview(p)) = &mut self.dialog
                     && p.edit.as_ref().is_some_and(|ed| !ed.changed && !ed.pending)
                 {

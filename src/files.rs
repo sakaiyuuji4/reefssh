@@ -24,6 +24,7 @@ const BOM: &str = "\u{feff}";
 
 mod segment;
 mod tail;
+mod usage;
 pub(crate) use segment::replace_remote;
 
 fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str> {
@@ -1890,6 +1891,7 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
     let mut edits = segment::Edits::default();
     let mut preview_cursor = None;
     let mut follower = tail::Follower::default();
+    let mut analysis = None;
     let mut cwd = String::from("/");
     // The initial failure has already been reported. Keep the receiver alive
     // and wait for an explicit request instead of retrying in a loop.
@@ -1906,6 +1908,26 @@ pub async fn run<F: Future<Output = Result<SftpSession>>>(
             break;
         };
         let op = cmd["op"].as_str().unwrap_or_default();
+        if matches!(op, "directoryUsage" | "cancelUsage") {
+            drop(analysis.take());
+            if op == "directoryUsage" {
+                let session = session.clone();
+                let emit = dispatch.clone();
+                let (stop, cancel) = tokio::sync::oneshot::channel();
+                analysis = Some(stop);
+                tokio::spawn(async move {
+                    let path = cmd["path"].as_str().unwrap_or_default();
+                    let mut reply =
+                        json!({"type":"directoryUsage","path":path,"token":cmd["token"]});
+                    match usage::measure(&session, path, cancel).await {
+                        Ok(bytes) => reply["bytes"] = bytes.into(),
+                        Err(e) => reply["text"] = e.to_string().into(),
+                    }
+                    emit(reply);
+                });
+            }
+            continue;
+        }
         if matches!(op, "saveSegment" | "cancelSegment") {
             edits.handle(session, &dispatch, preview_cursor.as_ref(), cmd);
             continue;
