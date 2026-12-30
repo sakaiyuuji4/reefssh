@@ -299,9 +299,22 @@ pub struct Settings {
     pub commands: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub directory_bookmarks: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bookmark_names: BTreeMap<String, BTreeMap<String, String>>,
     pub notes: BTreeMap<String, String>,
     pub groups: BTreeMap<String, Vec<CommandGroup>>,
     pub options: serde_json::Value,
+}
+
+impl Settings {
+    fn clear_bookmark_name(&mut self, key: &str, path: &str) {
+        if let Some(names) = self.bookmark_names.get_mut(key) {
+            names.remove(path);
+            if names.is_empty() {
+                self.bookmark_names.remove(key);
+            }
+        }
+    }
 }
 
 pub struct Store {
@@ -607,6 +620,30 @@ impl Store {
         })?;
         Ok(note.to_owned())
     }
+    pub fn rename_bookmark(&mut self, key: &str, path: &str, name: &str) -> Result<()> {
+        let name = name.trim();
+        ensure!(
+            self.data
+                .directory_bookmarks
+                .get(key)
+                .is_some_and(|items| items.iter().any(|p| p == path)),
+            tr("收藏已移除", "Bookmark removed")
+        );
+        ensure!(
+            name.chars().count() <= 64 && !name.chars().any(char::is_control),
+            tr("名称最多 64 个字符", "Maximum 64 characters")
+        );
+        self.change(|db| {
+            if name.is_empty() {
+                db.clear_bookmark_name(key, path);
+            } else {
+                db.bookmark_names
+                    .entry(key.into())
+                    .or_default()
+                    .insert(path.into(), name.into());
+            }
+        })
+    }
     pub fn set_directory_bookmark(
         &mut self,
         key: &str,
@@ -639,6 +676,7 @@ impl Store {
                     if paths.is_empty() {
                         db.directory_bookmarks.remove(key);
                     }
+                    db.clear_bookmark_name(key, path);
                 }
             })?;
         }

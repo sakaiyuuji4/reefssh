@@ -187,6 +187,7 @@ impl Session {
         frp.presets_changed(&init["frpPresets"][&key]);
         let mut files = files::Files::default();
         files.set_bookmarks(&init["directoryBookmarks"][&key]);
+        files.bookmark_names = init["bookmarkNames"][&key].clone();
         Self {
             frp,
             retry: Default::default(),
@@ -1230,6 +1231,37 @@ impl App {
                 "openPane" if id == 0 || id == self.active => self.pane(val(&cmd, "pane")),
                 "openPane" => {}
                 "mergeOptions" => self.merge_options(&cmd["options"], Some(id)),
+                "terminalCd" => {
+                    let path = val(&cmd, "path");
+                    if id != self.active {
+                        continue;
+                    }
+                    if !Self::valid_line(&path)
+                        || !(path == "/" || crate::files::remote_path(&path))
+                    {
+                        self.notify(tr("目录路径无效", "Invalid folder path"));
+                        continue;
+                    }
+                    let Some(s) = self.sessions.get_mut(&id) else {
+                        continue;
+                    };
+                    if s.phase != Phase::Ready || s.term.busy() {
+                        self.notify(tr("请等待终端空闲", "Wait for the shell prompt"));
+                        continue;
+                    }
+                    // Readline: move to the end before killing the entire draft.
+                    let data = format!("\x05\x15cd {}\r", commands::quote(&path));
+                    if data.len() > 4096 {
+                        self.notify(tr("目录路径过长", "Folder path too long"));
+                        continue;
+                    }
+                    s.line.clear();
+                    s.files.command_started(false);
+                    s.term.submit();
+                    self.send(id, json!({"op":"input","data":data}));
+                    self.panel = None;
+                    self.focus_terminal();
+                }
                 "execute" => self.execute(id, &val(&cmd, "text"), cmd["record"] == true),
                 "fill" => {
                     if let Some(s) = self.sessions.get_mut(&id) {
@@ -1377,8 +1409,10 @@ impl App {
             "directoryBookmarks" => {
                 let key = val(&m, "key");
                 self.init["directoryBookmarks"][&key] = m["paths"].clone();
+                self.init["bookmarkNames"][&key] = m["names"].clone();
                 for s in self.sessions.values_mut().filter(|s| s.key == key) {
                     s.files.set_bookmarks(&m["paths"]);
+                    s.files.bookmark_names = m["names"].clone();
                 }
             }
             "processNote" | "noteError" => {

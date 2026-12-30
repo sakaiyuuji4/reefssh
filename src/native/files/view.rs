@@ -349,24 +349,10 @@ impl Files {
         area.on_right_press(Msg::Context(item)).into()
     }
 
-    fn sidebar(&self, w: f32, h: f32) -> Element<'_, Msg> {
+    fn favorites(&self, w: f32, h: f32) -> Element<'_, Msg> {
         let saved = self.bookmarks.contains(&self.path);
-        let open = !self.bookmarks.is_empty() && !self.bookmarks_collapsed;
         let header = row![
-            button(
-                row![
-                    icon(if open { "ChevronDown" } else { "ChevronRight" }, 13, DIM),
-                    text(tr("收藏夹", "Favorites"))
-                        .size(12)
-                        .wrapping(text::Wrapping::None),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(3)
-            )
-            .padding([5, 3])
-            .width(Fill)
-            .style(flat)
-            .on_press_maybe((!self.bookmarks.is_empty()).then_some(Msg::ToggleBookmarks)),
+            text(tr("收藏夹", "Favorites")).size(13).width(Fill),
             tool(
                 "Star",
                 if saved {
@@ -381,7 +367,7 @@ impl Files {
             )
         ]
         .align_y(Alignment::Center);
-        let favorites: Element<'_, Msg> = if open {
+        let favorites: Element<'_, Msg> = if !self.bookmarks.is_empty() {
             let mut rows = column![]
                 .width(Fill)
                 .padding(iced::Padding::default().right(9));
@@ -400,6 +386,7 @@ impl Files {
                     rows = rows.push(space().height((first - 4) as f32 * ROW));
                 }
                 let name = if path == "/" { "/" } else { basename(path) };
+                let name = self.bookmark_names[path.as_str()].as_str().unwrap_or(name);
                 let label = text(display(name))
                     .size(13)
                     .color(if self.path == *path { BLUE } else { INK })
@@ -411,8 +398,18 @@ impl Files {
                     .on_press_maybe((!self.disconnected).then(|| Msg::Navigate(path.clone())));
                 rows = rows.push(
                     row![
-                        tooltip(jump, text(display(path)).size(12), tooltip::Position::Top)
-                            .style(container::rounded_box),
+                        mouse_area(
+                            tooltip(jump, text(display(path)).size(12), tooltip::Position::Top)
+                                .style(container::rounded_box)
+                        )
+                        .on_right_press(Msg::Context(Target::folder(path.clone()))),
+                        tool(
+                            "Pencil",
+                            tr("设置名称", "Set name"),
+                            DIM,
+                            false,
+                            Some(Msg::NameBookmark(path.clone()))
+                        ),
                         tool(
                             "X",
                             tr("取消收藏", "Remove bookmark"),
@@ -426,7 +423,7 @@ impl Files {
                 );
             }
             rows = rows.push(space().height((count - end) as f32 * ROW));
-            let height = (count.min(4) as f32 * ROW).min(h * 0.28);
+            let height = (count.min(4) as f32 * ROW).min((h - 92.).max(ROW));
             scrollable(rows)
                 .height(height)
                 .width(Fill)
@@ -434,12 +431,22 @@ impl Files {
                 .on_scroll(|v| Msg::BookmarkScroll(v.absolute_offset().y))
                 .into()
         } else {
-            space().height(0).into()
+            text(tr("暂无收藏", "No favorites"))
+                .size(13)
+                .color(DIM)
+                .into()
         };
-        column![header, favorites, horizontal_rule(), self.tree_view(w, h)]
-            .width(w)
-            .height(Fill)
-            .into()
+        let card = container(column![header, horizontal_rule(), favorites].spacing(4))
+            .padding(7)
+            .width(w.min(320.))
+            .style(|_| container::Style {
+                border: Border::default().rounded(6).width(1).color(EDGE),
+                ..container::Style::default().background(Color::WHITE)
+            });
+        let backdrop = mouse_area(space().width(Fill).height(Fill))
+            .on_press(Msg::Cancel)
+            .on_right_press(Msg::Cancel);
+        stack![backdrop, pin(opaque(card)).x(58.).y(35.)].into()
     }
 
     fn tree_view(&self, w: f32, h: f32) -> Element<'_, Msg> {
@@ -727,6 +734,12 @@ impl Files {
                 "preview",
                 single && !ctx.dir && !ctx.link,
             ),
+            (
+                tr("命令行转跳", "Go in terminal"),
+                "Terminal",
+                "terminalCd",
+                ctx.dir && (single || self.blank_context),
+            ),
             (tr("刷新", "Refresh"), "RefreshCw", "refresh", true),
             (
                 if saved {
@@ -948,11 +961,11 @@ impl Files {
                 (live && self.pos + 1 < self.history.len()).then_some(Msg::History(1))
             ),
             tool(
-                "ArrowUp",
-                tr("上一级", "Up"),
-                TOOL,
+                "Star",
+                tr("收藏夹", "Favorites"),
+                if self.bookmarks_open { BLUE } else { TOOL },
                 false,
-                (live && self.path != "/").then(|| Msg::Navigate(parent(&self.path).into()))
+                live.then_some(Msg::ToggleBookmarks)
             ),
             tool(
                 "House",
@@ -962,6 +975,13 @@ impl Files {
                 live.then(|| Msg::Navigate(".".into()))
             ),
             path_box,
+            tool(
+                "ArrowUp",
+                tr("上一级", "Up"),
+                TOOL,
+                false,
+                (live && self.path != "/").then(|| Msg::Navigate(parent(&self.path).into()))
+            ),
         ]
         .align_y(Alignment::Center)
         .spacing(gap)
@@ -1049,7 +1069,7 @@ impl Files {
         };
         let tree_width = (size.width * 0.2).clamp(if narrow { 106. } else { 136. }, 215.);
         let body = row![
-            container(self.sidebar(tree_width, size.height))
+            container(self.tree_view(tree_width, size.height))
                 .style(|_| container::Style::default().background(TREE)),
             container(space().width(1).height(Fill))
                 .style(|_| container::Style::default().background(EDGE)),
@@ -1102,6 +1122,8 @@ impl Files {
         .height(Fill);
         if let Some(ctx) = &self.context {
             layers = layers.push(self.actions(ctx, size.width, size.height));
+        } else if self.bookmarks_open {
+            layers = layers.push(self.favorites(size.width - 60., size.height));
         }
         layers.into()
     }

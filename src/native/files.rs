@@ -54,6 +54,7 @@ pub enum Msg {
     Go,
     Navigate(String),
     ToggleBookmarks,
+    NameBookmark(String),
     BookmarkScroll(f32),
     SetBookmark(String, bool),
     History(i32),
@@ -130,7 +131,8 @@ pub struct Files {
     editing_path: bool,
     history: VecDeque<String>,
     bookmarks: Vec<String>,
-    bookmarks_collapsed: bool,
+    bookmarks_open: bool,
+    pub(super) bookmark_names: Value,
     bookmark_offset: f32,
     pos: usize,
     pending_pos: Option<usize>,
@@ -400,6 +402,7 @@ impl Files {
     }
 
     pub fn dismiss(&mut self) {
+        self.bookmarks_open = false;
         self.context = None;
         self.blank_context = false;
         self.rename = None;

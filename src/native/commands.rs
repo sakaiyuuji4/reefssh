@@ -75,7 +75,7 @@ fn toast(message: &str) -> Vec<Value> {
     vec![json!({"op":"toast","text":message})]
 }
 
-fn quote(value: &str) -> String {
+pub(super) fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 

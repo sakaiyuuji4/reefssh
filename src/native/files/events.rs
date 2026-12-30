@@ -10,6 +10,7 @@ impl Files {
             return vec![toast(tr("请输入绝对路径", "Enter an absolute path"))];
         }
         // Manual navigation wins even while the requested listing is in flight.
+        self.bookmarks_open = false;
         self.command_started(false);
         self.context = None;
         self.click = None;
@@ -199,6 +200,16 @@ impl Files {
         } else {
             return vec![];
         };
+        if op == "bookmarkName" {
+            if name.chars().count() > 64 || name.chars().any(char::is_control) {
+                return vec![toast(tr("名称最多 64 个字符", "Maximum 64 characters"))];
+            }
+            let cmd = json!({"op":"directoryBookmark","path":path,"saved":true,"name":name.trim()});
+            self.dismiss();
+            self.bookmarks_open = true;
+            self.bookmark_offset = 0.;
+            return vec![cmd];
+        }
         if name.trim().is_empty()
             || matches!(name.as_str(), "." | "..")
             || name.contains('/')
@@ -232,9 +243,6 @@ impl Files {
     fn bookmark(&mut self, path: String, saved: bool) -> Vec<Value> {
         self.click = None;
         self.blank_context = false;
-        if saved {
-            self.bookmarks_collapsed = false;
-        }
         vec![json!({"op":"directoryBookmark","path":path,"saved":saved})]
     }
 
@@ -256,6 +264,10 @@ impl Files {
         }
         match op {
             "open" => self.open(item),
+            "terminalCd" if item.dir => {
+                self.dismiss();
+                vec![json!({"op":"terminalCd","path":item.path})]
+            }
             "directoryUsage" if item.dir && !item.link => {
                 self.token = self.token.wrapping_add(1);
                 self.error.clear();
@@ -404,8 +416,22 @@ impl Files {
             Msg::Address(address) => self.address = address,
             Msg::Navigate(path) => return self.navigate(&path, None),
             Msg::ToggleBookmarks => {
-                self.bookmarks_collapsed = !self.bookmarks_collapsed;
+                self.dismiss();
+                self.bookmarks_open = true;
                 self.bookmark_offset = 0.;
+            }
+            Msg::NameBookmark(path) => {
+                self.dismiss();
+                let name = self.bookmark_names[path.as_str()]
+                    .as_str()
+                    .unwrap_or_else(|| if path == "/" { "/" } else { basename(&path) })
+                    .to_owned();
+                self.dialog = Some(Dialog::Name {
+                    op: "bookmarkName",
+                    path,
+                    name,
+                });
+                return vec![focus(NAME)];
             }
             Msg::BookmarkScroll(y) => self.bookmark_offset = y,
             Msg::SetBookmark(path, saved) => return self.bookmark(path, saved),
@@ -747,6 +773,7 @@ impl Files {
             if self.dialog.is_some()
                 || self.rename.is_some()
                 || self.context.is_some()
+                || self.bookmarks_open
                 || self.press.is_some()
             {
                 return self.handle(Msg::Cancel);

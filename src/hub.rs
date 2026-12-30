@@ -330,6 +330,7 @@ impl Hub {
                     "savedPasswords":db.data.saved_passwords(),
                     "downloadPath":db.data.download_dir, "customDownload":db.data.download_dir.is_some(),
                     "directoryBookmarks":db.data.directory_bookmarks,
+                    "bookmarkNames":db.data.bookmark_names,
                     "commands":db.data.commands, "notes":db.data.notes, "groups":db.data.groups
                 });
                 drop(db);
@@ -539,8 +540,14 @@ impl Hub {
                     .as_bool()
                     .context(tr("收藏状态无效", "Invalid bookmark state"))?;
                 let mut db = self.storage.lock().unwrap();
-                let paths = db.set_directory_bookmark(key, path, saved)?;
-                emit(json!({"type":"directoryBookmarks","key":key,"paths":paths}));
+                if let Some(name) = cmd["name"].as_str() {
+                    db.rename_bookmark(key, path, name)?;
+                } else {
+                    db.set_directory_bookmark(key, path, saved)?;
+                }
+                emit(
+                    json!({"type":"directoryBookmarks","key":key,"paths":db.data.directory_bookmarks.get(key).map(Vec::as_slice).unwrap_or_default(),"names":db.data.bookmark_names.get(key)}),
+                );
             }
             "clearHistory" => {
                 let key = cmd["key"]
@@ -657,6 +664,7 @@ impl Hub {
                     } else {
                         d.commands.remove(&key);
                         d.directory_bookmarks.remove(&key);
+                        d.bookmark_names.remove(&key);
                         d.frp_remote_tools.remove(&key);
                         d.frp_presets.remove(&key);
                     }
@@ -1316,6 +1324,9 @@ mod tests {
             db.set_directory_bookmark(key, "/var/log", true).unwrap();
             db.set_directory_bookmark(key, "/项目 A", true).unwrap();
             db.set_directory_bookmark(other, "/", true).unwrap();
+            db.rename_bookmark(key, "/项目 A", "项目").unwrap();
+            db.rename_bookmark(key, "/var/log", "日志").unwrap();
+            assert!(db.rename_bookmark(other, "/项目 A", "错误").is_err());
             let snapshot = fs::read(&scratch.0).unwrap();
             assert_eq!(
                 db.set_directory_bookmark(key, "/var/log", true).unwrap(),
@@ -1331,6 +1342,7 @@ mod tests {
             let mut send = scratch.client();
             let saved = send(json!({"op":"init"}));
             assert_eq!(saved["directoryBookmarks"][key], json!(["/项目 A"]));
+            assert_eq!(saved["bookmarkNames"][key], json!({"/项目 A":"项目"}));
             assert_eq!(saved["directoryBookmarks"][other], json!(["/"]));
             let stale = send(
                 json!({"op":"directoryBookmark","id":404,"key":other,"path":"/","saved":false}),
@@ -1340,6 +1352,7 @@ mod tests {
         }
         let init = scratch.client()(json!({"op":"init"}));
         assert_eq!(init["directoryBookmarks"], json!({other: ["/"]}));
+        assert!(init["bookmarkNames"][key].is_null());
     }
 
     #[tokio::test]

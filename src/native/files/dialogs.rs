@@ -985,6 +985,7 @@ impl Files {
                 let title = match *op {
                     "mkdir" => tr("新建文件夹", "New folder"),
                     "createFile" => tr("新建文件", "New file"),
+                    "bookmarkName" => tr("收藏名称", "Favorite name"),
                     _ => tr("重命名", "Rename"),
                 };
                 let mut input = text_input(tr("名称", "Name"), name)

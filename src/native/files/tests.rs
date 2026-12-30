@@ -27,6 +27,55 @@ fn files() -> Files {
 }
 
 #[test]
+fn favorites_name_and_jump_use_the_selected_path() {
+    let mut f = files();
+    f.update(Msg::BlankContext);
+    assert_eq!(f.update(Msg::Action("bookmark"))[0]["path"], "/srv");
+    f.set_bookmarks(&json!(["/srv/目标"]));
+    f.update(Msg::ToggleBookmarks);
+    assert!(f.bookmarks_open);
+    f.update(Msg::NameBookmark("/srv/目标".into()));
+    f.update(Msg::EditName("项目".into()));
+    assert_eq!(
+        f.update(Msg::ApplyName),
+        [json!({"op":"directoryBookmark","path":"/srv/目标","name":"项目","saved":true})]
+    );
+    f.update(Msg::Context(Target::folder("/srv/目标".into())));
+    assert_eq!(
+        f.update(Msg::Action("terminalCd")),
+        [json!({"op":"terminalCd","path":"/srv/目标"})]
+    );
+    assert!(!f.bookmarks_open);
+}
+
+#[test]
+fn terminal_jump_clears_input_and_quotes_the_directory() {
+    use crate::native::{App, Phase, Session};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = App::new(tx);
+    let profile = serde_json::from_value(json!({"host":"host","user":"dev","port":22})).unwrap();
+    let mut s = Session::new(profile, &app.init);
+    s.phase = Phase::Ready;
+    s.line = "unfinished".into();
+    app.sessions.insert(1, s);
+    app.active = 1;
+    for path in ["/a\nb", "relative", "/a\r"] {
+        app.dispatch(1, vec![json!({"op":"terminalCd","path":path})]);
+    }
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.sessions[&1].line, "unfinished");
+    let jump = json!({"op":"terminalCd","path":"/srv/it's $(pwd)"});
+    app.dispatch(1, vec![jump.clone()]);
+    assert_eq!(
+        rx.try_recv().unwrap()["data"],
+        "\x05\x15cd '/srv/it'\\''s $(pwd)'\r"
+    );
+    assert!(app.sessions[&1].line.is_empty());
+    app.dispatch(1, vec![jump]);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn directory_bookmarks_jump_directly_and_update_only_matching_tabs() {
     use crate::native::{App, Session};
     use crate::store::Profile;
