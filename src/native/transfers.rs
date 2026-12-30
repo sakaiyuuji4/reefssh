@@ -79,6 +79,8 @@ struct Transfer {
     limit: u64,
     #[serde(default)]
     remaining: u64,
+    #[serde(default, rename = "activeFiles")]
+    active_files: u64,
     #[serde(default)]
     finished: u64,
     #[serde(skip)]
@@ -590,6 +592,10 @@ impl Transfers {
                 format!(" · 剩余 {} 项", t.remaining)
             };
             files.push_str(&remaining);
+            if t.direction == "download" && t.state == State::Working && t.active_files > 0 {
+                let n = t.active_files;
+                files.push_str(&crate::trf!(" · 下载中 {n} 个", " · {n} downloading"));
+            }
         }
         if !t.name.is_empty() && &t.name != title {
             files.push_str(&format!("　{}", t.name));

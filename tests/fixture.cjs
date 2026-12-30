@@ -49,6 +49,10 @@ put('data.bin', Buffer.from([0xff, 0x00, 0x07, 0x08, 0x09]));
 put('/etc/hostname', 'lab\n');
 put('/boot/config-6.8.0', '# Linux kernel config\n');
 put('/tmp/mixed');
+for (const width of [1,4,16]) {
+  put('/tmp/parallel-' + width);
+  for (let i=0; i<16; i++) put('/tmp/parallel-' + width + '/' + i, 'file-' + i);
+}
 put('/tmp/mixed/empty');
 put('/tmp/mixed/NUL.txt', 'reserved name');
 put('/tmp/mixed/..\\outside.txt', 'one component');
@@ -335,12 +339,23 @@ function sftpServer(s) {
     if (flags & F.TRUNC && flags & F.WRITE) resize(file, 0);
     handle(id, n, flags);
   });
+  const waiting = new Map();
   s.on('READ', (id, h, off, n) => {
     const item = get(h);
     if (!item || !(item.flags & F.READ)) return fail(id);
     if (item.name === previewPath) previewIO.reads++;
     const { data } = item.file;
     if (off >= data.length) return status(id, S.EOF);
+    const parallel = /^\/tmp\/parallel-(1|4|16)\//.exec(item.name);
+    if (parallel && !off && !item.released) {
+      item.released = true;
+      waiting.set(item.name, [id, data]);
+      if (waiting.size === Number(parallel[1])) {
+        for (const [request, bytes] of waiting.values()) s.data(request, bytes);
+        waiting.clear();
+      }
+      return;
+    }
     // No timers: four requests must arrive before any reply can unblock
     // the first read. Reply backwards, including a short first block.
     if (item.name === '/var/log/window.bin' && !item.ready) {

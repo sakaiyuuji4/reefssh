@@ -2234,12 +2234,14 @@ impl App {
                         .align_y(Alignment::Center),
                         row![
                             field(
-                                tr(
-                                    "下载上限（KiB/s，0 不限速）",
-                                    "Download limit (KiB/s, 0 = unlimited)"
-                                ),
+                                tr("下载上限（KiB/s）", "Limit (KiB/s)"),
                                 &f.limit,
                                 Field::Limit
+                            ),
+                            field(
+                                tr("同时下载数（1–16）", "Parallel files (1–16)"),
+                                &f.downloads,
+                                Field::Downloads
                             ),
                             field(
                                 tr("传输重试（次）", "Transfer retries"),

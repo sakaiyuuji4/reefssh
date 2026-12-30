@@ -344,6 +344,8 @@ impl Hub {
                     // Ignore any client-supplied destination. The transfer
                     // worker resolves and checks this preference before use.
                     cmd["downloadDir"] = json!(db.data.download_dir);
+                    cmd["downloadCount"] =
+                        json!(crate::transfer::download_count(&opt["downloadCount"]));
                 }
                 cmd["limit"] = json!(if op == "download" {
                     opt["downloadLimit"].as_u64().unwrap_or(0).min(1048576)
@@ -444,6 +446,7 @@ impl Hub {
                     let language = Language::from_code(o["language"].as_str().or_else(|| db.options["language"].as_str()));
                     let retries = o["retries"].as_u64().unwrap_or(3).min(6);
                     db.options = json!({
+                        "downloadCount":crate::transfer::download_count(&o["downloadCount"]),
                         "autoReconnect":o["autoReconnect"] != false,
                         "language":language.code(),
                         "font":font,"scrollback":scrollback,"interval":interval,"keep":keep,

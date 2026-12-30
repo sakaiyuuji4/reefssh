@@ -132,6 +132,7 @@ Downloads and fresh uploads can keep up to four 32 KiB requests in flight per fi
 
 Click the transfer icon or progress text to open **Transfers** at the bottom right of the terminal, above the file list. In low-load mode, use the transfer button in the top bar. Press Esc or click outside to hide the panel while transfers continue.
 
+- In **Settings**, choose **Parallel files** for each new folder download. The default is 4 files at a time, adjustable from 1 to 16.
 - In **Settings**, set a default limit in KiB/s for new downloads. For an existing download, click **Speed limit** on its row, enter a value in KiB/s or MiB/s, then click **Apply**. Zero removes the limit. Uploads are unaffected.
 - Use **Pause** to keep the current progress and **Resume** to continue. Transient errors get three retries by default. Choose 0–6 in **Settings**. Permission errors, name conflicts, and source changes require manual attention.
 - After a disconnect, reconnect with the same host, port, username, and verified host key. Find the **Waiting** task and click **Resume**. Only one tab can take over a task. ReefSSH never signs in automatically when you start it.

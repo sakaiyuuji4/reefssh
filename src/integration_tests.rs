@@ -1805,6 +1805,45 @@ async fn upload_rejects_conflicts_without_modifying_remote_file() {
 
 #[tokio::test]
 #[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
+async fn download_folder_respects_parallel_file_setting() {
+    let mut h = Harness::new().await;
+    h.connect(PASSWORD, false);
+    h.trust(None, true).await;
+    for (setting, width) in [(None, 4), (Some(1), 1), (Some(16), 16)] {
+        if let Some(n) = setting {
+            h.send(json!({"op":"options","options":{"downloadCount":n}}));
+        }
+        let name = format!("parallel-{width}");
+        let path = format!("/tmp/{name}");
+        h.send(json!({"op":"download","path":path,"paths":[path]}));
+        let mut peak = 0;
+        loop {
+            let e = h.event("transferTask").await;
+            peak = peak.max(e["activeFiles"].as_u64().unwrap_or(0));
+            assert_ne!(e["state"], "failed", "{e}");
+            if e["state"] == "complete" {
+                break;
+            }
+        }
+        assert_eq!(peak, width);
+        for i in 0..16 {
+            assert_eq!(
+                fs::read_to_string(
+                    h.scratch
+                        .0
+                        .join("downloads")
+                        .join(&name)
+                        .join(i.to_string())
+                )
+                .unwrap(),
+                format!("file-{i}")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Node and ssh2 in .build, see tests/README.md"]
 async fn download_batch_keeps_folders_and_existing_files() {
     let mut h = Harness::new().await;
     h.connect(PASSWORD, false);

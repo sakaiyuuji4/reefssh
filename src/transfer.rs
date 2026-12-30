@@ -30,6 +30,11 @@ use tokio::{
 
 const MAX_LIMIT: u64 = 1024 * 1024;
 const PARALLEL: usize = 3;
+const MAX_DOWNLOADS: usize = 16;
+
+pub(crate) fn download_count(value: &Value) -> usize {
+    value.as_u64().unwrap_or(4).clamp(1, MAX_DOWNLOADS as u64) as usize
+}
 const MAX_TASKS: usize = 128;
 const MAX_QUEUE: u64 = 128 * 1024 * 1024;
 const MAX_RECORD: u64 = 1024 * 1024;
@@ -55,6 +60,8 @@ struct Batch {
     direction: String,
     limit: u64,
     retries: u64,
+    #[serde(default)]
+    parallel: Option<usize>,
     finished: usize,
     // Read the legacy inline queue once, but never duplicate it in new
     // manifests. Ordinary progress advances only a compact cursor.
@@ -393,17 +400,20 @@ impl Task {
                 "The transfer record does not match its ID."
             )
         );
+        let width = batch.parallel.unwrap_or(PARALLEL);
         ensure!(
-            batch.limit <= MAX_LIMIT
+            (1..=MAX_DOWNLOADS).contains(&width)
+                && (batch.direction == "download" || width == PARALLEL)
+                && batch.limit <= MAX_LIMIT
                 && batch.retries <= 6
-                && batch.slots.len() <= PARALLEL
+                && batch.slots.len() <= width
                 && batch.label.len() <= 16384,
             tr("传输记录无效", "Invalid transfer record")
         );
-        let mut seen = [false; PARALLEL];
+        let mut seen = [false; MAX_DOWNLOADS];
         for slot in &batch.slots {
             ensure!(
-                slot.id < PARALLEL && !seen[slot.id],
+                slot.id < width && !seen[slot.id],
                 tr("传输槽位重复或无效", "Invalid or duplicate transfer slot")
             );
             seen[slot.id] = true;
@@ -491,6 +501,7 @@ impl Task {
                     direction: b.direction.clone(),
                     limit: b.limit,
                     retries: b.retries,
+                    parallel: b.parallel,
                     finished: b.finished,
                     slots: b.slots.clone(),
                     queue: None,
@@ -569,6 +580,7 @@ impl Task {
             "interrupted":v.interrupted || (v.state == "waiting" && b.expanding),
             "state":v.state,"text":v.text,"done":v.done,"total":v.total,"name":v.name,
             "limit":b.limit,"finished":b.finished,
+            "activeFiles":b.slots.len(),
             "remaining":b.slots.len()+q.map_or(0,Queue::pending_len),
             "destination":q.map(|q|q.destination.as_str()).unwrap_or_default(),
         }));
@@ -712,8 +724,7 @@ async fn open(session: &Session) -> Result<SftpSession> {
     .await?
 }
 
-async fn copy(task: &Arc<Task>, sftp: &SftpSession, slot: Option<Slot>) -> Result<()> {
-    let Some(mut slot) = slot else { return Ok(()) };
+async fn copy(task: &Arc<Task>, sftp: &SftpSession, mut slot: Slot) -> Result<()> {
     let ctl = Control {
         task: task.clone(),
         slot: slot.id,
@@ -727,7 +738,7 @@ async fn copy(task: &Arc<Task>, sftp: &SftpSession, slot: Option<Slot>) -> Resul
     task.save().await
 }
 
-fn batch_result(results: [Result<()>; PARALLEL]) -> Result<()> {
+fn batch_result(results: impl IntoIterator<Item = Result<()>>) -> Result<()> {
     let mut errors: Vec<_> = results.into_iter().filter_map(Result::err).collect();
     if errors.is_empty() {
         return Ok(());
@@ -751,6 +762,7 @@ fn batch_result(results: [Result<()>; PARALLEL]) -> Result<()> {
 // Wait for sibling files to reach their own checkpoint on errors. The next
 // attempt opens a fresh channel and processes only the unfinished items.
 async fn run_batch(task: &Arc<Task>, session: &Session) -> Result<()> {
+    let width = task.data.lock().unwrap().0.parallel.unwrap_or(PARALLEL);
     if task.data.lock().unwrap().0.cursor.is_none() {
         task.save().await?;
     }
@@ -785,7 +797,7 @@ async fn run_batch(task: &Arc<Task>, session: &Session) -> Result<()> {
                 .take()
                 .context(tr("缺少传输队列", "Transfer queue missing"))?;
             let result: Result<()> = async {
-                for id in 0..PARALLEL {
+                for id in 0..width {
                     let Some(job) = q
                         .next(&sftp, || task.stop.load(Relaxed), || task.before_create())
                         .await?
@@ -813,13 +825,8 @@ async fn run_batch(task: &Arc<Task>, session: &Session) -> Result<()> {
         if pending.is_empty() {
             return Ok(());
         }
-        let mut slots = pending.into_iter();
-        let (a, b, c) = tokio::join!(
-            copy(task, &sftp, slots.next()),
-            copy(task, &sftp, slots.next()),
-            copy(task, &sftp, slots.next())
-        );
-        batch_result([a, b, c])?;
+        let copies = pending.into_iter().map(|slot| copy(task, &sftp, slot));
+        batch_result(iced::futures::future::join_all(copies).await)?;
     }
 }
 
@@ -969,6 +976,7 @@ async fn prepare(mut cmd: Value, dir: PathBuf, emit: Emit) -> Result<Option<Arc<
             .to_owned(),
         limit: cmd["limit"].as_u64().unwrap_or_default(),
         retries: cmd["retries"].as_u64().unwrap_or(3),
+        parallel: (cmd["op"] == "download").then(|| download_count(&cmd["downloadCount"])),
         finished: 0,
         queue: Some(queue),
         slots: Vec::new(),

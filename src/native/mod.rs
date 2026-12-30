@@ -242,6 +242,7 @@ struct Settings {
     scrollback: String,
     interval: String,
     limit: String,
+    downloads: String,
     retries: String,
     keep: bool,
     blink: bool,
@@ -256,6 +257,7 @@ impl Settings {
             scrollback: number(o, "scrollback", 3000, 100, 10000).to_string(),
             interval: number(o, "interval", 2, 1, 30).to_string(),
             limit: number(o, "downloadLimit", 0, 0, 1048576).to_string(),
+            downloads: crate::transfer::download_count(&o["downloadCount"]).to_string(),
             retries: number(o, "retries", 3, 0, 6).to_string(),
             keep: o["keep"] == true,
             blink: o["blink"] == true,
@@ -304,6 +306,7 @@ enum Field {
     Scrollback,
     Interval,
     Limit,
+    Downloads,
     Retries,
 }
 #[derive(Clone, Copy)]
@@ -963,6 +966,7 @@ impl App {
                     ("scrollback", &f.scrollback, 100, 10000),
                     ("interval", &f.interval, 1, 30),
                     ("downloadLimit", &f.limit, 0, 1048576),
+                    ("downloadCount", &f.downloads, 1, 16),
                     ("retries", &f.retries, 0, 6),
                 ] {
                     let Some(n) = val
@@ -1949,6 +1953,7 @@ impl App {
                     Field::Scrollback => self.settings.scrollback = v,
                     Field::Interval => self.settings.interval = v,
                     Field::Limit => self.settings.limit = v,
+                    Field::Downloads => self.settings.downloads = v,
                     Field::Retries => self.settings.retries = v,
                 }
             }
