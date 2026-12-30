@@ -106,7 +106,7 @@ fn pager(index: usize, len: usize, action: fn(usize) -> Event) -> Element<'stati
 
 impl Plugins {
     pub fn picker(&self) -> Element<'_, Msg> {
-        let mut body = column![
+        let body = column![
             row![
                 icon("LayoutGrid", 16, color!(0x126cda)),
                 text(tr("添加组件", "Add component"))
@@ -130,6 +130,9 @@ impl Plugins {
             .into();
         }
         let frp = crate::native::frp::TAB.to_owned();
+        let mut items = column![]
+            .spacing(8)
+            .padding(iced::Padding::default().right(13));
         for (key, name, title) in std::iter::once((
             &frp,
             "FRP",
@@ -151,7 +154,7 @@ impl Plugins {
             } else {
                 Msg::Enable(key.clone())
             };
-            body = body.push(
+            items = items.push(
                 row![
                     button(
                         column![
@@ -198,13 +201,12 @@ impl Plugins {
                     .on_press(Msg::Disconnect),
             );
         }
-        container(
-            scrollable(body.push(tools).padding([11, 14]))
-                .style(rails)
-                .height(116. + ((self.catalog.len() + 1).min(5) as f32 * 54.)),
-        )
-        .width(Fill)
-        .into()
+        body.push(scrollable(items).style(rails).height(Fill))
+            .push(tools)
+            .padding([11, 14])
+            .width(Fill)
+            .height(116. + ((self.catalog.len() + 1).min(5) as f32 * 54.))
+            .into()
     }
 
     pub fn view(&self, id: u64, pane: &str) -> Element<'_, Msg> {

@@ -1,6 +1,22 @@
 use super::*;
 
 const KEY: &str = "extra-unit";
+
+#[test]
+fn picker_scrolls_only_the_component_list() {
+    use iced::advanced::widget::Tree;
+    let host = Plugins::default();
+    let picker = host.picker();
+    let tree = Tree::new(picker.as_widget());
+    let list: iced::Element<'_, Msg> = iced::widget::scrollable(iced::widget::space()).into();
+    let scroll = Tree::new(list.as_widget()).tag;
+    let scrolling: Vec<_> = tree
+        .children
+        .iter()
+        .map(|child| child.tag == scroll)
+        .collect();
+    assert_eq!(scrolling, [false, false, true, false]);
+}
 fn installed(view: Value) -> Plugins {
     let mut host = Plugins::default();
     host.identify(1, "a", 22);

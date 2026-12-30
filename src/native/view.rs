@@ -1814,6 +1814,11 @@ impl App {
         } else {
             y
         };
+        let y = if matches!(panel, Panel::Plugins) {
+            y.min((self.size.height - 56. - 170.).max(36.))
+        } else {
+            y
+        };
         let free = (self.size.height - y - 56.).max(114.);
         let (inner, width) = match panel {
             Panel::Transfers => (
